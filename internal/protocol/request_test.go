@@ -1076,3 +1076,48 @@ func TestRequestAdaptContentPartMatchesPython(t *testing.T) {
 		})
 	}
 }
+
+func TestRequestAdaptContentPartInputAudio(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  string
+	}{
+		{
+			name:  "chat input_audio 原样透传",
+			input: `{"type":"input_audio","input_audio":{"data":"SUQz","format":"mp3"}}`,
+			want:  `{"type":"input_audio","input_audio":{"data":"SUQz","format":"mp3"}}`,
+		},
+		{
+			name:  "chat input_audio 保留多余字段",
+			input: `{"type":"input_audio","input_audio":{"data":"UklGR","format":"wav"},"extra":1}`,
+			want:  `{"type":"input_audio","input_audio":{"data":"UklGR","format":"wav"},"extra":1}`,
+		},
+		{
+			name:  "responses 扁平 input_audio 规范成嵌套结构",
+			input: `{"type":"input_audio","data":"SUQz","format":"mp3"}`,
+			want:  `{"type":"input_audio","input_audio":{"data":"SUQz","format":"mp3"}}`,
+		},
+		{
+			name:  "responses 扁平 input_audio 无 format",
+			input: `{"type":"input_audio","data":"SUQz"}`,
+			want:  `{"type":"input_audio","input_audio":{"data":"SUQz"}}`,
+		},
+	}
+	for _, item := range cases {
+		t.Run(item.name, func(t *testing.T) {
+			part, err := canonical.ParseString(item.input)
+			if err != nil {
+				t.Fatalf("解析失败: %v", err)
+			}
+			if got := canonical.DumpsOrdered(requestAdaptContentPart(part)); got != item.want {
+				t.Errorf("输出不一致\n输入: %s\n期望: %s\n实际: %s", item.input, item.want, got)
+			}
+		})
+	}
+
+	t.Run("AdaptMessagePayload 保留 chat 消息里的 input_audio", func(t *testing.T) {
+		input := `{"model":"gpt-6.3-astra","messages":[{"role":"user","content":[{"type":"text","text":"听听"},{"type":"input_audio","input_audio":{"data":"SUQz","format":"mp3"}}]}]}`
+		requireDumps(t, input, input, AdaptMessagePayload)
+	})
+}

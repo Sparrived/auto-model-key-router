@@ -587,6 +587,24 @@ func requestAdaptContentPart(part *canonical.Value) *canonical.Value {
 	switch partType {
 	case "text", "image_url":
 		return part
+	case "input_audio":
+		// OpenAI chat-completions 原生音频块原样透传；Responses 扁平形态规范成嵌套结构。
+		if audio := part.Lookup("input_audio"); audio.IsObject() {
+			return part
+		}
+		if data := part.Lookup("data"); data.IsString() && data.Str != "" {
+			audioObj := canonical.NewObjectOf(
+				canonical.ObjectPair{Key: "data", Value: data},
+			)
+			if format := part.Lookup("format"); format.IsString() && format.Str != "" {
+				audioObj.SetKey("format", format)
+			}
+			return canonical.NewObjectOf(
+				canonical.ObjectPair{Key: "type", Value: canonical.NewString("input_audio")},
+				canonical.ObjectPair{Key: "input_audio", Value: audioObj},
+			)
+		}
+		return part
 	case "input_text", "output_text":
 		return requestTextPart(part.Lookup("text").StringValue())
 	case "image":
