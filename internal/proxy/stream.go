@@ -549,26 +549,31 @@ type sseEventSplitter struct {
 
 // push 追加一块数据并返回其中已完整的事件。
 func (s *sseEventSplitter) push(chunk []byte) [][]byte {
+	// 旧缓冲没有完整事件，只需从新字节中查找分隔符的最后一个 LF。
+	scan := len(s.buffer)
 	s.buffer = append(s.buffer, chunk...)
 	var events [][]byte
-	for {
-		index := earliestSeparator(s.buffer)
-		if index < 0 {
-			return events
+	start := 0
+	for scan < len(s.buffer) {
+		i := bytes.IndexByte(s.buffer[scan:], '\n')
+		if i < 0 {
+			break
 		}
-		separatorLength := 2
-		if bytes.HasPrefix(s.buffer[index:], []byte("\r\n\r\n")) {
-			separatorLength = 4
+		scan += i + 1
+		event := s.buffer[start:scan:scan]
+		if bytes.HasSuffix(event, []byte("\n\n")) || bytes.HasSuffix(event, []byte("\r\n\r\n")) {
+			// 限制切片容量，调用方追加字节时不会覆盖后续事件或残片。
+			events = append(events, event)
+			start = scan
 		}
-		end := index + separatorLength
-		// 复制出事件字节：下一轮的 append 可能复用底层数组，直接切片会互相踩。
-		event := make([]byte, end)
-		copy(event, s.buffer[:end])
-		events = append(events, event)
-		rest := make([]byte, len(s.buffer)-end)
-		copy(rest, s.buffer[end:])
-		s.buffer = rest
 	}
+	if start == len(s.buffer) {
+		s.clear()
+	} else if start > 0 {
+		// 只复制一次残片，避免小尾巴长期持有整个大事件。
+		s.buffer = bytes.Clone(s.buffer[start:])
+	}
+	return events
 }
 
 // pending 返回尚未构成完整事件的缓冲（流结束时由 flush 处理）。
@@ -576,24 +581,6 @@ func (s *sseEventSplitter) pending() []byte { return s.buffer }
 
 // clear 丢弃缓冲。
 func (s *sseEventSplitter) clear() { s.buffer = nil }
-
-// earliestSeparator 返回最早出现的 SSE 事件分隔符位置；没有则返回 -1。
-//
-// 参照实现构造 (index, separator) 列表后取最小 index（proxy_handler.py:1162），
-// 因此两者同时存在时取更早的那个，而不是优先 `\n\n`。
-func earliestSeparator(buffer []byte) int {
-	lf := bytes.Index(buffer, []byte("\n\n"))
-	crlf := bytes.Index(buffer, []byte("\r\n\r\n"))
-	switch {
-	case lf < 0:
-		return crlf
-	case crlf < 0:
-		return lf
-	case lf <= crlf:
-		return lf
-	}
-	return crlf
-}
 
 // mergeUsage 把新解析到的 usage 合并进已有值（实现见 stream_writers.go，那里是
 // 唯一的一份，避免两个文件各写一遍造成漂移）。

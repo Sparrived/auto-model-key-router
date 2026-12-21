@@ -1510,6 +1510,16 @@ func TestSSEEventSplitter(t *testing.T) {
 	if len(got) != 2 || string(got[0]) != "a\n\n" {
 		t.Fatalf("应取最早出现的分隔符: %q", got)
 	}
+
+	// 穷举分片位置，覆盖 UTF-8、两种分隔符跨块以及末尾残片。
+	const input = "你\r\n\r\n好\n\n尾"
+	for i := 0; i <= len(input); i++ {
+		var s sseEventSplitter
+		parts := append(s.push([]byte(input[:i])), s.push([]byte(input[i:]))...)
+		if len(parts) != 2 || string(parts[0]) != "你\r\n\r\n" || string(parts[1]) != "好\n\n" || string(s.pending()) != "尾" {
+			t.Fatalf("分片位置 %d: 事件 %q，残片 %q", i, parts, s.pending())
+		}
+	}
 }
 
 // --- 有意差异的显式记录 -------------------------------------------------------
