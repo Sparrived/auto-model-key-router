@@ -19,6 +19,15 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/runtime"
 )
 
+// Tavily 用 432 表示额度耗尽；仅搜索请求把这类响应作为换 Key 信号。
+func tavilyQuotaExceeded(path string, status int) bool {
+	return (status == 432 || status == http.StatusPaymentRequired) && endpoint.FamilyOf(path) == endpoint.FamilyTavily
+}
+
+func retryableForPath(path string, status int) bool {
+	return IsRetryableStatus(status) || tavilyQuotaExceeded(path, status)
+}
+
 // attempt 是一次尝试的结果：要么是一个已经就绪的非流式响应，要么是一段待执行的
 // 流式响应。
 //
@@ -425,10 +434,11 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 		useNative = false
 	}
 
-	if IsRetryableStatus(response.StatusCode) && attemptIndex+1 < context.Attempts && !context.upstreamCalls.hasRemaining() {
+	retry := retryableForPath(context.Path, response.StatusCode) && attemptIndex+1 < context.Attempts
+	if retry && !context.upstreamCalls.hasRemaining() {
 		context.upstreamCalls.take()
 	}
-	if IsRetryableStatus(response.StatusCode) && attemptIndex+1 < context.Attempts && context.upstreamCalls.hasRemaining() {
+	if retry && context.upstreamCalls.hasRemaining() {
 		content, _ := io.ReadAll(response.Body)
 		_ = response.Body.Close()
 		if downstreamCanceled(context) {
@@ -840,7 +850,7 @@ func (h *Handler) observeUpstreamQuota(key config.KeyConfig, response *http.Resp
 // 「query string 原样转发」表述不符的一处，以参照实现为准。
 func newUpstreamRequest(context *RequestContext, upstreamURL string, headers map[string]string, body []byte) (*http.Request, error) {
 	target := upstreamURL
-	if rawQuery := context.Request.URL.RawQuery; rawQuery != "" && !endpoint.IsGemini(context.Path) {
+	if rawQuery := context.Request.URL.RawQuery; rawQuery != "" && !endpoint.IsGemini(context.Path) && endpoint.FamilyOf(context.Path) != endpoint.FamilyTavily {
 		target += "?" + reencodeQuery(rawQuery)
 	}
 	request, err := http.NewRequestWithContext(
@@ -883,6 +893,9 @@ func validateUpstreamRequest(request *http.Request) error {
 // "X-Multi" 与 "x-multi" 两个键，Go 侧已被 http.Header 合并为一个——只影响「调用
 // 方故意用两种大小写发同一个头」的畸形请求。
 func upstreamHeaders(context *RequestContext, apiKey string) map[string]string {
+	if endpoint.FamilyOf(context.Path) == endpoint.FamilyTavily {
+		return map[string]string{"Authorization": "Bearer " + apiKey, "Content-Type": "application/json", "Accept-Encoding": "identity"}
+	}
 	if endpoint.IsGemini(context.Path) {
 		return proxysupport.GeminiUpstreamHeaders(context.Request.Header, apiKey, context.IsStream)
 	}
@@ -1019,7 +1032,7 @@ func (h *Handler) recordUpstreamResponse(
 		context.pool().MarkSuccess(context.ModelID, key.Name)
 		return
 	}
-	if keypool.InsufficientBalance(statusCode, content) {
+	if tavilyQuotaExceeded(context.Path, statusCode) || keypool.InsufficientBalance(statusCode, content) {
 		// 余额不足**不**走普通失败计数：它不是「这次不巧」，而是「这个账号现在一定
 		// 不行」。走那条路会让一次欠费既占掉失败名额，又只拿到普通冷却（上限 300 秒），
 		// 然后每 5 分钟重来一遍——这正是要修的行为。
@@ -1034,7 +1047,7 @@ func (h *Handler) recordUpstreamResponse(
 		// 不能因为「认出了欠费」反而比改动前更宽松——一个带欠费文案的 429 至少还该进
 		// 普通冷却，这与「关掉机制 = 回到旧行为」的约定一致。
 	}
-	if IsRetryableStatus(statusCode) {
+	if retryableForPath(context.Path, statusCode) {
 		retryAfter := runtime.RetryAfterSeconds(headers.Get("retry-after"), context.now())
 		context.pool().MarkFailure(context.ModelID, key.Name, &status, retryAfter)
 	}

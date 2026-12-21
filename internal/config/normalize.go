@@ -45,8 +45,8 @@ var TaskParamKeys = append(append([]string{}, taskSamplingParams...), "reasoning
 // upstreamRouteModes 是允许的上游路由模式。
 //
 // 前 5 个是**对话方言**（openai / anthropic / responses 会在 AMKR 侧做请求体改写）
-// 与两条最早支持的独立端点族（images / embeddings）；后 5 个是**透传端点族**：
-// 它们的请求体对 AMKR 不透明，只替换 model 后原样转发（见
+// 与两条最早支持的独立端点族（images / embeddings）；其余是**透传端点族**：
+// 它们的请求体不做对话方言转换（见
 // proxysupport.IsPassthroughEndpoint），否则 tts 的 `input`、视频的 `prompt` 会被
 // 当场改写成 chat 形态。
 //
@@ -54,7 +54,7 @@ var TaskParamKeys = append(append([]string{}, taskSamplingParams...), "reasoning
 var upstreamRouteModes = []string{
 	"openai", "anthropic", "responses",
 	"images", "embeddings",
-	"speech", "transcriptions", "translations", "video", "rerank",
+	"speech", "transcriptions", "translations", "video", "rerank", "tavily",
 }
 
 // upstreamRouteLabels 是模式的可读名称（管理界面用）。
@@ -69,6 +69,7 @@ var upstreamRouteLabels = map[string]string{
 	"translations":   "OpenAI Translations（语音翻译）",
 	"video":          "OpenAI Videos（视频生成）",
 	"rerank":         "Rerank（重排）",
+	"tavily":         "Tavily Search（搜索）",
 }
 
 // upstreamRouteDefaultPaths 是各模式的标准相对路径。
@@ -86,6 +87,7 @@ var upstreamRouteDefaultPaths = map[string]string{
 	"translations":   "v1/audio/translations",
 	"video":          "v1/videos",
 	"rerank":         "v1/rerank",
+	"tavily":         "search",
 }
 
 // upstreamRouteModeAliases 把用户写法折叠到标准模式名。

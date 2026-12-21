@@ -18,7 +18,7 @@ func TestUpstreamRouteModesCoverEveryEndpointFamily(t *testing.T) {
 	want := []string{
 		"openai", "anthropic", "responses",
 		"images", "embeddings",
-		"speech", "transcriptions", "translations", "video", "rerank",
+		"speech", "transcriptions", "translations", "video", "rerank", "tavily",
 	}
 	got := UpstreamRouteModes()
 	if len(got) != len(want) {

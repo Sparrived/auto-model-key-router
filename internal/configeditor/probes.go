@@ -15,6 +15,7 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 	"github.com/Sparrived/auto-model-key-router/internal/configops"
+	"github.com/Sparrived/auto-model-key-router/internal/endpoint"
 	"github.com/Sparrived/auto-model-key-router/internal/proxysupport"
 	"github.com/Sparrived/auto-model-key-router/internal/tui"
 )
@@ -36,6 +37,7 @@ var upstreamRouteLabels = map[string]string{
 	"responses":  "OpenAI Responses",
 	"images":     "OpenAI Images",
 	"embeddings": "OpenAI Embeddings",
+	"tavily":     "Tavily Search（搜索）",
 }
 
 // upstreamRouteLabel 等价于 Python 的 `UPSTREAM_ROUTE_LABELS.get(mode, mode)`。
@@ -240,6 +242,10 @@ func (p Prober) doRequest(ctx context.Context, method, url, apiKey string, paylo
 	return httpResult{status: response.StatusCode, body: content}, nil
 }
 
+func isTavilyAPI(baseURL string) bool {
+	return strings.EqualFold(strings.TrimRight(baseURL, "/"), "https://api.tavily.com")
+}
+
 // DiscoverUpstreamModelsResult 对应 config_editor.py:1542 的
 // discover_upstream_models_result：GET {base_url}/v1/models，返回排序后的模型 id
 // 列表与错误文本（错误文本为空表示成功）。
@@ -250,6 +256,10 @@ func (p Prober) DiscoverUpstreamModelsResult(ctx context.Context, baseURL, apiKe
 	// UnicodeEncodeError，这里提前判掉，错误文案照抄（config_editor.py:1552）。
 	if !isASCII("Bearer " + apiKey) {
 		return nil, "API Key 仅支持 ASCII 字符"
+	}
+	// Tavily 没有模型目录。返回本地搜索路由，凭据由后续 GET /usage 验证。
+	if isTavilyAPI(baseURL) {
+		return []string{endpoint.TavilySearchModel}, ""
 	}
 	url := proxysupport.JoinURL(baseURL, "/v1/models")
 	result, err := p.doRequest(ctx, http.MethodGet, url, apiKey, nil, timeout, true)
@@ -407,6 +417,9 @@ func (p Prober) probeKeyAvailability(ctx context.Context, data *canonical.Value,
 		return nil, err
 	}
 	probeModes := filterModes(modes, probeRouteModes, probeRouteModes)
+	if isTavilyAPI(baseURL) {
+		probeModes = []string{"tavily"}
+	}
 
 	// 非 ASCII 的 key 连请求都发不出去：所有模式都直接记一条失败结果。
 	if !isASCII("Bearer " + apiKey) {
@@ -431,12 +444,16 @@ func (p Prober) probeKeyAvailability(ctx context.Context, data *canonical.Value,
 	results := make([]KeyProbeResult, 0, len(probeModes))
 	for _, mode := range probeModes {
 		path := upstreamRoutePath(routes, mode)
+		method, payload := http.MethodPost, ProbePayloadForMode(mode, modelID)
+		if mode == "tavily" {
+			method, path, payload = http.MethodGet, "usage", nil
+		}
 		url := proxysupport.JoinURL(baseURL, path)
 		started := p.clock().MonotonicSeconds()
 		var statusCode *int
 		errorText := ""
 		available := false
-		result, requestErr := p.doRequest(ctx, http.MethodPost, url, apiKey, ProbePayloadForMode(mode, modelID), timeout, true)
+		result, requestErr := p.doRequest(ctx, method, url, apiKey, payload, timeout, true)
 		if requestErr != nil {
 			errorText = truncateRunes(requestErr.Error(), 160)
 		} else {
@@ -545,6 +562,9 @@ func (p Prober) ProbeKeyCapability(provider *canonical.Value, keyName string, mo
 
 	routeStatus := canonical.NewObject()
 	probeModes := filterModes(modes, config.UpstreamRouteModes(), probeRouteModes)
+	if isTavilyAPI(baseURL) {
+		probeModes = []string{"tavily"}
+	}
 	if apiKey != "" && baseURL != "" && errorsValue.Obj.Len() == 0 {
 		probeKey := rawKey.Clone()
 		probeKey.SetKey("name", canonical.NewString(keyName))

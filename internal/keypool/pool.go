@@ -1323,6 +1323,7 @@ var routeKindByFamily = map[endpoint.Family]string{
 	endpoint.FamilyTranslations:   "transcriptions",
 	endpoint.FamilyVideo:          "video",
 	endpoint.FamilyRerank:         "rerank",
+	endpoint.FamilyTavily:         "tavily",
 }
 
 // RequestRouteKind 把代理路径归类为 unified 路由类型。

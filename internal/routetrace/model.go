@@ -263,7 +263,7 @@ func (e Event) safe() (Event, bool) {
 var streamEnds = []string{"complete", "upstream_error", "incomplete", "client_canceled", "not_stream"}
 
 func protocol(value *string) *string {
-	return enum(value, "native", "compatible", "openai", "anthropic", "claude", "gemini", "chat/completions", "responses", "messages", "image", "images/generations", "images/edits", "embeddings", "speech", "audio/speech", "transcriptions", "audio/transcriptions", "video", "videos", "rerank", "chat_completions", "gemini/generateContent", "gemini/streamGenerateContent")
+	return enum(value, "native", "compatible", "openai", "anthropic", "claude", "gemini", "chat/completions", "responses", "messages", "image", "images/generations", "images/edits", "embeddings", "speech", "audio/speech", "transcriptions", "audio/transcriptions", "video", "videos", "rerank", "search", "tavily", "chat_completions", "gemini/generateContent", "gemini/streamGenerateContent")
 }
 
 func attemptReason(value *string) *string {

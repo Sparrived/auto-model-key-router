@@ -71,6 +71,21 @@ func TestProberSatisfiesAPISeams(t *testing.T) {
 	}
 }
 
+func TestTavilyProbeUsesUsageOnly(t *testing.T) {
+	provider := canonicalFromRaw(`{"base_url":"https://api.tavily.com/","keys":{"main":{"api_key":"tvly-test"}}}`)
+	transport := &scriptedTransport{t: t, steps: []*canonical.Value{canonicalFromRaw(`{"status":200,"body":"{}"}`)}}
+	p := Prober{Client: &http.Client{Transport: transport}}
+	capabilities, err := p.ProbeKeyCapability(provider, "main", nil, 5)
+	if err != nil || capabilities.Lookup("route_status").Lookup("tavily").StringValue() != "ok" {
+		t.Fatalf("探测失败: %v %v", capabilities, err)
+	}
+	assertValue(t, "搜索路由", capabilities.Lookup("models"), canonicalFromRaw(`["tavily-search"]`))
+	r := transport.requests[0]
+	if r.method != "GET" || r.url != "https://api.tavily.com/usage" || r.authorization != "Bearer tvly-test" || r.hasBody {
+		t.Fatal("应仅通过 GET /usage 验证凭据")
+	}
+}
+
 // TestProbeKeyAvailabilitySeamCallShape 复刻 api.runKeyProbe 的调用形状：
 // routes 传的是 **upstream_routes 的内容**（{base_url: {mode: path}}），而不是整份 data。
 //

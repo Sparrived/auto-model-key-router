@@ -116,6 +116,10 @@ func (a *App) buildHandler() http.Handler {
 
 	// 代理通配：只认 /v1/ 之下，path 由处理器去掉前缀后传给 proxy。
 	mux.HandleFunc("/v1/", a.handleProxyRoute)
+	// Tavily SDK 在基址后直接追加 /search，不带 /v1 前缀。
+	mux.HandleFunc("/search", func(w http.ResponseWriter, r *http.Request) {
+		a.handleProxyPath(w, r, "search")
+	})
 	// "/v1"（无尾斜杠）：参照实现里 404（Starlette 的 "/v1/{path:path}" 不匹配
 	// "/v1"），而 ServeMux 会 307 重定向到 "/v1/"。显式注册精确模式挡掉重定向。
 	mux.HandleFunc("/v1", a.handleRoot)

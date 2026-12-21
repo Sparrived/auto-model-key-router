@@ -18,6 +18,40 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/pricing"
 )
 
+func TestTavilySearchHTTP(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RequestURI() != "/search" || r.Header.Get("Authorization") != "Bearer tvly-test" || r.Header.Get("Cookie") != "" {
+			t.Error("上游地址或凭据隔离错误")
+		}
+		_, _ = io.WriteString(w, `{"results":[]}`)
+	}))
+	defer upstream.Close()
+	app := newTestAppWith(t, t.TempDir(), appFixture{configText: `{
+		"config_version":4,"local_api_key":"local-key","metrics_db_path":"<DB>",
+		"endpoint_capabilities_path":"<CAP>","log_file_path":"<LOG>",
+		"providers":{"tavily":{"base_url":"` + upstream.URL + `","keys":{"a":{"api_key":"tvly-test"}}}},
+		"models":{"tavily-search":{"targets":[{"provider":"tavily","key":"a"}]}}
+	}`})
+	for _, tc := range []struct {
+		path, auth, body string
+		status           int
+	}{
+		{"/search", otherAuthorization, `{"query":"Go"}`, 401},
+		{"/search", fullAuthorization, `{"query":" "}`, 400},
+		{"/search?api_key=local-secret", fullAuthorization, `{"query":"Go"}`, 200},
+		{"/v1/search", fullAuthorization, `{"query":"Go"}`, 200},
+	} {
+		r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		r.Header.Set("Authorization", tc.auth)
+		r.Header.Set("Cookie", "private=local")
+		w := httptest.NewRecorder()
+		app.Handler().ServeHTTP(w, r)
+		if w.Code != tc.status || tc.status == 200 && w.Body.String() != `{"results":[]}` {
+			t.Fatalf("%s: %d %s", tc.path, w.Code, w.Body)
+		}
+	}
+}
+
 // TestModelsExcludesUnconfiguredModelAndAppendsUnified 断言 /v1/models 的语义。
 //
 // 与「整体字节」层面的断言互补（键序、owned_by 等由 handlers.go 的编码路径决定），

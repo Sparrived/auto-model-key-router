@@ -30,6 +30,9 @@ import "strings"
 // Family 是一条入站路径所属的端点族，取值即 upstream_routes 的模式名。
 type Family string
 
+// TavilySearchModel 是原生搜索请求和供应商探测共用的本地路由名。
+const TavilySearchModel = "tavily-search"
+
 const (
 	// FamilyOpenAI 是 OpenAI 对话补全（chat/completions）。
 	FamilyOpenAI Family = "openai"
@@ -53,6 +56,7 @@ const (
 	FamilyVideo Family = "video"
 	// FamilyRerank 是重排。
 	FamilyRerank Family = "rerank"
+	FamilyTavily Family = "tavily"
 )
 
 // Route 是入站路径到端点族的映射项。
@@ -91,6 +95,7 @@ var routes = []Route{
 	{Root: "audio/translations", Family: FamilyTranslations, FormUpload: true},
 	{Root: "videos", Family: FamilyVideo, Subpaths: true},
 	{Root: "rerank", Family: FamilyRerank},
+	{Root: "search", Family: FamilyTavily},
 }
 
 // passthrough 是请求体对 AMKR 不透明的端点族。
@@ -104,6 +109,7 @@ var passthrough = map[Family]bool{
 	FamilyTranslations:   true,
 	FamilyVideo:          true,
 	FamilyRerank:         true,
+	FamilyTavily:         true,
 }
 
 // Routes 返回分类表的只读副本（测试与展示用）。

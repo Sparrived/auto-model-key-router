@@ -59,7 +59,7 @@ func (h *Handler) serveRuntime(w http.ResponseWriter, request *http.Request, pat
 	}
 	result := h.handleSingleTarget(prepared)
 	status := result.statusCode()
-	if downstreamCanceled(prepared) || prepared.upstreamCalls.blocked || !IsRetryableStatus(status) {
+	if downstreamCanceled(prepared) || prepared.upstreamCalls.blocked || !retryableForPath(path, status) {
 		result.writeTo(w)
 		return
 	}
@@ -287,8 +287,21 @@ func (h *Handler) prepare(w http.ResponseWriter, request *http.Request, path str
 		writePrepareJSON(w, path, http.StatusBadRequest, jsonErrorResponse(bodyErr.Error()))
 		return nil
 	}
+	tavily := endpoint.FamilyOf(path) == endpoint.FamilyTavily
+	if tavily {
+		if request.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSON(w, http.StatusMethodNotAllowed, jsonErrorResponse("Tavily 搜索仅支持 POST"))
+			return nil
+		}
+		query := payload.Lookup("query")
+		if flat || !query.IsString() || strings.TrimSpace(query.Str) == "" {
+			writeJSON(w, http.StatusBadRequest, jsonErrorResponse("Tavily 搜索需要非空的 query 字符串"))
+			return nil
+		}
+	}
 	isStream := false
-	if !flat {
+	if !flat && !tavily {
 		isStream = proxysupport.IsStreamRequest(payload)
 	}
 	tr.setStream(isStream)

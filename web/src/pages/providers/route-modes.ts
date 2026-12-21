@@ -1,6 +1,6 @@
 // ROUTE_MODES 是 upstream_routes 支持的全部模式：mode → 该模式的上游路径。
 //
-// 前 5 个是既有族，后 5 个是透传端点族（语音三兄弟、视频、重排）。顺序、id 与 label
+// 顺序、id 与 label
 // 都与服务端 internal/config 的 upstreamRouteModes / upstreamRouteLabels 逐字一致：
 // 同一模式在这里和错误文案里显示成两个名字，排障的人会以为它们是两回事。
 //
@@ -23,4 +23,5 @@ export const ROUTE_MODES: RouteMode[] = [
   { id: "translations", label: "OpenAI Translations（语音翻译）", path: "v1/audio/translations" },
   { id: "video", label: "OpenAI Videos（视频生成）", path: "v1/videos" },
   { id: "rerank", label: "Rerank（重排）", path: "v1/rerank" },
+  { id: "tavily", label: "Tavily Search（搜索）", path: "search" },
 ];

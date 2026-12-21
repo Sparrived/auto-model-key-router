@@ -8,6 +8,47 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 )
 
+func TestTavilySearchKeyRouting(t *testing.T) {
+	const result = `{"query":"Go","results":[{"title":"Go"}]}`
+	for _, tc := range []struct {
+		name   string
+		status int
+		keys   string
+	}{
+		{"轮询", 200, "ab"},
+		{"限流换钥", 429, "ab"},
+		{"额度冷却", 432, "abb"},
+		{"参数错误不重试", 400, "a"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &config.RouterConfig{Models: []config.ModelConfig{testModel("tavily-search", []config.KeyConfig{
+				testKey("a", "https://upstream.test"), testKey("b", "https://upstream.test"),
+			})}}
+			env := newTestEnv(t, cfg, Options{})
+			env.route("/search", jsonStep(tc.status, result), jsonStep(200, result), jsonStep(200, result))
+			const body = `{"query":"Go","search_depth":"advanced","api_key":"client-secret"}`
+			r := env.request(http.MethodPost, "search", body, nil)
+			if tc.status == 200 || tc.status == 432 {
+				if r.Code != 200 {
+					t.Fatalf("第一次搜索失败: %s", r.Body)
+				}
+				r = env.request(http.MethodPost, "search", `{"model":"tavily-search","query":"Go","search_depth":"advanced"}`, nil)
+			}
+			if tc.status == 400 && r.Code != 400 || tc.status != 400 && (r.Code != 200 || r.Body.String() != result) {
+				t.Fatalf("搜索响应: %d %s", r.Code, r.Body)
+			}
+			if len(env.transport.calls) != len(tc.keys) {
+				t.Fatalf("上游调用: %v", describeUpstreams(env.transport.calls))
+			}
+			for i, call := range env.transport.calls {
+				if call.headers["authorization"] != "Bearer sk-"+string(tc.keys[i]) || call.body != `{"query":"Go","search_depth":"advanced"}` {
+					t.Fatalf("第 %d 次上游凭据或请求体错误: %s", i+1, call.body)
+				}
+			}
+		})
+	}
+}
+
 // 本文件从**下游 HTTP 请求**这一端固化各 OpenAI 端点族的透传行为。
 //
 // internal/proxysupport 的用例只看请求体构造这一层；这里再看一步：请求确实被送到了

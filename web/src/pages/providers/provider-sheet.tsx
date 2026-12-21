@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { Search } from "lucide-react";
 import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
 import { PROVIDER_PRESETS, BrandIcon } from "@/lib/brand-icons";
@@ -12,6 +13,8 @@ import { Input } from "@/components/ui/Input";
 import { Sheet } from "@/components/ui/Sheet";
 import { CONCURRENCY_INVALID, CONCURRENCY_SUM_HINT, concurrencyLimit, concurrencyText } from "./concurrency";
 import { ROUTE_MODES } from "./route-modes";
+
+const presets = [...PROVIDER_PRESETS, { id: "tavily", label: "Tavily", baseUrl: "https://api.tavily.com", brand: null }];
 
 interface AddProviderDialogProps {
   open: boolean;
@@ -81,7 +84,7 @@ export function AddProviderDialog({ open, revision, onClose, onCreated, onRefres
         <div>
           <p className="mb-2 text-meta font-medium text-ink-2">常见供应商</p>
           <div role="group" aria-label="常见供应商" className="grid grid-cols-3 gap-2 sm:grid-cols-4">
-            {PROVIDER_PRESETS.map((preset) => {
+            {presets.map((preset) => {
               const active = preset.baseUrl.toLowerCase() === currentUrl;
               return (
                 <button
@@ -100,13 +103,16 @@ export function AddProviderDialog({ open, revision, onClose, onCreated, onRefres
                       : "border-rule bg-panel text-ink-2 hover:bg-hover hover:text-ink",
                   ].join(" ")}
                 >
-                  <BrandIcon brand={preset.brand} size={22} />
+                  {preset.brand ? <BrandIcon brand={preset.brand} size={22} /> : <Search aria-hidden size={22} />}
                   <span className="max-w-full truncate">{preset.label}</span>
                 </button>
               );
             })}
           </div>
         </div>
+        {currentUrl === "https://api.tavily.com" ? (
+          <p className="text-meta text-ink-2">添加后，将每把 Key 绑定到同一个 tavily-search 路由，即可通过 POST /search 自动轮换。</p>
+        ) : null}
         <Field label="名称" required>
           <Input value={id} onChange={(event) => setId(event.target.value)} placeholder="例如 openai" />
         </Field>

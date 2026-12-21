@@ -266,9 +266,12 @@ const videoDefaultModel = config.UNIFIED_MODEL_ID
 
 // defaultModelForPath 返回「该路径在载荷没有 model 时可用的默认模型名」。
 //
-// 只有两类路径有默认模型：结构化决策端点（decide / classify）与视频族。其余路径仍
+// 结构化决策、视频与 Tavily 搜索有默认模型。其余路径仍
 // 返回不存在，保持参照实现的 400 文案。
 func defaultModelForPath(path string) (string, bool) {
+	if endpoint.FamilyOf(path) == endpoint.FamilyTavily {
+		return endpoint.TavilySearchModel, true
+	}
 	if isDecisionEndpoint(path) {
 		return decisionEndpointModel, true
 	}
@@ -475,6 +478,13 @@ func UpstreamBody(
 	taskParams *canonical.Value,
 	path string,
 ) ([]byte, error) {
+	// Tavily 原生请求没有 model，且不应让旧客户端的 api_key 覆盖池中选出的凭据。
+	if endpoint.FamilyOf(path) == endpoint.FamilyTavily {
+		search := payload.Clone()
+		search.DeleteKey("model")
+		search.DeleteKey("api_key")
+		return []byte(canonical.DumpsOrdered(search)), nil
+	}
 	if payload.Len() == 0 || payload.Lookup("model") == nil {
 		return body, nil
 	}

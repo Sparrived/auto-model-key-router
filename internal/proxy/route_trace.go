@@ -163,7 +163,7 @@ func (h *Handler) beginRouteTrace(r *http.Request, authHeaders http.Header, cfg 
 
 func traceProtocolName(format string) *string {
 	switch format {
-	case "gemini/generateContent", "gemini/streamGenerateContent", "chat/completions", "messages", "responses", "messages/count_tokens", "embeddings", "images/generations", "images/edits", "audio/speech", "audio/transcriptions", "audio/translations", "videos", "rerank":
+	case "gemini/generateContent", "gemini/streamGenerateContent", "chat/completions", "messages", "responses", "messages/count_tokens", "embeddings", "images/generations", "images/edits", "audio/speech", "audio/transcriptions", "audio/translations", "videos", "rerank", "search":
 		return tracePtr(format)
 	}
 	return nil
