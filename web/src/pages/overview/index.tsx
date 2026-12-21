@@ -455,14 +455,15 @@ function OverviewPage() {
   const [windshieldView, setWindshieldView] = useState<WindshieldView>("topology");
   const [flowMetric, setFlowMetric] = useState<FlowMetric>("requests");
   const [streamFilter, setStreamFilter] = useState<StreamFilter>("all");
-  const [streamPaused, setStreamPaused] = useState(false);
+  const [pausedStream, setPausedStream] = useState<{ key: string; items: RequestItem[] } | null>(null);
   const [leftCollapsed, setLeftCollapsed] = useState(false);
   const [showTrends, setShowTrends] = useState(true);
   const [selection, setSelection] = useState<CockpitSelection | null>(null);
   const [detailItem, setDetailItem] = useState<RequestItem | null>(null);
 
-  const mainOptions = { ...rangeQuery, bucketSeconds, limit: 0, ...filters };
-  const streamOptions = { ...rangeQuery, bucketSeconds, limit: 40, ...filters };
+  // 同一次查询返回快照、趋势和最近请求；悬停只冻结当前筛选条件下的列表。
+  const mainOptions = { ...rangeQuery, bucketSeconds, limit: 40, ...filters };
+  const streamKey = JSON.stringify(mainOptions);
   const sparkOptions = { hours: 1, bucketSeconds: 60, ...filters };
   const keyUsageOptions = { ...rangeQuery, ...filters };
   const costOptions = { ...rangeQuery, groupBy: "upstream_model" as const, rankBy: "requests" as const, limit: 50, ...filters };
@@ -474,13 +475,6 @@ function OverviewPage() {
     queryFn: () => api.filteredMetrics(mainOptions),
     placeholderData: keepPreviousData,
     refetchInterval: 10000,
-    refetchIntervalInBackground: false,
-  });
-  const streamQuery = useQuery<FilteredMetricsResponse>({
-    queryKey: queryKeys.filteredMetrics(streamOptions),
-    queryFn: () => api.filteredMetrics(streamOptions),
-    placeholderData: keepPreviousData,
-    refetchInterval: streamPaused ? false : 10000,
     refetchIntervalInBackground: false,
   });
   const sparkQuery = useQuery<FilteredMetricsResponse>({
@@ -554,7 +548,8 @@ function OverviewPage() {
   const total = snapshot?.total;
   const successRate = statsSuccessRate(total);
   const avgTtft = statsAvgTtft(total);
-  const streamItems = streamQuery.data?.requests?.items ?? [];
+  const streamPaused = pausedStream?.key === streamKey;
+  const streamItems = streamPaused ? pausedStream.items : mainQuery.data?.requests?.items ?? [];
   const routes = routesQuery.data?.routes ?? [];
   const providers = providersQuery.data?.providers ?? [];
   const freezes = freezesQuery.data?.freezes ?? [];
@@ -1088,13 +1083,13 @@ function OverviewPage() {
               variant="ghost"
               size="sm"
               leadingIcon={<RefreshCw aria-hidden className="size-3.5" />}
-              onClick={() => { void streamQuery.refetch(); }}
+              onClick={() => { setPausedStream(null); void mainQuery.refetch(); }}
             >
               刷新
             </Button>
           </div>
         }
-        busy={streamQuery.isFetching && Boolean(streamQuery.data)}
+        busy={!streamPaused && mainQuery.isFetching && Boolean(mainQuery.data)}
         padding={false}
       >
         <div className="border-b border-rule px-3.5 py-2.5">
@@ -1115,11 +1110,13 @@ function OverviewPage() {
         </div>
         <div
           className="max-h-[420px] overflow-auto"
-          onMouseEnter={() => setStreamPaused(true)}
-          onMouseLeave={() => setStreamPaused(false)}
+          onMouseEnter={() => {
+            if (mainQuery.data && !mainQuery.isPlaceholderData) setPausedStream({ key: streamKey, items: streamItems });
+          }}
+          onMouseLeave={() => setPausedStream(null)}
         >
-          {streamQuery.isError ? (
-            <div className="p-4"><Banner tone="critical" title="请求流读取失败">{String((streamQuery.error as Error)?.message || streamQuery.error)}</Banner></div>
+          {mainQuery.isError && !streamPaused ? (
+            <div className="p-4"><Banner tone="critical" title="请求流读取失败">{String((mainQuery.error as Error)?.message || mainQuery.error)}</Banner></div>
           ) : visibleStream.length ? (
             <div role="list" aria-label="实时请求流">
               {visibleStream.map((item) => (

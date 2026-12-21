@@ -1,7 +1,7 @@
 // 概览页验收：成本缺失时不能伪装成 $0、筛选必须传到同一组读数、实时流计数与筛选
 // 必须来自真实返回的请求行。测试通过用户可见的控件操作，不读组件内部状态。
 
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -150,7 +150,8 @@ function json(body: unknown, status = 200): Response {
 
 function renderPage() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
-  return render(<QueryClientProvider client={client}><ConfirmProvider><OverviewPage /></ConfirmProvider></QueryClientProvider>);
+  render(<QueryClientProvider client={client}><ConfirmProvider><OverviewPage /></ConfirmProvider></QueryClientProvider>);
+  return client;
 }
 
 beforeEach(() => {
@@ -193,6 +194,25 @@ describe("概览页", () => {
       expect(call.search.get("model_id")).toBe("gpt-4o-mini");
       expect(call.search.get("success")).toBe("false");
     }
+  });
+
+  it("概览与请求流共用一次查询，悬停保留旧行，移开显示最新结果", async () => {
+    const streamItems = [...STREAM_ITEMS];
+    const calls = installFetch({ streamItems });
+    const user = userEvent.setup();
+    const client = renderPage();
+    const list = await screen.findByRole("list", { name: "实时请求流" });
+    const mainCalls = () => calls.filter(({ path, search }) =>
+      path === "/ui/filtered-metrics.json" && search.get("hours") === "6" && search.get("limit") !== "200",
+    );
+    expect(mainCalls()).toHaveLength(1);
+    await user.hover(list);
+    streamItems.pop();
+    await act(async () => { await client.refetchQueries({ type: "active" }); });
+    expect(mainCalls()).toHaveLength(2);
+    expect(within(list).getAllByRole("button")).toHaveLength(5);
+    await user.unhover(list);
+    await waitFor(() => expect(within(list).getAllByRole("button")).toHaveLength(4));
   });
 
   it("实时请求流按返回行计数，失败页签只留下失败行", async () => {
