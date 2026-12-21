@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go" alt="Go Version" />
-  <img src="https://img.shields.io/badge/Release-v7.4.2-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Release-v7.5.0-blue?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20|%20macOS%20|%20Linux-lightgrey?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Docker-GHCR%20Ready-2496ED?style=flat-square&logo=docker" alt="Docker" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" />
@@ -129,7 +129,7 @@ curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/mas
 
 > 默认安装至 `/usr/local/bin`（若无 root 权限自动降级至 `~/.local/bin`）。支持通过环境变量指定版本与路径：
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 7.4.2
+> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 7.5.0
 > ```
 
 #### Windows (PowerShell)
@@ -229,6 +229,19 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "messages": [{"role": "user", "content": "你好，请用一句话介绍你自己！"}]
   }'
 ```
+
+#### Tavily 搜索（多 Key 轮询）
+
+在「供应商」中选择 **Tavily**（`https://api.tavily.com`），逐个添加不同名称的 Key。每次添加后勾选 `tavily-search` 并保存模型。官方地址通过 `GET /usage` 验证凭据，不发起付费搜索。在「模型路由」确认这些 Key 都绑定到 `tavily-search`，策略为 `round_robin`。
+
+```bash
+curl http://127.0.0.1:8000/search \
+  -H "Authorization: Bearer $AMKR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"Go 语言最新版本","max_results":3}'
+```
+
+客户端使用 AMKR 本地密钥，无需提供 Tavily Key 或 `model`。`POST /v1/search` 也可用。遇到限流（429）或额度用尽（432、402），网关会在请求预算内尝试下一把可用 Key；普通参数错误不会换 Key 重试。
 
 #### 调用固化参数的任务路由 (`TASK_XXXXXX`)
 
@@ -467,6 +480,7 @@ AMKR 提供强大的命令行工具集，可在无桌面终端或脚本环境中
 | | `/v1/audio/*` | `POST` | 语音合成（TTS）、转写（STT）与翻译 |
 | | `/v1/videos/*` | `POST` | 视频生成与状态轮询 |
 | | `/v1/rerank` | `POST` | 文档相关性重排序 |
+| Tavily | `/search`、`/v1/search` | `POST` | 搜索，默认路由 `tavily-search` |
 | **Claude Code** | `/v1/messages` | `POST` | Anthropic Messages 协议，支持流式与缓存 Token 统计 |
 | **Codex 兼容** | `/v1/responses` | `POST` | OpenAI Responses 协议直通 |
 | **指标与事件** | `/metrics` | `GET` | 实时速率（RPM/TPM）与窗口统计指标 |

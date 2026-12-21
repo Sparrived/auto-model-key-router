@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+## [7.5.0] - 2026-12-21
+
+### 新增
+
+- **Tavily 搜索多 Key 路由。** 使用 AMKR 本地密钥调用 `POST /search` 或 `POST /v1/search`，无需传 `model`。将多个 Key 绑定到 `tavily-search` 即可轮询；限流或额度耗尽时，在重试预算内自动切换可用 Key。
+- 供应商页面新增 Tavily 预设。官方地址使用 `GET /usage` 验证密钥，不消耗搜索额度。
+
 ## [7.4.2] - 2026-12-19
 
 ### 修复

@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go" alt="Go Version" />
-  <img src="https://img.shields.io/badge/Release-v7.4.2-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Release-v7.5.0-blue?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20|%20macOS%20|%20Linux-lightgrey?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Docker-GHCR%20Ready-2496ED?style=flat-square&logo=docker" alt="Docker" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" />
@@ -129,7 +129,7 @@ curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/mas
 
 > Installs to `/usr/local/bin` (falls back to `~/.local/bin` without root privileges). You can specify a version or directory:
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 7.4.2
+> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 7.5.0
 > ```
 
 #### Windows (PowerShell)
@@ -229,6 +229,19 @@ curl http://127.0.0.1:8000/v1/chat/completions \
     "messages": [{"role": "user", "content": "Hello via AMKR!"}]
   }'
 ```
+
+#### Tavily Search with multiple keys
+
+Under **Providers**, select **Tavily** (`https://api.tavily.com`). Add each key with a distinct name, select `tavily-search` and save the binding each time. The official endpoint is checked via `GET /usage` without running a paid search. Under **Model Routing**, verify that `tavily-search` lists all keys and uses `round_robin`.
+
+```bash
+curl http://127.0.0.1:8000/search \
+  -H "Authorization: Bearer $AMKR_API_KEY" \
+  -H "Content-Type: application/json" \
+  -d '{"query":"latest Go release","max_results":3}'
+```
+
+Use your local AMKR token. No Tavily key or `model` is needed. `POST /v1/search` also works. Within the request budget, AMKR tries the next available key on rate limits (429) or exhausted credits (432, 402), but not on invalid parameters.
 
 #### Calling Parameter-Locked Task Routes (`TASK_XXXXXX`)
 
@@ -464,6 +477,7 @@ AMKR uses a JSON configuration file (with automatic backward-compatible schema m
 | | `/v1/audio/*` | `POST` | Speech synthesis (TTS), transcription (STT), and translation |
 | | `/v1/videos/*` | `POST` | Video generation endpoints |
 | | `/v1/rerank` | `POST` | Document reranking endpoint |
+| Tavily | `/search`, `/v1/search` | `POST` | Search via `tavily-search` by default |
 | **Claude Code** | `/v1/messages` | `POST` | Anthropic Messages protocol forwarding with cache token accounting |
 | **Codex** | `/v1/responses` | `POST` | OpenAI Responses protocol pass-through |
 | **Metrics & Events** | `/metrics` | `GET` | Real-time rates (RPM/TPM) and sliding window statistics |
