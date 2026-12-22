@@ -27,6 +27,10 @@ type CPAInstance struct {
 	Label         string
 	BaseURL       string
 	ManagementKey string
+	CollectUsage  bool
+	Worker        bool
+	AutoStart     bool
+	WorkerKey     string `json:"-"`
 }
 
 // CPAInstances 返回配置里的 CPA 实例如射；缺失时返回空对象，**不写入配置**。
@@ -57,6 +61,10 @@ func ReplaceCPAInstances(data *canonical.Value, incoming *canonical.Value) error
 	if incoming == nil || !incoming.IsObject() {
 		return opErr(422, "instances 必须是对象")
 	}
+	previous, err := CPAInstances(data)
+	if err != nil {
+		return err
+	}
 	normalized := canonical.NewObject()
 	for _, id := range incoming.Obj.Keys() {
 		raw, _ := incoming.Obj.Get(id)
@@ -70,11 +78,35 @@ func ReplaceCPAInstances(data *canonical.Value, incoming *canonical.Value) error
 		if normalized.Obj.Has(trimmed) {
 			return opErrf(409, "实例 ID 重复: %s", trimmed)
 		}
+		// Web 清单只能编辑已托管实例的名称和采集选项，不能把外部地址变成启动指令。
+		old := previous.Lookup(trimmed)
+		managed, _ := old.Lookup("worker").AsBool()
+		requested, _ := raw.Lookup("worker").AsBool()
+		if managed != requested || (raw.Lookup("worker") != nil && !raw.Lookup("worker").IsBool()) {
+			return opErrf(422, "实例 %s 的托管方式只能在本机配置中设置", trimmed)
+		}
+		if managed {
+			if raw.Lookup("base_url").StringValue() != old.Lookup("base_url").StringValue() || raw.Lookup("management_key").StringValue() != "" || raw.Lookup("worker_api_key") != nil || raw.Lookup("auto_start") != nil {
+				return opErrf(422, "托管实例 %s 的地址、密钥和自启动只能在本机修改", trimmed)
+			}
+			copy := old.Clone()
+			for _, name := range []string{"label", "collect_usage"} {
+				if v := raw.Lookup(name); v != nil {
+					copy.SetKey(name, v)
+				}
+			}
+			raw = copy
+		}
 		entry, err := normalizeCPAInstance(raw, trimmed)
 		if err != nil {
 			return err
 		}
 		normalized.SetKey(trimmed, entry)
+	}
+	for _, id := range previous.Obj.Keys() {
+		if managed, _ := previous.Lookup(id).Lookup("worker").AsBool(); managed && !normalized.Obj.Has(id) {
+			return opErrf(422, "托管实例 %s 只能在本机移除", id)
+		}
 	}
 	data.SetKey(cpaInstancesKey, normalized)
 	// 实例被删掉后，指向它的账号级冻结策略也失去了 target：同一次写操作里一并清掉，
@@ -99,6 +131,9 @@ func normalizeCPAInstance(raw *canonical.Value, id string) (*canonical.Value, er
 		return nil, err
 	}
 	keyRaw := raw.Lookup("management_key")
+	if v := raw.Lookup("collect_usage"); v != nil && !v.IsBool() {
+		return nil, opErrf(422, "实例 %s 的 collect_usage 必须是布尔值", id)
+	}
 	if !keyRaw.IsString() {
 		return nil, opErrf(422, "实例 %s 的 management_key 必须是字符串", id)
 	}
@@ -142,6 +177,12 @@ func ParseCPAInstances(data *canonical.Value) ([]CPAInstance, error) {
 			}
 			item.BaseURL = strings.TrimRight(strings.TrimSpace(raw.Lookup("base_url").StringValue()), "/")
 			item.ManagementKey = strings.TrimSpace(raw.Lookup("management_key").StringValue())
+			item.CollectUsage, _ = raw.Lookup("collect_usage").AsBool()
+			item.Worker, _ = raw.Lookup("worker").AsBool()
+			if item.Worker {
+				item.AutoStart, _ = raw.Lookup("auto_start").AsBool()
+				item.WorkerKey = raw.Lookup("worker_api_key").StringValue()
+			}
 		}
 		out = append(out, item)
 	}

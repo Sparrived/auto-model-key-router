@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/auth"
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
+	"github.com/Sparrived/auto-model-key-router/internal/cpaworker"
 	"github.com/Sparrived/auto-model-key-router/internal/eventbus"
 	"github.com/Sparrived/auto-model-key-router/internal/health"
 	"github.com/Sparrived/auto-model-key-router/internal/keypool"
@@ -321,6 +323,23 @@ func New(options Options) (*App, error) {
 		Logger: options.Logger,
 	})
 	app.api.QuotaGuard = app.guard
+	if executable, err := os.Executable(); err == nil && app.opsEnabled && app.configPath != "" {
+		name := "amkr-cpa-worker"
+		if goruntime.GOOS == "windows" {
+			name += ".exe"
+		}
+		app.api.BindCPAWorkers(cpaworker.New(filepath.Join(filepath.Dir(executable), name), filepath.Join(filepath.Dir(app.configPath), "cpa-workers")))
+	}
+	app.api.WithQuotaHistory = func(use func(*metrics.Store)) {
+		lease, err := app.manager.Acquire()
+		if err != nil {
+			return
+		}
+		defer lease.Release()
+		if store := metricsStoreOf(lease.Resources); store != nil {
+			use(store)
+		}
+	}
 
 	traceDir := options.RouteTraceCacheDir
 	if traceDir == "" {
@@ -382,7 +401,16 @@ func New(options Options) (*App, error) {
 	app.guardDone = make(chan struct{})
 	go func() {
 		defer close(app.guardDone)
+		workerDone := make(chan struct{})
+		go func() { defer close(workerDone); app.api.StartCPAWorkers(guardCtx) }()
+		usageDone := make(chan struct{})
+		go func() {
+			defer close(usageDone)
+			app.api.RunCPAUsage(guardCtx)
+		}()
 		app.guard.Run(guardCtx)
+		<-usageDone
+		<-workerDone
 	}()
 	// 广播循环最后启动：它要读 app.eventBus 与 app.broadcaster，而且必须在 Handler
 	// 可用之前就绪（第一个 /ws/events 连接会立刻触发一次 metrics_snapshot 广播）。
@@ -419,6 +447,9 @@ func (a *App) Close() error {
 			a.pricingStop()
 		}
 		err = a.manager.Close()
+		if a.api.Workers != nil {
+			err = errors.Join(err, a.api.Workers.Close())
+		}
 		if closeErr := a.routeTraces.Close(); closeErr != nil && a.options.Logger != nil {
 			a.options.Logger.Warn("关闭选路追踪存储失败")
 		}

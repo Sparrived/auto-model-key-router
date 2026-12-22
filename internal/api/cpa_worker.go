@@ -1,0 +1,167 @@
+package api
+
+import (
+	"context"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/Sparrived/auto-model-key-router/internal/canonical"
+	"github.com/Sparrived/auto-model-key-router/internal/configops"
+	"github.com/Sparrived/auto-model-key-router/internal/cpaworker"
+)
+
+func publicCPAInstances(data *canonical.Value) (*canonical.Value, error) {
+	instances, err := configops.CPAInstances(data)
+	if err != nil {
+		return nil, err
+	}
+	out := instances.Clone()
+	for _, id := range out.Obj.Keys() {
+		row := out.Lookup(id)
+		if managed, _ := row.Lookup("worker").AsBool(); managed {
+			row.DeleteKey("management_key")
+			row.DeleteKey("worker_api_key")
+		}
+	}
+	return out, nil
+}
+
+func workerSpec(inst configops.CPAInstance) (cpaworker.Spec, bool) {
+	const prefix = "http://127.0.0.1:"
+	port, err := strconv.Atoi(strings.TrimPrefix(inst.BaseURL, prefix))
+	if !inst.Worker || !cpaworker.ValidID(inst.ID) || err != nil || port < 1024 || port > 65535 || inst.BaseURL != prefix+strconv.Itoa(port) || inst.ManagementKey == inst.WorkerKey {
+		return cpaworker.Spec{}, false
+	}
+	for _, key := range []string{inst.ManagementKey, inst.WorkerKey} {
+		if len(key) < 32 || len(key) > 64 || strings.IndexFunc(key, func(r rune) bool { return r < 33 || r > 126 }) >= 0 {
+			return cpaworker.Spec{}, false
+		}
+	}
+	return cpaworker.Spec{ID: inst.ID, Port: port, ManagementKey: inst.ManagementKey, APIKey: inst.WorkerKey}, true
+}
+
+// 在开放 HTTP 服务前固定本机许可的实例，后续导入配置和热重载不能扩大进程控制范围。
+func (s *Server) BindCPAWorkers(manager *cpaworker.Manager) {
+	if !s.OpsEnabled || manager == nil {
+		return
+	}
+	data, err := s.managementConfigData()
+	if err != nil {
+		return
+	}
+	instances, err := configops.ParseCPAInstances(data)
+	if err != nil {
+		return
+	}
+	s.Workers = manager
+	s.workerSpecs = map[string]cpaworker.Spec{}
+	for _, inst := range instances {
+		if spec, ok := workerSpec(inst); ok {
+			s.workerSpecs[inst.ID] = spec
+			if inst.AutoStart {
+				s.workerAuto = append(s.workerAuto, spec)
+			}
+		}
+	}
+}
+
+func (s *Server) StartCPAWorkers(ctx context.Context) {
+	for _, spec := range s.workerAuto {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.Workers.Start(ctx, spec); err != nil && ctx.Err() == nil {
+			s.logger().Warn("托管 CPA Worker 启动失败", "instance", spec.ID, "error", err)
+		}
+	}
+}
+
+func (s *Server) workerStatus(inst configops.CPAInstance) cpaworker.Status {
+	if !s.OpsEnabled || s.Workers == nil {
+		return cpaworker.Status{State: "disabled"}
+	}
+	if spec, ok := workerSpec(inst); !ok || spec != s.workerSpecs[inst.ID] {
+		return cpaworker.Status{State: "disabled", Error: "检查托管实例的本机配置并重启 AMKR"}
+	}
+	return s.Workers.Status(inst.ID)
+}
+
+// 停止时端口可能已被其他程序占用，所有管理路径都不能再向该端口发送管理密钥。
+func (s *Server) cpaInstances(data *canonical.Value) ([]configops.CPAInstance, error) {
+	instances, err := configops.ParseCPAInstances(data)
+	for i, inst := range instances {
+		if inst.Worker && s.workerStatus(inst).State != "running" {
+			instances[i].ManagementKey = ""
+		}
+	}
+	return instances, err
+}
+
+func localWorkerRequest(r *http.Request) bool {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil || !net.ParseIP(host).IsLoopback() {
+		return false
+	}
+	for _, header := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP"} {
+		if r.Header.Get(header) != "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (s *Server) handleWorkerAction(w http.ResponseWriter, r *http.Request) {
+	s.run(w, http.StatusOK, func() (*canonical.Value, error) {
+		cfg, err := s.authorizedConfig(r)
+		if err != nil {
+			return nil, err
+		}
+		if !localWorkerRequest(r) || cfg.LocalAPIKey == "" {
+			return nil, httpErrorf(403, "仅允许已配置主密钥的本机直连运维")
+		}
+		id, action := r.PathValue("instance_id"), r.PathValue("action")
+		spec, ok := s.workerSpecs[id]
+		if !ok || s.Workers == nil {
+			return nil, httpErrorf(409, "实例未绑定本机 Worker，请检查配置并重启 AMKR")
+		}
+		if action != "start" && action != "stop" && action != "restart" {
+			return nil, httpErrorf(404, "未知 Worker 操作")
+		}
+		if action != "stop" {
+			data, err := s.managementConfigData()
+			if err != nil {
+				return nil, err
+			}
+			instances, err := configops.ParseCPAInstances(data)
+			if err != nil {
+				return nil, err
+			}
+			bound := false
+			for _, inst := range instances {
+				if current, valid := workerSpec(inst); valid && current == spec {
+					bound = true
+					break
+				}
+			}
+			if !bound {
+				return nil, httpErrorf(409, "托管配置已变更，请重启 AMKR")
+			}
+		}
+		if action != "start" {
+			if err := s.Workers.Stop(r.Context(), id); err != nil {
+				return nil, httpErrorf(409, "Worker 停止失败: %s", err)
+			}
+		}
+		if action != "stop" {
+			if err := s.Workers.Start(r.Context(), spec); err != nil {
+				return nil, httpErrorf(409, "Worker 启动失败: %s", err)
+			}
+		}
+		if s.QuotaGuard != nil {
+			s.QuotaGuard.Trigger()
+		}
+		return canonicalFromAny(s.Workers.Status(id))
+	})
+}

@@ -72,6 +72,7 @@ func TestReplaceCPAInstancesRejectsBadInput(t *testing.T) {
 	}{
 		{"不是对象", `[]`, 422},
 		{"实例不是对象", `{"a":"http://x"}`, 422},
+		{"采集必须明确布尔值", `{"a":{"base_url":"https://x.example","management_key":"mk","collect_usage":"true"}}`, 422},
 		{"base_url 不是字符串", `{"a":{"base_url":1,"management_key":"mk"}}`, 422},
 		{"base_url 缺 scheme", `{"a":{"base_url":"cpa.example","management_key":"mk"}}`, 422},
 		{"base_url 是非法子协议", `{"a":{"base_url":"ftp://cpa.example","management_key":"mk"}}`, 422},

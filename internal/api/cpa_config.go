@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
-	"github.com/Sparrived/auto-model-key-router/internal/configops"
 )
 
 // CPA 配置与账号写操作只开放明确字段。配置树和凭据字段里含有上游密钥、OAuth token
@@ -37,13 +36,16 @@ func (s *Server) cpaClientForInstance(r *http.Request, instanceID string) (cpaMa
 	if err != nil {
 		return cpaManagementClient{}, err
 	}
-	instances, err := configops.ParseCPAInstances(data)
+	instances, err := s.cpaInstances(data)
 	if err != nil {
 		return cpaManagementClient{}, err
 	}
 	for _, instance := range instances {
 		if instance.ID != instanceID {
 			continue
+		}
+		if instance.Worker && strings.HasSuffix(r.URL.Path, "/runtime-config") {
+			return cpaManagementClient{}, httpErrorf(409, "托管 Worker 配置由宿主生成")
 		}
 		if instance.BaseURL == "" || instance.ManagementKey == "" {
 			return cpaManagementClient{}, httpErrorf(http.StatusConflict, "实例缺少 base_url 或 management_key，请先补全")

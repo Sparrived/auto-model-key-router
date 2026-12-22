@@ -24,15 +24,16 @@ import (
 // 也能把「还有多少」与「为什么是这么多」分开呈现——Antigravity 的双组双窗口正是靠
 // group 才说得清：Gemini 与 Claude/GPT 各有一套 5 小时 + 周期额度。
 type cpaQuotaWindow struct {
-	Key         string  `json:"key"`
-	Label       string  `json:"label"`
-	Window      string  `json:"window,omitempty"`
-	Group       string  `json:"group,omitempty"`
-	Description string  `json:"description,omitempty"`
-	Remaining   float64 `json:"remaining"`
-	ResetAt     string  `json:"reset_at,omitempty"`
-	Status      string  `json:"status,omitempty"`
-	Source      string  `json:"source"`
+	Key         string         `json:"key"`
+	Label       string         `json:"label"`
+	Window      string         `json:"window,omitempty"`
+	Group       string         `json:"group,omitempty"`
+	Description string         `json:"description,omitempty"`
+	Remaining   float64        `json:"remaining"`
+	ResetAt     string         `json:"reset_at,omitempty"`
+	Status      string         `json:"status,omitempty"`
+	Source      string         `json:"source"`
+	Forecast    *quotaForecast `json:"forecast,omitempty"`
 }
 
 // quotaWindowLabel 把上游的窗口名归一成界面上那套话术。

@@ -132,7 +132,7 @@ func (s *Server) handleListCPAResetCredits(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			return nil, err
 		}
-		instances, err := configops.ParseCPAInstances(data)
+		instances, err := s.cpaInstances(data)
 		if err != nil {
 			return nil, err
 		}
@@ -263,7 +263,7 @@ func (s *Server) handleUseCPAResetCredit(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			return nil, err
 		}
-		instances, err := configops.ParseCPAInstances(data)
+		instances, err := s.cpaInstances(data)
 		if err != nil {
 			return nil, err
 		}

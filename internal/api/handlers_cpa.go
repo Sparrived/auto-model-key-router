@@ -14,6 +14,7 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 	"github.com/Sparrived/auto-model-key-router/internal/configops"
+	"github.com/Sparrived/auto-model-key-router/internal/cpaworker"
 	"github.com/Sparrived/auto-model-key-router/internal/quota"
 )
 
@@ -58,7 +59,7 @@ func (s *Server) handleListCPAInstances(w http.ResponseWriter, r *http.Request) 
 		if err != nil {
 			return nil, err
 		}
-		instances, err := configops.CPAInstances(data)
+		instances, err := publicCPAInstances(data)
 		if err != nil {
 			return nil, err
 		}
@@ -91,7 +92,7 @@ func (s *Server) handleReplaceCPAInstances(w http.ResponseWriter, r *http.Reques
 		if err != nil {
 			return nil, err
 		}
-		instances, err := configops.CPAInstances(data)
+		instances, err := publicCPAInstances(data)
 		if err != nil {
 			return nil, err
 		}
@@ -117,6 +118,10 @@ type cpaAccountsReport struct {
 
 // cpaInstanceAccountReport 是一个实例的账号清单；实例级失败只影响它自己这一块。
 type cpaInstanceAccountReport struct {
+	Worker       *cpaworker.Status `json:"worker,omitempty"`
+	collectUsage bool
+	UsageStatus  string `json:"usage_status,omitempty"`
+
 	ID         string       `json:"id"`
 	Label      string       `json:"label"`
 	BaseURL    string       `json:"base_url"`
@@ -169,6 +174,11 @@ type cpaAccountsResponse struct {
 // size 等：那些是 CPA 本地排查用的。id_token 里的 chatgpt_account_id 只在服务端代查
 // Codex 重置卡时使用（见 cpa_reset_credits.go），不会出现在响应里。
 type cpaAccount struct {
+	UsageToday *accountUsage `json:"usage_today,omitempty"`
+	UsageMonth *accountUsage `json:"usage_month,omitempty"`
+
+	quotaObservedAt string // 取被动快照或现场探测的时间，不用清单读取时间代替。
+
 	AuthIndex     string            `json:"auth_index"`
 	Name          string            `json:"name"`
 	Provider      string            `json:"provider"`
@@ -274,11 +284,19 @@ func (s *Server) handleListCPAAccounts(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		report := s.collectAccountsReport(r.Context(), cfg, instances)
+		if !localWorkerRequest(r) || cfg.LocalAPIKey == "" {
+			for i := range report.Instances {
+				if report.Instances[i].Worker != nil {
+					report.Instances[i].Worker = &cpaworker.Status{State: "disabled"}
+				}
+			}
+		}
 		// 页面刷新 = 立即评估：把刚采到的读数直接交给评估器，不重新扇出（设计稿 4/6.2）。
 		// 评估器未装配（嵌入/测试）时这一步跳过，响应里的冻结字段退化成空。
 		if s.QuotaGuard != nil {
 			s.QuotaGuard.ApplyReport(report)
 		}
+		s.trackQuota(r.Context(), report, true)
 		return canonicalFromAny(s.cpaAccountsView(cfg, report))
 	})
 }
@@ -341,13 +359,15 @@ func (s *Server) cpaAccountsView(cfg *config.RouterConfig, report cpaAccountsRep
 		}
 		instances = append(instances, cpaInstanceAccountView{
 			cpaInstanceAccountReport: cpaInstanceAccountReport{
-				ID:         instance.ID,
-				Label:      instance.Label,
-				BaseURL:    instance.BaseURL,
-				OK:         instance.OK,
-				Error:      instance.Error,
-				ObservedAt: instance.ObservedAt,
-				Accounts:   accounts,
+				Worker:      instance.Worker,
+				UsageStatus: instance.UsageStatus,
+				ID:          instance.ID,
+				Label:       instance.Label,
+				BaseURL:     instance.BaseURL,
+				OK:          instance.OK,
+				Error:       instance.Error,
+				ObservedAt:  instance.ObservedAt,
+				Accounts:    accounts,
 			},
 			LinkedProviders:       append([]string{}, providersByInstance[instance.ID]...),
 			AllAccountsExhausted:  allExhausted,
@@ -428,10 +448,19 @@ func (s *Server) collectCPAAccounts(ctx context.Context, instances []configops.C
 // collectCPAInstance 读一个实例的账号清单，再按需补额度。
 func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAInstance) cpaInstanceAccountReport {
 	report := cpaInstanceAccountReport{
-		ID:       instance.ID,
-		Label:    instance.Label,
-		BaseURL:  instance.BaseURL,
-		Accounts: []cpaAccount{},
+		collectUsage: instance.CollectUsage,
+		ID:           instance.ID,
+		Label:        instance.Label,
+		BaseURL:      instance.BaseURL,
+		Accounts:     []cpaAccount{},
+	}
+	if instance.Worker {
+		status := s.workerStatus(instance)
+		report.Worker = &status
+		if status.State != "running" {
+			report.Error = "托管 CPA Worker 未就绪"
+			return report
+		}
 	}
 	// 手改配置或旧版本写下的残缺实例：报在它自己这一块上，别让整个看板失败。
 	if instance.BaseURL == "" || instance.ManagementKey == "" {
@@ -453,6 +482,8 @@ func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAI
 		// 都要按同一个 provider 解析。
 		provider := firstNonEmpty(file.Provider, file.Type)
 		account := cpaAccount{
+			quotaObservedAt: file.Quota.ObservedAt,
+
 			AuthIndex:      file.AuthIndex,
 			Name:           file.Name,
 			Provider:       provider,
@@ -567,6 +598,7 @@ func (s *Server) fillQuotaWindows(ctx context.Context, client cpaManagementClien
 			// 档位是同一次响应里的三样东西，只回余额、不回窗口的插件（计费类插件常见）
 			// 否则会被判成「什么都没给」。
 			if windows := quotaProbeWindows(response); len(windows) > 0 {
+				accounts[index].quotaObservedAt = time.Now().UTC().Format(time.RFC3339)
 				accounts[index].Windows = windows
 				accounts[index].QuotaError = ""
 			}

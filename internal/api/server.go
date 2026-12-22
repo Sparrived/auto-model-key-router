@@ -17,7 +17,9 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 	"github.com/Sparrived/auto-model-key-router/internal/configops"
 	"github.com/Sparrived/auto-model-key-router/internal/configservice"
+	"github.com/Sparrived/auto-model-key-router/internal/cpaworker"
 	"github.com/Sparrived/auto-model-key-router/internal/health"
+	"github.com/Sparrived/auto-model-key-router/internal/metrics"
 	"github.com/Sparrived/auto-model-key-router/internal/quota"
 	"github.com/Sparrived/auto-model-key-router/internal/updatecheck"
 )
@@ -99,6 +101,9 @@ type Server struct {
 	// 它与 QuotaFreezes 分开注入：嵌入方可能只想要冻结表（读状态）却不要后台巡检，
 	// 两者的 nil 语义因此不同，不能用一个字段兼表。
 	QuotaGuard *QuotaGuard
+	// WithQuotaHistory 在当前运行时租约内访问指标库，不跨热重载保留数据库指针。
+	WithQuotaHistory func(func(*metrics.Store))
+	usagePolls       sync.Map // 实例摘要 → cpaPollState；只有采集循环写，看板只读。
 
 	// ProbeKeyCapability 对应 config_editor.probe_key_capability。
 	//
@@ -132,7 +137,10 @@ type Server struct {
 	// 为 false 时这些 URL **完全不注册**，落进兜底 404（{"detail":"Not Found"}），
 	// 与 Python 的行为一致（迁移方案：运维接口在 ops_enabled=false 时整体 404）。
 	// 零值是 false，因此既不改变既有管理路由的行为，也要求装配层显式打开。
-	OpsEnabled bool
+	OpsEnabled  bool
+	Workers     *cpaworker.Manager
+	workerSpecs map[string]cpaworker.Spec
+	workerAuto  []cpaworker.Spec
 	// Version 是 `GET /api/tool` 汇报的进程版本，对应 ops_api.py:163 的 __version__。
 	// 装配层用 ldflags 注入的版本号填充（迁移方案「版本单一来源」）；为空时响应里
 	// version 是空串——不会静默冒充某个版本。
@@ -210,6 +218,9 @@ func (s *Server) Handler() http.Handler {
 		// OpsEnabled 为 false 时一条都不注册——参照实现里 /api/logs 等会落进
 		// Starlette 的 404 {"detail":"Not Found"}，这里由下面的兜底处理器复刻。
 		s.RegisterOps(mux)
+		const workerAction = "POST /api/cpa-instances/{instance_id}/worker/{action}"
+		mux.HandleFunc(workerAction, s.handleWorkerAction)
+		patterns = append(patterns, workerAction)
 		patterns = append(patterns, opsRoutePatterns()...)
 	}
 	// 未注册路径在 FastAPI 下是 {"detail":"Not Found"}（404 JSON），而 ServeMux

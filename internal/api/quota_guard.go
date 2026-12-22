@@ -7,7 +7,6 @@ import (
 	"log/slog"
 	"math"
 	"net/http"
-	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -400,6 +399,8 @@ func (g *QuotaGuard) Evaluate(ctx context.Context) QuotaEvaluation {
 		return QuotaEvaluation{EvaluatedAt: g.now(), Skipped: true, Error: err.Error()}
 	}
 
+	// 先完成冻结评估并释放评估锁，再写快照。后台无需读取历史或生成图表。
+	defer g.server.trackQuota(ctx, report, false)
 	g.evalMu.Lock()
 	defer g.evalMu.Unlock()
 	cfg = g.currentConfig()
@@ -1411,16 +1412,7 @@ func instanceLinkIndex(cfg *config.RouterConfig, instances []cpaInstanceAccountR
 // 这类没 scheme 的地址时，宁可比对失败（不联动）也不要让整条规则消失——退化后同一
 // 种写法仍然能互相匹配上。
 func normalizeEndpoint(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	parsed, err := url.Parse(trimmed)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
-		return strings.ToLower(strings.TrimRight(trimmed, "/"))
-	}
-	return strings.ToLower(parsed.Scheme) + "://" +
-		strings.ToLower(parsed.Host) + strings.TrimRight(parsed.EscapedPath(), "/")
+	return quota.NormalizeEndpoint(raw)
 }
 
 // accountLabel 取账号的展示名：邮箱优先，其次 label/文件名/auth_index。

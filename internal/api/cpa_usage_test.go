@@ -1,0 +1,95 @@
+package api
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Sparrived/auto-model-key-router/internal/metrics"
+)
+
+func TestCPAQueueCollect(t *testing.T) {
+	store, err := metrics.Open(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now().UTC().Truncate(time.Second)
+	event := fmt.Sprintf(`{"timestamp":%q,"auth_index":"a","execution_id":"e1","model":"m","failed":false,"api_key":"private","tokens":{"input_tokens":999,"output_tokens":999},"token_breakdown":{"schema_version":2,"quality":"complete","total_tokens":120,"input":{"total_tokens":100,"uncached_tokens":60,"cache_read_tokens":30,"cache_write_tokens":10},"output":{"total_tokens":20,"non_reasoning_tokens":15,"reasoning_tokens":5}}}`, now.Format(time.RFC3339))
+	first := "[" + strings.Repeat(event+",", 199) + event + "]"
+	second := "[" + strings.Replace(event, `"e1"`, `"e2","latency_ms":120000`, 1) + "]"
+	var calls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != "GET" || r.URL.RequestURI() != "/v8/management/observability/usage/queue?count=200" || r.Header.Get("Authorization") != "Bearer test" {
+			t.Error("错误的管理面调用")
+		}
+		calls++
+		if calls == 1 {
+			fmt.Fprint(w, first)
+		} else {
+			fmt.Fprint(w, second)
+		}
+	}))
+	defer server.Close()
+	client := cpaManagementClient{baseURL: server.URL, key: "test", http: server.Client()}
+	n, err := collectCPAUsage(t.Context(), client, store, "i")
+	if err != nil || n != 2 || calls != 2 {
+		t.Fatalf("满批续取、去重错误: %d %d %v", n, calls, err)
+	}
+	rows, err := store.CPAUsage(t.Context(), quotaSeriesID("i", "a"), now.Unix()-1, now.Unix()+120)
+	if err != nil || len(rows) != 2 || rows[1].At != now.Unix()+120 || rows[0].Prompt != 100 || rows[0].Completion != 20 || rows[0].CacheRead != 30 || rows[0].CacheWrite != 10 {
+		t.Fatalf("v2 重复计算缓存或推理: %+v %v", rows, err)
+	}
+}
+
+func TestCPAQueueCoverageErrors(t *testing.T) {
+	store, err := metrics.Open(filepath.Join(t.TempDir(), "usage.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	for _, body := range []string{"[]", "null", "", `{"error":"private"}`, `[{"auth_index":"private"}]`, "404"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if body == "404" {
+				http.Error(w, "private", 404)
+				return
+			}
+			fmt.Fprint(w, body)
+		}))
+		_, err := collectCPAUsage(t.Context(), cpaManagementClient{baseURL: srv.URL, key: "test", http: srv.Client()}, store, "i")
+		srv.Close()
+		if (err == nil) != (body == "[]") || (err != nil && strings.Contains(err.Error(), "private")) {
+			t.Fatalf("格式判断或脱敏错误 %q: %v", body, err)
+		}
+		var upstream *cpaManagementError
+		if body == "404" && (!errors.As(err, &upstream) || upstream.status != 404) {
+			t.Fatal("未保留 HTTP 状态码")
+		}
+	}
+}
+
+func TestCPAQueueTokenSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		provider           string
+		prompt, completion int64
+	}{{"claude", 140, 25}, {"gemini", 100, 25}, {"codex", 100, 20}} {
+		e := cpaUsageEvent{Provider: tc.provider}
+		if err := json.Unmarshal([]byte(`{"tokens":{"input_tokens":100,"output_tokens":20,"cached_tokens":30,"cache_creation_tokens":10,"reasoning_tokens":5}}`), &e); err != nil {
+			t.Fatal(err)
+		}
+		r, ok := e.usage()
+		if !ok || r.Prompt != tc.prompt || r.Completion != tc.completion {
+			t.Errorf("旧版口径 %s: %+v", tc.provider, r)
+		}
+		e.Breakdown = &cpaUsageBreakdown{Version: 2, Quality: "unclassified"}
+		if _, ok := e.usage(); ok {
+			t.Fatal("不能用旧字段覆盖分类异常")
+		}
+	}
+}

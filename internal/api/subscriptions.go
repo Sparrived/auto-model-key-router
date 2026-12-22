@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/config"
+	"github.com/Sparrived/auto-model-key-router/internal/quota"
 )
 
 // 订阅账号资源：把「按订阅计费」的供应商（OpenCode Go、Command Code…）的剩余额度也搬到
@@ -83,6 +84,9 @@ var subscriptionHTTPClient = &http.Client{Timeout: cpaAccountsBudget}
 // 界面上「一个窗口 = 一个环」的渲染因此只有一份实现，订阅与 CPA 账号不会出现两套
 // 百分比口径。provider_id / key_name 指回配置里的出处，看板据此回答「这是谁家的哪个 key」。
 type subscriptionEntry struct {
+	usageCredential string
+
+	historyID  string            // 同名 Key 更换凭据后重新积累样本，不向页面返回指纹。
 	ID         string            `json:"id"`
 	Kind       string            `json:"kind"`
 	Vendor     string            `json:"vendor"`
@@ -316,6 +320,8 @@ func collectSubscription(ctx context.Context, target subscriptionTarget) subscri
 		return entry
 	}
 	entry.OK = true
+	entry.historyID = quotaSeriesID(target.ID, target.Endpoint.baseURL, target.APIKey)
+	_, entry.usageCredential = quota.UsageIDs(target.Endpoint.baseURL, target.APIKey)
 	entry.ObservedAt = time.Now().UTC().Format(time.RFC3339)
 	entry.Plan = reading.Plan
 	entry.TierID = reading.TierID
