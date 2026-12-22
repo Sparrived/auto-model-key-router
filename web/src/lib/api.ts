@@ -147,7 +147,7 @@ interface RequestOptions {
   cache?: RequestCache;
 }
 
-async function request<T>(path: string, { method = "GET", body, auth = true, workspace, cache }: RequestOptions = {}): Promise<T> {
+export async function request<T>(path: string, { method = "GET", body, auth = true, workspace, cache }: RequestOptions = {}): Promise<T> {
   const headers: Record<string, string> = {};
   if (auth) headers.Authorization = `Bearer ${getKey()}`;
   if (body !== undefined) headers["Content-Type"] = "application/json";

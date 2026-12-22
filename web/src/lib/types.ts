@@ -824,7 +824,7 @@ export interface CPAAccount {
 export type CPAWorkerAction = "start" | "stop" | "restart";
 
 export interface CPAWorkerStatus {
-  state: "stopped" | "starting" | "running" | "stopping" | "failed" | "disabled";
+  state: "stopped" | "starting" | "running" | "stopping" | "restarting" | "failed" | "disabled";
   pid?: number;
   error?: string;
 }

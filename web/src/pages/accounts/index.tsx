@@ -58,6 +58,9 @@ import { QuotaForecastRow } from "./quota-forecast";
 import { AccountUsage, PoolUsage } from "./account-usage";
 import { WorkerControls } from "./worker-controls";
 import { CreateWorker } from "./create-worker";
+import { WorkerComponent } from "./worker-component";
+import { WorkerCredentials } from "./worker-credentials";
+import { WorkerModels } from "./worker-models";
 import { QuotaFreezeConfigSheet } from "./quota-freeze-config";
 import { QuotaFreezePolicySheet } from "./quota-freeze-policy";
 import { CPARuntimeConfigSheet } from "./cpa-runtime-config";
@@ -685,7 +688,7 @@ export default function AccountsPage() {
         collect_usage: row.collect_usage,
       };
     }
-    const starting = Object.entries(object).filter(([id, row]) => row.collect_usage && collecting.current.get(id) !== row.base_url);
+    const starting = Object.entries(object).filter(([id, row]) => !row.worker && row.collect_usage && collecting.current.get(id) !== row.base_url);
     if (starting.length && !await confirm({
       title: "开启逐账号用量采集？",
       message: `实例 ${starting.map(([id]) => id).join("、")} 的用量事件读取后会从 CPA 队列移除。请确保 AMKR 独占该队列，否则其他统计工具会漏记。`,
@@ -798,6 +801,7 @@ export default function AccountsPage() {
           <Button size="sm" variant="secondary" onClick={() => setConfigOpen(true)}>默认冻结规则</Button>
           <Button size="sm" onClick={() => void openManage()}>管理实例</Button>
           <CreateWorker />
+          <WorkerComponent />
         </>
       )}
     />
@@ -941,6 +945,10 @@ export default function AccountsPage() {
                 padding={false}
               >
                 {instance.worker && <WorkerControls id={instance.id} worker={instance.worker} />}
+                {instance.worker?.state === "running" && <div className="flex flex-wrap gap-2 border-b border-rule px-4 py-2">
+                  <WorkerCredentials id={instance.id} accounts={instance.poolAccounts} />
+                  <WorkerModels id={instance.id} />
+                </div>}
                 <PoolUsage accounts={instance.poolAccounts} status={instance.usage_status} now={now} />
                 {instance.error ? (
                   <div className="p-4"><Banner tone="critical">{instance.error}</Banner></div>
@@ -1161,7 +1169,7 @@ export default function AccountsPage() {
                   {!row.worker && <Field label="管理密钥"><Input type="password" autoComplete="off" value={row.management_key} onChange={(event) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, management_key: event.target.value } : item))} /></Field>}
                 </div>
                 <Switch label="逐账号用量采集" checked={row.collect_usage}
-                  description="读取后从 CPA 队列移除事件，需由 AMKR 独占队列。"
+                  description={row.worker ? "由 SDK 直接回传用量，不读取 CPA 队列。" : "读取后从 CPA 队列移除事件，需由 AMKR 独占队列。"}
                   onCheckedChange={(collect_usage) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, collect_usage } : item))} />
                 {!row.worker && <Button size="sm" variant="ghost" onClick={() => setManageRows((current) => current.filter((_, i) => i !== index))}>移除</Button>}
               </div>
