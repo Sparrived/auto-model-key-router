@@ -36,14 +36,14 @@ func newResetCreditStub(t *testing.T, files []map[string]any) (*resetCreditStub,
 	t.Helper()
 	stub := &resetCreditStub{files: files, responses: map[string]resetCreditStubResponse{}}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v0/management/auth-files", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v8/management/credentials", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer mk-1" {
 			stubJSON(t, w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
 		}
 		stubJSON(t, w, http.StatusOK, map[string]any{"observed_at": "2026-01-01T00:00:00Z", "files": stub.files})
 	})
-	mux.HandleFunc("/v0/management/api-call", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v8/management/requests/api-call", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer mk-1" {
 			stubJSON(t, w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return

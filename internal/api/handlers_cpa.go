@@ -26,8 +26,8 @@ import (
 //     射程，而它需要长期保存（不像 AMKR 自己的 key 那样可以只在会话里用）。
 //
 // 因此这里只做一件事：拿配置里的实例清单，替调用方去问一遍，把结果归一化后回给页面。
-// 它**不改 CPA 的任何状态**（只读 auth-files 与 quota/fetch），也不缓存——看板上的数
-// 字与 CPA 里的一致，没有中间层可以过期。
+// 它**不改 CPA 的任何状态**（只读 v8 的 credentials 清单与插件额度端点），也不缓存——看板
+// 上的数字与 CPA 里的一致，没有中间层可以过期。
 const (
 	// cpaAccountsBudget 是一次账号资源扇出的总预算。
 	//
@@ -37,7 +37,7 @@ const (
 	cpaAccountsBudget = 60 * time.Second
 	// cpaQuotaConcurrency 是并发拉取额度的上限：既别把对端打满，也别串行等到天荒地老。
 	cpaQuotaConcurrency = 4
-	// cpaResponseLimit 是单次响应的读取上限。CPA 的 auth-files 在多账号实例上可以很大，
+	// cpaResponseLimit 是单次响应的读取上限。CPA 的 credentials 清单在多账号实例上可以很大，
 	// 但再大也不该无限读进内存；4 MiB 对几百个账号绰绰有余。
 	cpaResponseLimit = 4 << 20
 )
@@ -215,6 +215,10 @@ type cpaAccount struct {
 	// chatGPTAccountID 只用于服务端代查/消费 Codex 重置卡，不进 JSON：它不是看板读数，
 	// 泄漏给浏览器也没有用途。
 	chatGPTAccountID string
+	// QuotaPluginID 是该账号绑定的额度插件 ID（CPA 的 quota_plugin_id）。它要拼进
+	// /v8/management/plugins/{id}/quota 的路径，因此只是服务端自用的读数：浏览器
+	// 不需要它，也不该从这里看到管理面的内部结构。
+	QuotaPluginID string `json:"-"`
 }
 
 // cpaQuotaMetric 是归一化额度里的一个数值项，对齐 CPA 的 pluginapi.QuotaMetric。
@@ -437,7 +441,7 @@ func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAI
 
 	client := cpaManagementClient{baseURL: instance.BaseURL, key: instance.ManagementKey, http: cpaHTTPClient}
 	var page cpaAuthFilesPage
-	if err := client.do(ctx, http.MethodGet, "/v0/management/auth-files", nil, &page); err != nil {
+	if err := client.do(ctx, http.MethodGet, "/v8/management/credentials", nil, &page); err != nil {
 		report.Error = err.Error()
 		return report
 	}
@@ -465,6 +469,7 @@ func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAI
 			Failed:         file.Failed,
 			SupportsQuota:  file.SupportsQuota,
 			QuotaProvider:  file.QuotaProvider,
+			QuotaPluginID:  file.QuotaPluginID,
 			Signals:        signalTexts(file.Quota.Signals),
 			ModelQuotas:    modelQuotaMap(provider, file.ModelQuotas),
 			RecentRequests: file.RecentRequests,
@@ -479,15 +484,52 @@ func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAI
 	return report
 }
 
-// fillQuotaWindows 给声明了 supports_quota 的账号现场问一次额度，覆盖被动信号的结果。
+// fillQuotaWindows 给需要现场额度的账号各问一次，覆盖被动信号的结果。
 //
-// 覆盖而不是合并：两边算的都是同一件事（这个窗口还剩多少），而 quota/fetch 是现场问
-// 出来的、被动信号可能已经是几小时前的快照，混在一起会出现「一半旧一半新」的进度条。
+// 覆盖而不是合并：两边算的都是同一件事（这个窗口还剩多少），现场问出来的是此刻的值，
+// 被动信号可能已经是几小时前的快照，混在一起会出现「一半旧一半新」的进度条。
+//
+// 只有启用的账号才会被问（禁用的不参与选路，问了只是白打一次对端），且只问这两类：
+//
+//   - 声明了 supports_quota 且带**合法** quota_plugin_id 的：POST
+//     /v8/management/plugins/{id}/quota（v0 的 quota/fetch 已随之废弃）；
+//   - provider 是 xai 又没有 quota_plugin_id 的：它没有额度插件，余额走计费接口
+//     （见 fillXAIBilling）。
+//
+// 其余的（插件 ID 为空或不合法、provider 又不是 xai）一个请求都不发：要么没有额度
+// 来源，要么被动信号已经够用。
 func (s *Server) fillQuotaWindows(ctx context.Context, client cpaManagementClient, accounts []cpaAccount) {
+	// quota_plugin_id 会被拼进 URL 路径，因此只收 ASCII 字母数字与 . _ -：放任 / 或 ..
+	// 进来就能把请求引到管理面的别的端点上；空、"."、".." 同样不合法。
+	validPluginID := func(id string) bool {
+		if id == "" || id == "." || id == ".." {
+			return false
+		}
+		for index := 0; index < len(id); index++ {
+			switch char := id[index]; {
+			case char >= 'a' && char <= 'z',
+				char >= 'A' && char <= 'Z',
+				char >= '0' && char <= '9',
+				char == '.', char == '_', char == '-':
+			default:
+				return false
+			}
+		}
+		return true
+	}
+
 	targets := make([]int, 0, len(accounts))
 	for index := range accounts {
-		// auth_index 是 quota/fetch 唯一的入参，缺了就没法问——CPA 会回 400。
-		if accounts[index].SupportsQuota && accounts[index].AuthIndex != "" {
+		account := &accounts[index]
+		// auth_index 是插件额度请求的入参，缺了就没法问——CPA 会回 400。
+		if account.Disabled || account.AuthIndex == "" {
+			continue
+		}
+		if account.SupportsQuota && validPluginID(account.QuotaPluginID) {
+			targets = append(targets, index)
+			continue
+		}
+		if account.Provider == "xai" && account.QuotaPluginID == "" {
 			targets = append(targets, index)
 		}
 	}
@@ -504,11 +546,18 @@ func (s *Server) fillQuotaWindows(ctx context.Context, client cpaManagementClien
 			limit <- struct{}{}
 			defer func() { <-limit }()
 
+			// 没有额度插件的账号（xai）问的是它自己的计费接口，不走插件额度端点。
+			if accounts[index].QuotaPluginID == "" {
+				fillXAIBilling(ctx, client, &accounts[index])
+				return
+			}
+
 			var response cpaQuotaProbeResponse
-			if err := client.do(ctx, http.MethodPost, "/v0/management/quota/fetch",
+			if err := client.do(ctx, http.MethodPost,
+				"/v8/management/plugins/"+accounts[index].QuotaPluginID+"/quota",
 				map[string]string{"auth_index": accounts[index].AuthIndex}, &response); err != nil {
 				// 只在**什么都没得到**时才报错：有被动窗口的账号，探测失败（对端没装
-				// 额度插件会回 501）不影响看板，报出来只是噪音。
+				// 这个额度插件会回 404）不影响看板，报出来只是噪音。
 				if len(accounts[index].Windows) == 0 {
 					accounts[index].QuotaError = err.Error()
 				}
@@ -745,7 +794,7 @@ func cpaErrorText(raw []byte) string {
 
 // —— CPA 响应形状 ——
 
-// cpaAuthFilesPage 是 GET /v0/management/auth-files 的响应。
+// cpaAuthFilesPage 是 GET /v8/management/credentials 的响应。
 //
 // 只声明用得到的字段：CPA 的条目还有 path/size 等一长串，json 解码会忽略未声明的键。
 // id_token 是例外——它不返回给浏览器，但 Codex 重置卡需要里面的 chatgpt_account_id。
@@ -775,14 +824,16 @@ type cpaAuthFileEntry struct {
 	Quota         cpaQuotaObservation `json:"quota"`
 	// ModelQuotas 只有该 provider 支持按模型观测时才出现（CPA 的 modelQuotas 分支）。
 	ModelQuotas map[string]cpaQuotaObservation `json:"model_quotas"`
-	// RecentRequests 是 CPA 自己维护的十分钟桶，随 auth-files 一起回，不需要额外请求。
+	// RecentRequests 是 CPA 自己维护的十分钟桶，随 credentials 清单一起回，不需要额外请求。
 	RecentRequests []cpaRecentRequest `json:"recent_requests"`
 	Cooldowns      json.RawMessage    `json:"cooldowns"`
 	// IDToken 是 CPA 从 Codex id_token 里解出的 claims（只有 codex 会带）。这里保留原始
 	// JSON 而不是声明具体 struct：不同 CPA 版本可能给对象或原始 JWT，声明太窄会让整份
-	// auth-files 解码失败，连带账号看板一起坏掉。AMKR 只用 chatgpt_account_id 代查重置卡，
+	// credentials 清单解码失败，连带账号看板一起坏掉。AMKR 只用 chatgpt_account_id 代查重置卡，
 	// 不把它透传到看板响应里。
 	IDToken json.RawMessage `json:"id_token"`
+	// QuotaPluginID 是要问的额度插件 ID；没有额度插件的账号（如 xai）为空。
+	QuotaPluginID string `json:"quota_plugin_id"`
 }
 
 // cpaQuotaObservation 是 CPA 采到的被动额度快照。

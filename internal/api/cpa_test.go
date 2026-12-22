@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -242,10 +243,12 @@ func TestCPAInstancesRejectsBadWrites(t *testing.T) {
 
 // cpaStubSpec 描述一个假 CPA 实例要回什么。
 type cpaStubSpec struct {
-	// files 是 auth-files 的条目；nil 表示该端点回 500。
+	// files 是 GET /v8/management/credentials 的条目；nil 表示该端点回 500。
 	files []map[string]any
-	// quota 按 auth_index 给 quota/fetch 的响应；没有对应项就回 501
-	// （真实 CPA 在没有额度提供者时正是这么回的）。
+	// quota 按**额度插件 ID**给 POST /v8/management/plugins/{id}/quota 的响应；
+	// 没有对应项就回 404（真实 CPA 在插件不存在/未注册时正是这么回的）。
+	// 键是插件 ID 而不是 auth_index：旧 quota/fetch 已随 v0 一起废弃，账上带的是
+	// quota_plugin_id，问的是那个插件。
 	quota map[string]any
 }
 
@@ -253,10 +256,21 @@ type cpaStubSpec struct {
 //
 // 顺带把凭据钉住：两个端点都要求 `Bearer mk-1`，收到别的就回 401——AMKR 用错头或漏
 // 带头时，这个桩会立刻让用例失败，而不是让「凭据没发出去」这种问题溜到线上。
+//
+// 旧路径（/v0/management/*）刻意不注册：残留一处 v0 调用就会拿到 404 而不是静默通过。
 func cpaStub(t *testing.T, spec cpaStubSpec) *httptest.Server {
 	t.Helper()
+	server, _ := cpaStubWithLog(t, spec)
+	return server
+}
+
+// cpaStubWithLog 与 cpaStub 同源，额外交出请求记录器：钉住「这类账号一个请求都不该发」
+// 时要能断言请求数为零，光看响应里有没有报错是不够的（不请求同样不会报错）。
+func cpaStubWithLog(t *testing.T, spec cpaStubSpec) (*httptest.Server, *cpaStubServer) {
+	t.Helper()
+	stub := &cpaStubServer{spec: spec}
 	mux := http.NewServeMux()
-	mux.HandleFunc("/v0/management/auth-files", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v8/management/credentials", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer mk-1" {
 			stubJSON(t, w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
 			return
@@ -265,24 +279,40 @@ func cpaStub(t *testing.T, spec cpaStubSpec) *httptest.Server {
 			stubJSON(t, w, http.StatusInternalServerError, map[string]any{"error": "boom"})
 			return
 		}
+		// 响应形状与改名前的 auth-files 逐字一致：files 这个键不变。
 		stubJSON(t, w, http.StatusOK, map[string]any{
 			"observed_at": "2026-01-01T00:00:00Z",
 			"files":       spec.files,
 		})
 	})
-	mux.HandleFunc("/v0/management/quota/fetch", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("/v8/management/plugins/", func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "Bearer mk-1" {
 			stubJSON(t, w, http.StatusUnauthorized, map[string]any{"error": "unauthorized"})
+			return
+		}
+		// 插件额度的写操作在这个桩里不该出现：一看板只该问「还剩多少」。
+		if r.Method != http.MethodPost {
+			stubJSON(t, w, http.StatusMethodNotAllowed, map[string]any{"error": "method not allowed"})
+			return
+		}
+		pluginID, ok := cpaStubPluginID(r.URL.Path)
+		if !ok {
+			stubJSON(t, w, http.StatusNotFound, map[string]any{"error": "no such plugin endpoint"})
 			return
 		}
 		var body struct {
 			AuthIndex string `json:"auth_index"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
-		payload, ok := spec.quota[body.AuthIndex]
+		stub.mu.Lock()
+		stub.requests = append(stub.requests, cpaStubRequest{
+			path: r.URL.Path, method: r.Method, pluginID: pluginID, authIndex: body.AuthIndex,
+		})
+		stub.mu.Unlock()
+		payload, ok := spec.quota[pluginID]
 		if !ok {
-			stubJSON(t, w, http.StatusNotImplemented, map[string]any{
-				"error": "no quota provider available for credential",
+			stubJSON(t, w, http.StatusNotFound, map[string]any{
+				"error": "plugin not found: " + pluginID,
 			})
 			return
 		}
@@ -290,7 +320,58 @@ func cpaStub(t *testing.T, spec cpaStubSpec) *httptest.Server {
 	})
 	server := httptest.NewServer(mux)
 	t.Cleanup(server.Close)
-	return server
+	return server, stub
+}
+
+// cpaStubPluginID 从 /v8/management/plugins/{id}/quota 里取插件 ID。
+//
+// 用字符串切而不是路径模式匹配：插件 ID 的字符集（字母数字点下划线短横线）在实现侧有
+// 专门校验，这里只是把桩收到的请求还原成可读的 ID 便于断言。
+func cpaStubPluginID(path string) (string, bool) {
+	const prefix = "/v8/management/plugins/"
+	if !strings.HasPrefix(path, prefix) || !strings.HasSuffix(path, "/quota") {
+		return "", false
+	}
+	id := strings.TrimPrefix(path, prefix)
+	id = strings.TrimSuffix(id, "/quota")
+	if id == "" || strings.Contains(id, "/") {
+		return "", false
+	}
+	return id, true
+}
+
+// cpaStubRequest 是桩收到的一次插件额度请求。
+type cpaStubRequest struct {
+	path      string
+	method    string
+	pluginID  string
+	authIndex string
+}
+
+// cpaStubServer 记录桩收到的插件额度请求，供「不该发请求」一类断言使用。
+type cpaStubServer struct {
+	mu       sync.Mutex
+	spec     cpaStubSpec
+	requests []cpaStubRequest
+}
+
+// pluginRequests 返回桩收到的全部插件额度请求（按到达顺序）。
+func (s *cpaStubServer) pluginRequests() []cpaStubRequest {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([]cpaStubRequest, len(s.requests))
+	copy(out, s.requests)
+	return out
+}
+
+// pluginRequestPaths 返回桩收到的插件额度请求路径。
+func (s *cpaStubServer) pluginRequestPaths() []string {
+	requests := s.pluginRequests()
+	out := make([]string, 0, len(requests))
+	for _, request := range requests {
+		out = append(out, request.method+" "+request.path)
+	}
+	return out
 }
 
 func stubJSON(t *testing.T, w http.ResponseWriter, status int, payload any) {
@@ -318,7 +399,7 @@ func listCPAAccounts(t *testing.T, server *Server) cpaAccountsReport {
 
 // TestListCPAAccountsAggregates 钉住扇出的归一化：被动窗口、现场额度、以及两者谁覆盖谁。
 func TestListCPAAccountsAggregates(t *testing.T) {
-	stub := cpaStub(t, cpaStubSpec{
+	stub, log := cpaStubWithLog(t, cpaStubSpec{
 		files: []map[string]any{
 			{
 				"auth_index": "0", "name": "claude-1.json", "provider": "claude", "email": "a@example.com",
@@ -331,7 +412,8 @@ func TestListCPAAccountsAggregates(t *testing.T) {
 			{
 				"auth_index": "1", "name": "codex-1.json", "provider": "codex",
 				"status": "active", "supports_quota": true, "quota_provider": "codex",
-				"account_type": "oauth", "project_id": "proj-1",
+				"quota_plugin_id": "quota-codex.v1",
+				"account_type":    "oauth", "project_id": "proj-1",
 				"quota": map[string]any{"signals": map[string]any{
 					"X-Codex-Primary-Used-Percent": "58",
 				}},
@@ -353,7 +435,8 @@ func TestListCPAAccountsAggregates(t *testing.T) {
 			{"auth_index": "2", "name": "gemini-1.json", "provider": "gemini", "status": "active"},
 		},
 		quota: map[string]any{
-			"1": map[string]any{
+			// 键是**插件 ID**（账号条目上的 quota_plugin_id），不是 auth_index。
+			"quota-codex.v1": map[string]any{
 				"subscription":       map[string]any{"plan": "Pro", "tierId": "pro-tier"},
 				"serverTimeOffsetMs": -674,
 				"summary": []map[string]any{
@@ -374,6 +457,9 @@ func TestListCPAAccountsAggregates(t *testing.T) {
 
 	server := cpaServer(t, `{"cpa-a":{"label":"主力","base_url":"`+stub.URL+`","management_key":"mk-1"}}`)
 	report := listCPAAccounts(t, server)
+	if got := log.pluginRequests(); len(got) != 1 || got[0].authIndex != "1" || got[0].pluginID != "quota-codex.v1" {
+		t.Fatalf("插件请求错误: %+v", got)
+	}
 
 	if len(report.Instances) != 1 {
 		t.Fatalf("期望 1 个实例，实际 %d", len(report.Instances))
@@ -499,11 +585,11 @@ func TestListCPAAccountsSummaryWithoutWindows(t *testing.T) {
 		files: []map[string]any{
 			{
 				"auth_index": "1", "name": "claude-1.json", "provider": "claude",
-				"status": "active", "supports_quota": true, "quota_provider": "claude",
+				"status": "active", "supports_quota": true, "quota_provider": "claude", "quota_plugin_id": "claude-quota",
 			},
 		},
 		quota: map[string]any{
-			"1": map[string]any{
+			"claude-quota": map[string]any{
 				"subscription": map[string]any{"plan": "Team"},
 				"summary": []map[string]any{
 					{"key": "balance", "label": "余额", "value": 3.5, "unit": "USD", "currency": "USD"},
@@ -562,18 +648,18 @@ func TestListCPAAccountsWindowsAreAlwaysArrays(t *testing.T) {
 }
 
 // TestListCPAAccountsQuotaErrorOnlyWhenEmpty 钉住额度探测失败时的报错时机：
-// 只有「什么都没拿到」才报（对端没装额度插件会回 501，那是常态而不是故障）。
+// 只有「什么都没拿到」才报（对端没装额度插件会回 404，那是常态而不是故障）。
 func TestListCPAAccountsQuotaErrorOnlyWhenEmpty(t *testing.T) {
 	stub := cpaStub(t, cpaStubSpec{
 		files: []map[string]any{
 			{
 				"auth_index": "0", "name": "codex-with-signals.json", "provider": "codex",
-				"supports_quota": true,
+				"supports_quota": true, "quota_plugin_id": "codex-quota",
 				"quota": map[string]any{"signals": map[string]any{
 					"X-Codex-Primary-Used-Percent": "58",
 				}},
 			},
-			{"auth_index": "1", "name": "codex-bare.json", "provider": "codex", "supports_quota": true},
+			{"auth_index": "1", "name": "codex-bare.json", "provider": "codex", "supports_quota": true, "quota_plugin_id": "codex-quota"},
 		},
 		quota: map[string]any{},
 	})
@@ -594,8 +680,8 @@ func TestListCPAAccountsQuotaErrorOnlyWhenEmpty(t *testing.T) {
 	if len(bare.Windows) != 0 {
 		t.Fatalf("没有信号也没有额度插件时不该凭空造窗口: %+v", bare.Windows)
 	}
-	if !strings.Contains(bare.QuotaError, "501") {
-		t.Errorf("应把 501 如实报给用户，实际 %q", bare.QuotaError)
+	if !strings.Contains(bare.QuotaError, "404") {
+		t.Errorf("应把 404 如实报给用户，实际 %q", bare.QuotaError)
 	}
 }
 

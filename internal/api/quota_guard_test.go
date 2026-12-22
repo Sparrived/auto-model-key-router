@@ -783,9 +783,9 @@ func quotaProbeFixture(t *testing.T, groups []any) *quotaGuardFixture {
 	stub := cpaStub(t, cpaStubSpec{
 		files: []map[string]any{{
 			"auth_index": "1", "name": "claude-a.json", "provider": "claude", "status": "active",
-			"supports_quota": true, "quota_provider": "claude",
+			"supports_quota": true, "quota_provider": "claude", "quota_plugin_id": "claude-quota",
 		}},
-		quota: map[string]any{"1": map[string]any{"groups": groups}},
+		quota: map[string]any{"claude-quota": map[string]any{"groups": groups}},
 	})
 	providers := fmt.Sprintf(`{"cpa-a":{"base_url":%q,"keys":{"key-1":{"api_key":"sk-1"}}}}`, stub.URL)
 	instances := fmt.Sprintf(`{"jp":{"label":"日本 CPA","base_url":%q,"management_key":"mk-1"}}`, stub.URL)

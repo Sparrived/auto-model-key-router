@@ -20,7 +20,7 @@ const cpaInstancesKey = "cpa_instances"
 
 // CPAInstance 是一个已配置的 CPA 实例。
 //
-// management_key 是 CPA **管理面**的密钥（`/v0/management/*`），不是模型推理 key：
+// management_key 是 CPA **管理面**的密钥（`/v8/management/*`），不是模型推理 key：
 // 两者用途不同，混用会拿到 401。
 type CPAInstance struct {
 	ID            string

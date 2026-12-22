@@ -172,7 +172,7 @@ func (s *Server) collectCPAInstanceResetCredits(ctx context.Context, instance co
 
 	client := cpaManagementClient{baseURL: instance.BaseURL, key: instance.ManagementKey, http: cpaHTTPClient}
 	var page cpaAuthFilesPage
-	if err := client.do(ctx, http.MethodGet, "/v0/management/auth-files", nil, &page); err != nil {
+	if err := client.do(ctx, http.MethodGet, "/v8/management/credentials", nil, &page); err != nil {
 		report.Error = err.Error()
 		return report
 	}
@@ -283,7 +283,7 @@ func (s *Server) handleUseCPAResetCredit(w http.ResponseWriter, r *http.Request)
 
 		client := cpaManagementClient{baseURL: instance.BaseURL, key: instance.ManagementKey, http: cpaHTTPClient}
 		var page cpaAuthFilesPage
-		if err := client.do(r.Context(), http.MethodGet, "/v0/management/auth-files", nil, &page); err != nil {
+		if err := client.do(r.Context(), http.MethodGet, "/v8/management/credentials", nil, &page); err != nil {
 			return nil, httpErrorf(http.StatusBadGateway, "读取 CPA 账号清单失败: %s", err.Error())
 		}
 		var file *cpaAuthFileEntry
@@ -958,7 +958,7 @@ func (c cpaManagementClient) callUpstream(ctx context.Context, authIndex, method
 		payload["data"] = data
 	}
 	var response cpaAPICallResponse
-	if err := c.do(ctx, http.MethodPost, "/v0/management/api-call", payload, &response); err != nil {
+	if err := c.do(ctx, http.MethodPost, "/v8/management/requests/api-call", payload, &response); err != nil {
 		return nil, err
 	}
 	return &response, nil
