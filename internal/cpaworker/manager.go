@@ -1,0 +1,338 @@
+// Package cpaworker 托管宿主指定的独立 CPA Worker，不接管外部进程。
+package cpaworker
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"io/fs"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+type Spec struct {
+	ID                    string
+	Port                  int
+	ManagementKey, APIKey string `json:"-"`
+}
+
+type Status struct {
+	State string `json:"state"`
+	PID   int    `json:"pid,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+type instance struct {
+	status  Status
+	port    int
+	process *os.Process
+	stdin   *os.File
+	done    chan struct{}
+}
+
+type Manager struct {
+	binary, root string
+	mu           sync.Mutex
+	closed       bool
+	instances    map[string]*instance
+}
+
+func New(binary, root string) *Manager {
+	return &Manager{binary: binary, root: root, instances: make(map[string]*instance)}
+}
+
+var idPattern = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
+var devicePattern = regexp.MustCompile(`^(con|prn|aux|nul|com[1-9]|lpt[1-9])$`)
+
+func ValidID(id string) bool {
+	return idPattern.MatchString(id) && !devicePattern.MatchString(id)
+}
+
+// 根目录由宿主决定；实例目录不能指向兄弟目录，也不允许已有的凭据路径经链接跳出。
+func instanceDir(root, id string) (string, error) {
+	if err := os.MkdirAll(root, 0700); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(root)
+	if err != nil || !info.IsDir() {
+		return "", fs.ErrInvalid
+	}
+	r, err := os.OpenRoot(root)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	if err := r.Mkdir(id, 0700); err != nil && !errors.Is(err, fs.ErrExist) {
+		return "", err
+	}
+	info, err = r.Lstat(id)
+	if err != nil || !info.IsDir() {
+		return "", fs.ErrInvalid
+	}
+	dir := filepath.Join(root, id)
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+		return "", fs.ErrPermission
+	}
+	err = filepath.WalkDir(dir, func(_ string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !e.IsDir() && !e.Type().IsRegular() {
+			return fs.ErrInvalid
+		}
+		return nil
+	})
+	return dir, err
+}
+
+// 不继承宿主的管理密钥、代理、插件和存储后端等环境变量。
+func workerEnv(dir string) []string {
+	env := []string{"HOME=" + dir, "USERPROFILE=" + dir, "APPDATA=" + dir, "LOCALAPPDATA=" + dir, "XDG_CONFIG_HOME=" + dir}
+	for _, key := range []string{"SystemRoot", "WINDIR", "LANG", "TZ"} {
+		if value, ok := os.LookupEnv(key); ok {
+			env = append(env, key+"="+value)
+		}
+	}
+	return env
+}
+
+func (m *Manager) Status(id string) Status {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p := m.instances[id]; p != nil {
+		return p.status
+	}
+	return Status{State: "stopped"}
+}
+
+// Start 的上下文仅约束就绪等待；成功后由 Stop 或 Close 管理进程寿命。
+func (m *Manager) Start(ctx context.Context, spec Spec) error {
+	if !ValidID(spec.ID) || spec.Port < 1 || spec.Port > 65535 || strings.TrimSpace(spec.APIKey) == "" || strings.TrimSpace(spec.ManagementKey) == "" || strings.ContainsAny(spec.ManagementKey, "\r\n") {
+		return errors.New("CPA Worker 参数无效")
+	}
+	proofKey := rand.Text()
+	line, _ := json.Marshal(struct {
+		Proof      string `json:"proof_key"`
+		Version    int    `json:"version"`
+		Port       int    `json:"port"`
+		Management string `json:"management_key"`
+		API        string `json:"api_key"`
+	}{proofKey, 1, spec.Port, spec.ManagementKey, spec.APIKey})
+	// 引导行限制在一页管道缓冲内，即使子进程没有读 stdin 也不阻塞管理锁。
+	if len(line) >= 4096 {
+		return errors.New("CPA Worker 引导参数过长")
+	}
+	address := "127.0.0.1:" + strconv.Itoa(spec.Port)
+	p, err := m.launch(ctx, spec, address, append(line, '\n'))
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	client := http.Client{
+		Timeout:       time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	tick := time.NewTicker(150 * time.Millisecond)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			m.stop(p, "CPA Worker 启动取消或就绪超时")
+			<-p.done
+			return ctx.Err()
+		case <-p.done:
+			return errors.New("CPA Worker 启动中止")
+		case <-tick.C:
+			m.mu.Lock()
+			starting := p.status.State == "starting" && !m.closed
+			m.mu.Unlock()
+			if !starting {
+				<-p.done
+				return errors.New("CPA Worker 启动中止")
+			}
+			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/v8/management/credentials", nil)
+			// 预占端口与子进程 bind 之间存在间隙。先验证本次管道的接收方，再发送管理密钥。
+			challenge := rand.Text()
+			req.Header.Set("X-AMKR-Challenge", challenge)
+			proof, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			proof.Body.Close()
+			mac := hmac.New(sha256.New, []byte(proofKey))
+			mac.Write([]byte(challenge))
+			if proof.StatusCode != 204 || !hmac.Equal([]byte(proof.Header.Get("X-AMKR-Proof")), []byte(hex.EncodeToString(mac.Sum(nil)))) {
+				const reason = "CPA Worker 启动身份验证失败"
+				m.stop(p, reason)
+				<-p.done
+				return errors.New(reason)
+			}
+			req.Header.Del("X-AMKR-Challenge")
+			req.Header.Set("Authorization", "Bearer "+spec.ManagementKey)
+			resp, err := client.Do(req)
+			if err != nil {
+				continue
+			}
+			resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				// 鉴权失败不反复重试，避免触发管理面封禁。
+				if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode/100 == 3 {
+					const reason = "CPA Worker 管理面验证失败"
+					m.stop(p, reason)
+					<-p.done
+					return errors.New(reason)
+				}
+				continue
+			}
+			m.mu.Lock()
+			if p.status.State == "starting" && ctx.Err() == nil && !m.closed {
+				p.status.State = "running"
+				m.mu.Unlock()
+				return nil
+			}
+			m.mu.Unlock()
+		}
+	}
+}
+
+func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []byte) (*instance, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.closed {
+		return nil, errors.New("CPA Worker 管理器已关闭")
+	}
+	for id, p := range m.instances {
+		if p.process != nil && (id == spec.ID || p.port == spec.Port) {
+			return nil, errors.New("CPA Worker 实例或端口已占用")
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	p := &instance{port: spec.Port, done: make(chan struct{})}
+	m.instances[spec.ID] = p
+	fail := func(reason string) (*instance, error) {
+		p.status = Status{State: "failed", Error: reason}
+		close(p.done)
+		return nil, errors.New(reason)
+	}
+	if !filepath.IsAbs(m.root) || !filepath.IsAbs(m.binary) {
+		return fail("CPA Worker 路径无效")
+	}
+	listener, err := net.Listen("tcp4", address)
+	if err != nil {
+		return fail("CPA Worker 端口不可用")
+	}
+	defer listener.Close()
+	dir, err := instanceDir(m.root, spec.ID)
+	if err != nil {
+		return fail("CPA Worker 实例目录不可用")
+	}
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		return fail("CPA Worker 管道创建失败")
+	}
+	defer reader.Close()
+	cmd := exec.Command(m.binary)
+	cmd.Dir, cmd.Env, cmd.Stdin = dir, workerEnv(dir), reader
+	if ctx.Err() != nil {
+		writer.Close()
+		return fail("CPA Worker 启动已取消")
+	}
+	listener.Close()
+	if err := cmd.Start(); err != nil {
+		writer.Close()
+		return fail("CPA Worker 进程启动失败")
+	}
+	if _, err := writer.Write(line); err != nil {
+		writer.Close()
+		cmd.Process.Kill()
+		cmd.Wait()
+		return fail("CPA Worker 引导失败")
+	}
+	p.process, p.stdin = cmd.Process, writer
+	p.status = Status{State: "starting", PID: cmd.Process.Pid}
+	go func() {
+		_ = cmd.Wait()
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if p.status.State != "stopping" {
+			p.status.Error = "CPA Worker 意外退出"
+		}
+		p.status.State = "stopped"
+		if p.status.Error != "" {
+			p.status.State = "failed"
+		}
+		p.status.PID = 0
+		writer.Close()
+		p.process, p.stdin = nil, nil
+		close(p.done)
+	}()
+	return p, nil
+}
+
+// 只操作本次启动取得的进程句柄；同 ID 的下一代进程不受旧请求影响。
+func (m *Manager) stop(p *instance, reason string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if p.process == nil || p.status.State == "stopping" {
+		return
+	}
+	p.status.State, p.status.Error = "stopping", reason
+	p.stdin.Close()
+	go func(process *os.Process) {
+		select {
+		case <-p.done:
+		case <-time.After(5 * time.Second):
+			_ = process.Kill()
+		}
+	}(p.process)
+}
+
+func (m *Manager) Stop(ctx context.Context, id string) error {
+	m.mu.Lock()
+	p := m.instances[id]
+	m.mu.Unlock()
+	if p == nil {
+		return nil
+	}
+	m.stop(p, "")
+	select {
+	case <-p.done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (m *Manager) Close() error {
+	m.mu.Lock()
+	m.closed = true
+	var all []*instance
+	for _, p := range m.instances {
+		all = append(all, p)
+	}
+	m.mu.Unlock()
+	for _, p := range all {
+		m.stop(p, "")
+	}
+	for _, p := range all {
+		<-p.done
+	}
+	return nil
+}

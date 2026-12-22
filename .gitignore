@@ -47,6 +47,8 @@ quota-freezes.json
 # 会直接把它带上。显式忽略两个名字，避免依赖每个人记得只暂存指定路径。
 /amkr
 /amkr.exe
+/worker/cpa/amkr-cpa-worker
+/worker/cpa/amkr-cpa-worker.exe
 # 根目录下的其它构建产物：调试时 go build -o xxx.exe 常落在仓库根，git add -A 会顺手带上。# 用通配覆盖，而不是逐个补名字——名字是临时起的，补不完。
 /*.exe
 # WebUI 源码工程（web/）：依赖与旧版参照副本不入库
