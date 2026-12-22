@@ -1,7 +1,7 @@
-// 账号资源页操作流：首屏只留三项核心读数，低频动作收进菜单，诊断信息默认折叠。
-// 这些用例按真实用户路径点击（菜单、筛选、展开详情），不直接断言内部状态。
+// 账号资源与订阅管理操作流验收：首屏高密度扫描、低频运维进抽屉与分标签工作台。
+// 这些用例按真实用户路径点击（筛选、菜单、L3 详情抽屉、SplitView 页签），不直接断言内部状态。
 
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Toaster } from "sonner";
@@ -25,6 +25,7 @@ const report = {
       accounts: [
         {
           auth_index: "0", name: "codex-main.json", provider: "codex", status: "active",
+          account_type: "oauth", project_id: "proj-main",
           success: 90, failed: 10,
           windows: [{ key: "5h", label: "5 小时", remaining: 0.04, reset_at: "2026-10-24T18:00:00+08:00" }],
         },
@@ -86,7 +87,7 @@ function renderPage(client = new QueryClient({ defaultOptions: { queries: { retr
   );
 }
 
-beforeEach(() => { cleanup(); localStorage.clear(); });
+beforeEach(() => { cleanup(); localStorage.clear(); window.history.replaceState(null, "", "/"); });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); });
 
 describe("账号资源页操作流", () => {
@@ -97,11 +98,9 @@ describe("账号资源页操作流", () => {
     expect(await screen.findByText("可用账号")).toBeInTheDocument();
     expect(screen.getByText("额度告警")).toBeInTheDocument();
     expect(screen.getByText("冻结 Key")).toBeInTheDocument();
-    // 旧的四瓦片口径不再占据首屏（限定在指标条内，避免与卡片徽标文案撞名）。
     const strip = screen.getByText("可用账号").parentElement?.parentElement as HTMLElement;
     expect(within(strip).queryByText("额度冻结")).not.toBeInTheDocument();
     expect(screen.queryByText("调度总量")).not.toBeInTheDocument();
-    // 实例与订阅数量退到辅助说明里。
     expect(screen.getByText(/1 个实例 · 0 条订阅/)).toBeInTheDocument();
   });
 
@@ -112,11 +111,9 @@ describe("账号资源页操作流", () => {
 
     expect(await screen.findByText(/显示 4 \/ 4 个账号/)).toBeInTheDocument();
     await user.click(screen.getByRole("radio", { name: /需处理/ }));
-    // 停用、冷却、低额度各一个；健康账号被筛掉。
     await waitFor(() => expect(screen.getByText(/显示 3 \/ 4 个账号/)).toBeInTheDocument());
     expect(screen.queryByText("codex-backup.json")).not.toBeInTheDocument();
 
-    // 可用只要求未停用、未冷却：健康主账号与备用账号各一个，额度低也算可用。
     await user.click(screen.getByRole("radio", { name: /可用/ }));
     await waitFor(() => expect(screen.getByText(/显示 2 \/ 4 个账号/)).toBeInTheDocument());
     expect(screen.getByText("codex-backup.json")).toBeInTheDocument();
@@ -124,17 +121,16 @@ describe("账号资源页操作流", () => {
     expect(screen.queryByText("claude-team.json")).not.toBeInTheDocument();
   });
 
-  it("实例操作菜单里再打开实例配置与冻结规则", async () => {
+  it("订阅管理配置页签内可打开实例配置与冻结规则", async () => {
     const user = userEvent.setup();
     installFetch();
     renderPage(undefined, true);
 
-    expect(await screen.findByText("主力 CPA")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "实例操作" }));
-    expect(await screen.findByRole("menuitem", { name: "实例配置" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "冻结规则" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "主力 CPA" })).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "配置与策略" }));
+    expect(await screen.findByRole("button", { name: "编辑冻结规则" })).toBeInTheDocument();
 
-    await user.click(screen.getByRole("menuitem", { name: "实例配置" }));
+    await user.click(screen.getAllByRole("button", { name: "实例配置" })[0]);
     expect(await screen.findByRole("dialog", { name: "主力 CPA · 实例配置" })).toBeInTheDocument();
   });
 
@@ -163,34 +159,33 @@ describe("账号资源页操作流", () => {
     expect(patch?.body).toMatchObject({ auth_index: "3", name: "codex-backup.json", disabled: true });
   });
 
-  it("诊断信息默认折叠，展开后才显示授权、项目与调用统计", async () => {
+  it("诊断信息不占主屏，点击账号行在 L3 详情抽屉「运维与诊断」中展示", async () => {
+    const user = userEvent.setup();
     installFetch();
     renderPage();
 
     expect(await screen.findByText("codex-main.json")).toBeInTheDocument();
-    const card = screen.getByText("codex-main.json").closest("article") as HTMLElement;
-    const details = within(card).getByText("诊断信息").closest("details") as HTMLDetailsElement;
-    expect(details.open).toBe(false);
-    // 折叠时内容仍在 DOM 里，但不占据首屏视觉。
-    expect(within(details).getByText(/调用 100 次/)).toBeInTheDocument();
+    // 授权类型、项目 ID 等诊断明细不再污染主表格。
+    expect(screen.queryByText("proj-main")).not.toBeInTheDocument();
 
-    fireEvent.click(within(card).getByText("诊断信息"));
-    expect(details.open).toBe(true);
-    expect(within(card).getByText(/凭据标识：/)).toBeInTheDocument();
+    await user.click(screen.getByText("codex-main.json"));
+    const sheet = await screen.findByRole("dialog", { name: /codex-main\.json/ });
+    await user.click(within(sheet).getByRole("tab", { name: "运维与诊断" }));
+
+    expect(await within(sheet).findByText("proj-main")).toBeInTheDocument();
+    expect(within(sheet).getByText("oauth")).toBeInTheDocument();
+    expect(within(sheet).getByText("100 次")).toBeInTheDocument();
   });
 
-  it("实例详情默认折叠，展开后显示端点与关联供应商", async () => {
+  it("订阅管理配置页签展示端点与关联供应商", async () => {
+    const user = userEvent.setup();
     installFetch();
     renderPage(undefined, true);
 
-    expect(await screen.findByText("主力 CPA")).toBeInTheDocument();
-    const panel = screen.getByRole("heading", { name: "主力 CPA" }).closest("section") as HTMLElement;
-    const details = within(panel).getByText("实例详情").closest("details") as HTMLDetailsElement;
-    expect(details.open).toBe(false);
-    expect(within(details).getByText(/关联 1 个供应商/)).toBeInTheDocument();
-
-    fireEvent.click(within(panel).getByText("实例详情"));
-    expect(details.open).toBe(true);
+    expect(await screen.findByRole("heading", { name: "主力 CPA" })).toBeInTheDocument();
+    await user.click(screen.getByRole("tab", { name: "配置与策略" }));
+    expect(await screen.findByText("关联供应商")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "codex-main" })).toBeInTheDocument();
   });
 
   it("清除冷却先确认，再按 auth_index 发路由重置", async () => {
@@ -203,7 +198,6 @@ describe("账号资源页操作流", () => {
     await user.click(await screen.findByRole("menuitem", { name: "清除冷却" }));
 
     const dialog = await screen.findByRole("dialog");
-    // 文案必须说明只清 CPA 自身状态，不解除 AMKR 冻结、不恢复真实额度。
     expect(within(dialog).getByText(/不会解除 AMKR 额度冻结/)).toBeInTheDocument();
     expect(within(dialog).getByText(/不会恢复上游真实额度/)).toBeInTheDocument();
     await user.click(within(dialog).getByRole("button", { name: "清除冷却状态" }));
@@ -232,7 +226,6 @@ describe("账号资源页操作流", () => {
     ).toHaveLength(1));
     const patch = calls.find((call) => call.method === "PATCH" && call.path === "/api/cpa-instances/cpa-main/accounts/fields");
     expect(patch?.body).toMatchObject({ auth_index: "3", name: "codex-backup.json", label: "备用账号" });
-    // 未改动的备注不应出现在请求里。
     expect(patch?.body).not.toHaveProperty("note");
   });
 
@@ -241,16 +234,14 @@ describe("账号资源页操作流", () => {
     installFetch({ runtimePatchStatus: 409 });
     renderPage(undefined, true);
 
-    expect(await screen.findByText("主力 CPA")).toBeInTheDocument();
-    await user.click(screen.getByRole("button", { name: "实例操作" }));
-    await user.click(await screen.findByRole("menuitem", { name: "实例配置" }));
+    expect(await screen.findByRole("heading", { name: "主力 CPA" })).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "实例配置" }));
     const sheet = await screen.findByRole("dialog", { name: "主力 CPA · 实例配置" });
 
     await user.selectOptions(within(sheet).getByLabelText("账号路由策略"), "fill-first");
     await user.click(within(sheet).getByRole("button", { name: "保存到 CPA" }));
 
     expect(await within(sheet).findByText(/配置已被其它操作更新/)).toBeInTheDocument();
-    // 草稿仍在，但保存入口消失，必须先关闭重开核对最新配置。
     expect(within(sheet).getByLabelText("账号路由策略")).toHaveValue("fill-first");
     expect(within(sheet).queryByRole("button", { name: "保存到 CPA" })).not.toBeInTheDocument();
   });

@@ -11,10 +11,22 @@ import {
   useDeadlineRefresh,
   useNow,
 } from "@/lib/quota-freeze";
-import type { CPAAccount, CPAAccountsResponse, CPAQuotaWindow, QuotaFreeze, QuotaFreezePolicy } from "@/lib/types";
+import type {
+  CPAAccount,
+  CPAAccountInstance,
+  CPAAccountsResponse,
+  CPAQuotaWindow,
+  CPASubscription,
+  ProviderAccountResource,
+  QuotaFreeze,
+  QuotaFreezePolicy,
+  SettingsData,
+} from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
+
 const AUTO_REFRESH_MS = 60_000;
 const FOCUS_REFRESH_STALE_MS = 30_000;
+
 export function findAccountPolicy(
   policies: QuotaFreezePolicy[] | undefined,
   scope: QuotaFreezePolicy["scope"],
@@ -36,6 +48,12 @@ export function clampPercent(value: unknown): number {
   return Math.max(0, Math.min(1, number));
 }
 
+export function quotaTone(remaining: number): "critical" | "warn" | "good" {
+  if (remaining <= 0.05) return "critical";
+  if (remaining <= 0.2) return "warn";
+  return "good";
+}
+
 export function displayWindows(account: { windows?: CPAQuotaWindow[]; display_windows?: CPAQuotaWindow[] }) {
   return account.display_windows ?? account.windows ?? [];
 }
@@ -47,8 +65,101 @@ export function isImageWindow(w: CPAQuotaWindow) {
 // 历史图片快照可在明细中查阅，但过期后不能再作为当前最低额度或告警依据。
 export function currentWindows(account: { windows?: CPAQuotaWindow[]; display_windows?: CPAQuotaWindow[] }) {
   const now = Date.now();
-  return displayWindows(account).filter(w => !isImageWindow(w) || (w.forecast?.status !== "stale"
+  return displayWindows(account).filter((w) => !isImageWindow(w) || (w.forecast?.status !== "stale"
     && !!w.observed_at && Date.parse(w.observed_at) + 600_000 > now && (!w.reset_at || Date.parse(w.reset_at) > now)));
+}
+
+// primary / secondary 只是位置，不代表时长。仅使用明确的时间单位或归一化标签。
+export function windowDurationKind(w: CPAQuotaWindow): "5h" | "7d" | undefined {
+  if (w.window_minutes != null) return w.window_minutes === 300 ? "5h" : w.window_minutes === 10080 ? "7d" : undefined;
+  for (const field of [w.window, w.label]) {
+    const name = field?.toLowerCase().replace(/[\s_-]/g, "");
+    if (name && ["5h", "5小时", "5hour", "fivehour"].includes(name)) return "5h";
+    if (name && ["7d", "7天", "weekly", "week", "7day", "sevenday"].includes(name)) return "7d";
+  }
+  return undefined;
+}
+
+export function windowShortLabel(w: CPAQuotaWindow): string {
+  const kind = windowDurationKind(w);
+  if (kind) return kind;
+  if (w.window_minutes === 1440) return "24h";
+  if (w.window_minutes === 43200) return "30d";
+  const raw = (w.label || w.window || "额度").trim();
+  const normalized = raw.toLowerCase().replace(/[\s_-]/g, "");
+  if (["24h", "24小时", "daily", "day", "1d"].includes(normalized)) return "24h";
+  if (["30d", "30天", "monthly", "month"].includes(normalized)) return "30d";
+  return raw;
+}
+
+export function compactCountdown(window: CPAQuotaWindow, offsetMs: number, now: number): string {
+  if (!window.reset_at) return "";
+  const at = Date.parse(window.reset_at);
+  if (!Number.isFinite(at)) return "";
+  const remaining = at - (Number(offsetMs) || 0) - now;
+  if (remaining <= 0) return "即将重置";
+  const minutes = Math.round(remaining / 60000);
+  if (minutes < 60) return `${minutes}m`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return minutes % 60 ? `${hours}h${minutes % 60}m` : `${hours}h`;
+  return hours % 24 ? `${Math.floor(hours / 24)}d${hours % 24}h` : `${Math.floor(hours / 24)}d`;
+}
+
+export function verboseCountdown(window: CPAQuotaWindow, offsetMs: number, now: number): string {
+  if (!window.reset_at) return "";
+  const at = Date.parse(window.reset_at);
+  if (!Number.isFinite(at)) return "";
+  const remaining = at - (Number(offsetMs) || 0) - now;
+  if (remaining <= 0) return "即将重置";
+  const minutes = Math.round(remaining / 60000);
+  if (minutes < 60) return `${minutes} 分钟后重置`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours} 小时 ${minutes % 60} 分钟后重置`;
+  return `${Math.floor(hours / 24)} 天 ${hours % 24} 小时后重置`;
+}
+
+export function formatMetricValue(metric: { value?: number | string; unit?: string; currency?: string }): string {
+  const value = Number(metric.value);
+  const text = Number.isFinite(value) ? String(Math.round(value * 100) / 100) : String(metric.value ?? "—");
+  return [text, metric.unit || metric.currency].filter(Boolean).join(" ");
+}
+
+export function quotaHint(account: CPAAccount): string {
+  if (!account.quota_error) {
+    return account.supports_quota ? "对端没有可读的额度" : "上游未提供额度信号";
+  }
+  if (account.quota_error.includes("501")) return "对端未配置额度提供者（未装额度插件或 quota_probe）";
+  return account.quota_error;
+}
+
+export function effectiveThresholds(
+  settings: SettingsData | undefined,
+  policies: QuotaFreezePolicy[] | undefined,
+  scope: QuotaFreezePolicy["scope"],
+  target: string,
+): { enabled: boolean; fiveHour: number; sevenDay: number } {
+  const policy = target ? findAccountPolicy(policies, scope, target) : undefined;
+  const global5h = Number(settings?.quota_freeze_threshold_5h) || 0;
+  const global7d = Number(settings?.quota_freeze_threshold_7d) || 0;
+  if (policy?.enabled === false) {
+    return { enabled: false, fiveHour: 0, sevenDay: 0 };
+  }
+  return {
+    enabled: true,
+    fiveHour: policy?.threshold_5h != null ? policy.threshold_5h : global5h,
+    sevenDay: policy?.threshold_7d != null ? policy.threshold_7d : global7d,
+  };
+}
+
+export function thresholdForWindow(
+  window: CPAQuotaWindow,
+  thresholds?: { enabled: boolean; fiveHour: number; sevenDay: number },
+): number | undefined {
+  if (!thresholds?.enabled || isImageWindow(window)) return undefined;
+  const kind = windowDurationKind(window);
+  if (kind === "5h" && thresholds.fiveHour > 0) return thresholds.fiveHour;
+  if (kind === "7d" && thresholds.sevenDay > 0) return thresholds.sevenDay;
+  return undefined;
 }
 
 // 一次请求可能生成多张图片；缺少张数不能当作生成 0 张或 1 张。
@@ -81,6 +192,60 @@ export function statusBadge(account: CPAAccount): { text: string; tone: "good" |
   if (!canUse(account)) return { text: "不可用", tone: "critical" };
   if (account.status && account.status !== "active") return { text: account.status, tone: "neutral" };
   return { text: "可用", tone: "good" };
+}
+
+export function directSubscriptionOK(entry: CPASubscription): boolean {
+  return entry.ok !== false && !entry.error && !entry.freeze && lowestRemaining(entry) !== 0;
+}
+
+export type AccountResourceItem =
+  | {
+      id: string;
+      kind: "cpa";
+      instance: CPAAccountInstance;
+      account: CPAAccount;
+      title: string;
+      available: boolean;
+      attention: boolean;
+      lowest: number | null;
+      frozen: boolean;
+      disabled: boolean;
+      urgency: number;
+      searchText: string;
+    }
+  | {
+      id: string;
+      kind: "direct";
+      entry: CPASubscription;
+      title: string;
+      available: boolean;
+      attention: boolean;
+      lowest: number | null;
+      frozen: boolean;
+      disabled: boolean;
+      urgency: number;
+      searchText: string;
+    }
+  | {
+      id: string;
+      kind: "key";
+      entry: ProviderAccountResource;
+      title: string;
+      available: boolean;
+      attention: boolean;
+      lowest: number | null;
+      frozen: boolean;
+      disabled: boolean;
+      urgency: number;
+      searchText: string;
+    };
+
+export function compareResourceUrgency(a: AccountResourceItem, b: AccountResourceItem): number {
+  if (a.urgency !== b.urgency) return a.urgency - b.urgency;
+  const aLow = a.lowest ?? 2;
+  const bLow = b.lowest ?? 2;
+  if (aLow !== bLow) return aLow - bLow;
+  return a.title.localeCompare(b.title, "zh-CN", { numeric: true, sensitivity: "base" });
 }
 
 export function useAccountReport() {
