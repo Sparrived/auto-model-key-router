@@ -94,7 +94,8 @@ x-api-key: your-local-api-key
 | `GET/POST` | `/api/access-keys` | 仅本地 | 列出访问密钥（只给指纹）或新建一把（响应里含**明文 `key`**，仅此一次） |
 | `PUT/DELETE` | `/api/access-keys/{key_id}` | 仅本地 | 改名、启停与两份清单（**不换 key**），或删除 |
 | `POST` | `/api/access-keys/{key_id}/rotate` | 仅本地 | 换掉该访问密钥的明文（旧 key 立即失效）；新 key 仅在本次响应返回 |
-| `GET/PUT` | `/api/cpa-instances` | 仅本地 | 列出或**整体替换** CPA 实例清单（配置键 `cpa_instances`；响应含管理密钥明文，故要求完整权限） |
+| `GET/PUT` | `/api/cpa-instances` | 仅本地 | 列出或**整体替换** CPA 实例清单（外部实例返回管理密钥，托管实例省略两把密钥） |
+| `POST` | `/api/cpa-instances/{instance_id}/worker/{action}` | 本机直连、完整权限、启用运维 | 对托管实例执行 `start` / `stop` / `restart`，无请求体 |
 | `GET/PATCH` | `/api/cpa-instances/{instance_id}/runtime-config` | 仅本地 | 读取或差量更新 CPA 的受控运行配置；写操作要求 CPA ETag |
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/status` | 仅本地 | 按 `name + auth_index` 启停 CPA 凭据 |
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/fields` | 仅本地 | 修改 CPA 凭据的 `label` / `note`，不开放任意凭据字段 |
@@ -1521,11 +1522,23 @@ curl -X POST http://127.0.0.1:8000/api/routes \
     "cpa-a": {
       "label": "主力 CPA",
       "base_url": "http://127.0.0.1:8317",
+      "collect_usage": false,
       "management_key": "your-cpa-management-key"
     }
   }
 }
 ```
+
+**SDK Worker**：只有本机配置文件在 AMKR 启动时声明的 `worker: true` 实例允许托管，见[使用说明](USAGE.md#cpa-worker)。
+清单 GET/PUT 响应省略托管实例的 `management_key` 和 `worker_api_key`。PUT 必须保留该 ID、地址及
+`worker: true`，仅可修改名称与 `collect_usage`；不提交密钥或 `auto_start`。托管实例禁用 `runtime-config` 接口。
+`GET /api/cpa-accounts` 的 `instances[].worker` 与操作成功响应均为 `{state, pid?, error?}`；状态为
+`stopped` / `starting` / `running` / `stopping` / `failed` / `disabled`。运行中仅表示进程及启动时管理面就绪，不保证账号可用。
+未开启运维时不注册操作接口（404）；要求非空本地主密钥和回环直连，拒绝常见转发头（403）。未绑定或动作冲突返回 409。
+
+`collect_usage` 是可选布尔值，默认关闭。打开表示授权 AMKR 独占消费该实例的 CPA v8 用量队列；
+**读取会移除事件**。AMKR 不修改上游开关。后台约每 10 秒轮询，每轮最多 5 批、每批 200 条，
+按实例和执行 ID 去重，独立于全局请求指标。按实例和 `auth_index` 摘要归属；采集时清理 35 天前事件。
 
 `management_key` 是 CPA **管理面**（`/v0/management/*` 与 `/v8/management/*`）的密钥，不是模型调用 key。写入时
 `base_url` 去尾斜杠并要求 `http`/`https`，`management_key` 去空白且非空，`label` 缺省时用实例
@@ -1687,17 +1700,37 @@ CPA 侧的口径与边界：
 - **为什么由服务端去问**：CPA 的管理接口与 AMKR 不同源、也没有 CORS 头，浏览器直接请求必被
   拦；而 `management_key` 是能改 CPA 配置的凭据，不该长期放进浏览器。请求只发
   `Authorization: Bearer <management_key>` 一种凭据头。
-- **只读、不缓存**：只调 CPA 的 `GET /v0/management/auth-files` 与
-  `POST /v0/management/quota/fetch`，不改 CPA 的任何状态，AMKR 侧也不留副本——看板上的数字
-  与 CPA 里的一致，没有中间层会过期。「账号资源」页本身不轮询：每次打开或点刷新都是一次真实
-  扇出；但配了实例 / 订阅时，额度冻结的后台巡检会按 `quota_freeze_interval_seconds`（默认
+- **读数不走历史缓存**：CPA 账号清单走 `GET /v8/management/credentials`，插件额度走
+  `POST /v8/management/plugins/{id}/quota`。每次打开、刷新（前台每 60 秒）都重新读取；
+  配了实例 / 订阅时，额度冻结的后台巡检会按 `quota_freeze_interval_seconds`（默认
   60 秒）周期扇出一次做冻结判定，见[「额度冻结接口」](#额度冻结接口)。
 - **额度的两个来源**（`windows[].source`）：`passive` 是 CPA 从上游响应头采到并缓存的快照
   （Anthropic 的 `anthropic-ratelimit-unified-*`、Codex 的 `x-codex-*`，白名单见 CPA 的
-  `sdk/cliproxy/auth/quota_signals.go`）；`quota` 是现场 `quota/fetch` 的归一化结果。同一账号
+  `sdk/cliproxy/auth/quota_signals.go`）；`quota` 是现场查询的归一化结果。同一账号
   两者都有时**后者覆盖前者**——它们算的是同一件事，而现场值更新，混起来会出现一半新一半旧的
   进度条。两条通道都不需要 AMKR 自己去请求上游。
 - **`remaining` 是剩余比例**（0..1），不是已用；`reset_at` 归一成 RFC3339。
+- **`windows[].forecast` 可选**：CPA 账号、逐模型与直接订阅共用，仅用于展示。`status` 为
+  `warming`（样本不足）、`stale`（过期）、`idle`（未见消耗）、`exhausted`（已耗尽）、
+  `early`（预计提前耗尽）、`sustainable`（预计可撑到重置）或 `unknown`（无法判断）。
+  `rate_per_hour` 为最近一小时内连续段的首尾平均消耗，`budget_per_hour` 为从最后观测到重置
+  可均摊的每小时额度，均以比例/小时表示（0.12 即 12 个百分点/小时）。仅提前耗尽时给
+  `exhaust_at`（RFC3339，已校正时差）；`trend` 最多 13 个 `{at, remaining}` 点。缺值不补零。
+  指标库按窗口哈希和观测秒去重，存剩余比例、重置秒，写入时清理七天前快照。历史不可用时仍返回原读数。
+- **`forecast.capacity` 可选**：`status` 为 `estimated`（粗估）、`insufficient`（样本或重置依据不足）、
+  `ambiguous`（归属不明）、`incomplete`（用量不完整或查询超限）、`external`（下降附近缺少对应请求）。
+  只有 `estimated` 返回 `requests`、`drop`（下降比例，0.2 即 20 个百分点）、`total_tokens`、
+  `remaining_tokens` 与按 `upstream_model_id` 汇总的实测 `usage[]`。其中 `prompt_tokens` 已含
+  `cache_read_input_tokens` 和 `cache_creation_input_tokens`，另有 `completion_tokens`。
+  前端按价格目录分项计价再除以 `drop`，缺任一模型价不报金额。请求归属摘要随请求指标事务写入、
+  随主记录删除；旧快照没有归属证据，不参与容量估算。快照和接口不返回原始凭据。
+- **`instances[].usage_status`**：`disabled`（本地关闭）、`warming`（等待首次采集）、`off`（上游关闭）、
+  `unsupported`（接口或字段不支持）、`active`（近期出队成功）、`error`（失败或中断）。账号可带
+  `usage_today` / `usage_month`，按北京时间统计已采集的 `requests`（执行次数，含失败）、`failed`、
+  `usage[]`（与容量模型分类同形）及 `incomplete`（缺用量分类时不估金额）。时间按开始时间加 `latency_ms`。
+- **`forecast.analysis` 可选**：`cycles` 为历史有效容量周期数，`typical_tokens` 为整窗容量中位数，
+  `confidence` 为历史一致性（`low` / `medium` / `high`）。`backtests`、`mae` 为 30 分钟回测数和
+  平均绝对误差，`utilization_cycles`、`utilization` 为利用率样本周期数与平均利用率；后两种比率用 0..1。
 - **窗口的四个字段各管一件事**：`label` 是给人看的窗口名（`5h` / `weekly` 归一成「5 小时」/
   「7 天」，认不出的窗口名原样保留、不猜），`window` 是上游的原始窗口名，`group` 是该窗口
   所属的**模型组**（Antigravity 的 Gemini 与 Claude/GPT 各有一套 5 小时 + 周期额度、窗口名
