@@ -174,7 +174,8 @@ jobs:
     name: 交叉编译并发布
     needs: verify
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 两个独立工具链各交叉编译 6 个平台，给冷缓存保留余量。
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -238,10 +239,35 @@ jobs:
           done
           ls -la dist
 
+      - name: 配置 Worker 独立工具链
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: worker/cpa/go.mod
+          cache-dependency-path: worker/cpa/go.sum
+
+      - name: 验证并构建独立 CPA SDK Worker
+        # v1 对应宿主启动协议，不是 SDK 版本。独立前缀避免被 amkr_* 主程序更新逻辑选中。
+        working-directory: worker/cpa
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          set -eu
+          go mod verify
+          go vet ./...
+          go test ./...
+          # 从所用 SDK 的模块缓存原样附上版权及许可，不依赖 main 分支上的可变内容。
+          sdk_dir="$(go list -m -f '{{.Dir}}' github.com/router-for-me/CLIProxyAPI/v8)"
+          cp "$sdk_dir/LICENSE" ../../dist/CLIProxyAPI-LICENSE.txt
+          for target in 'windows amd64 .exe' 'windows arm64 .exe' 'linux amd64' 'linux arm64' 'darwin amd64' 'darwin arm64'; do
+            set -- $target
+            GOOS="$1" GOARCH="$2" CGO_ENABLED=0 go build -mod=readonly -trimpath -ldflags '-s -w' \
+              -o "../../dist/amkr-cpa-worker_v1_${VERSION}_$1_$2${3:-}" .
+          done
+
       - name: 生成校验和
         # sha256 供用户校验下载物；`sha256sum -c` 可直接使用。
         working-directory: dist
-        run: sha256sum amkr_* > checksums.txt && cat checksums.txt
+        run: sha256sum amkr_* amkr-cpa-worker_* CLIProxyAPI-LICENSE.txt > checksums.txt && cat checksums.txt
 
       - name: 上传构建产物（便于手动检查）
         uses: actions/upload-artifact@v4
@@ -273,11 +299,11 @@ jobs:
                 "$GITHUB_REPOSITORY" "$PREV" "$TAG" >> notes.md
             fi
             gh release create "$TAG" --title "$TAG" --notes-file notes.md \
-              dist/amkr_* dist/checksums.txt
+              dist/amkr_* dist/amkr-cpa-worker_* dist/CLIProxyAPI-LICENSE.txt dist/checksums.txt
           else
             echo "CHANGELOG.md 里没有 $VERSION 的段落，退回自动生成说明"
             gh release create "$TAG" --title "$TAG" --generate-notes \
-              dist/amkr_* dist/checksums.txt
+              dist/amkr_* dist/amkr-cpa-worker_* dist/CLIProxyAPI-LICENSE.txt dist/checksums.txt
           fi
           echo "----- 发布说明（$VERSION）-----"
           cat notes.md || true

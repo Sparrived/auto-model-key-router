@@ -109,7 +109,7 @@ func TestLoopbackAndParentEOF(t *testing.T) {
 		{"GET", "/v1/models", p.ManagementKey, 401},
 		{"GET", "/v8/management/credentials", p.ManagementKey, 200},
 		{"GET", "/v8/management/config", p.ManagementKey, 200},
-		{"GET", "/v8/management/observability/usage/queue", p.ManagementKey, 200},
+		{"GET", "/v8/management/observability/usage/queue", p.ManagementKey, 403},
 		{"GET", "/v8/management/credentials", "ignored", 401},
 		{"PATCH", "/v8/management/config", p.ManagementKey, 403},
 		{"POST", "/v8/management/plugins/store/x/install", p.ManagementKey, 403},

@@ -118,12 +118,15 @@ plugins:
 
 // 托管配置和插件不能通过 CPA 自身的管理路由改写；其余鉴权仍由 SDK 负责。
 func managedRoutes(c *gin.Context) {
+	if credentialRoute(c) {
+		return
+	}
 	path := c.FullPath()
 	if !strings.HasPrefix(path, "/v0/management") && !strings.HasPrefix(path, "/v8/management") {
 		return
 	}
 	switch c.Request.Method + " " + path {
-	case "GET /v8/management/config", "GET /v8/management/observability/usage/queue",
+	case "GET /v8/management/config",
 		"GET /v8/management/credentials", "GET /v8/management/credentials/models",
 		"PATCH /v8/management/credentials/status", "PATCH /v8/management/credentials/fields",
 		"POST /v8/management/requests/api-call", "POST /v8/management/routing/cooldown/reset":
@@ -154,6 +157,7 @@ func run(ctx context.Context, cancel context.CancelFunc) error {
 	if ctx.Err() != nil {
 		return nil
 	}
+	configureCredentials(p)
 	proofKey := []byte(p.Proof)
 	proof := func(c *gin.Context) {
 		if challenge := c.GetHeader("X-AMKR-Challenge"); challenge != "" && len(challenge) <= 128 && c.Request.Method == "GET" && c.FullPath() == "/v8/management/credentials" {
@@ -172,6 +176,8 @@ func run(ctx context.Context, cancel context.CancelFunc) error {
 	if err != nil {
 		return err
 	}
+	stream := startUsage(service, os.Stdout, p.Proof)
+	defer stream.close()
 	// v8.1.35 的 Run 在返回前 defer Shutdown；不与 SDK 并发执行第二次关闭。
 	err = service.Run(ctx)
 	if errors.Is(err, context.Canceled) {
