@@ -17,13 +17,17 @@ type cpaPollState struct {
 	since, until, checked int64
 	store                 *metrics.Store
 	retention             int64
+	// 托管通道只接受已授权的回调，不与同地址的 HTTP 消费器混用。
+	native       bool
+	session      string
+	seq, dropped uint64
 }
 
 func cpaUsageID(id, base string) string {
 	return quotaSeriesID("cpa-usage", id, normalizeEndpoint(base))
 }
 
-// RunCPAUsage 是唯一消费入口；不从看板、冻结评估或请求热路径出队。
+// RunCPAUsage 刷新本机回调的采集授权，并且只消费外部实例队列。
 func (s *Server) RunCPAUsage(ctx context.Context) {
 	if s.WithQuotaHistory == nil {
 		return
@@ -31,12 +35,16 @@ func (s *Server) RunCPAUsage(ctx context.Context) {
 	tick := time.NewTicker(10 * time.Second)
 	defer tick.Stop()
 	for ctx.Err() == nil {
+		var instances []configops.CPAInstance
 		data, err := s.managementConfigData()
 		if err == nil {
-			if instances, err := s.cpaInstances(data); err == nil {
-				s.pollCPAInstances(ctx, instances)
-			}
+			instances, err = s.cpaInstances(data)
 		}
+		if err != nil {
+			// 不能确认授权时撤销旧通道，恢复配置后重新积累覆盖。
+			instances = nil
+		}
+		s.pollCPAInstances(ctx, instances)
 		select {
 		case <-ctx.Done():
 			return
@@ -48,16 +56,35 @@ func (s *Server) RunCPAUsage(ctx context.Context) {
 func (s *Server) pollCPAInstances(ctx context.Context, instances []configops.CPAInstance) {
 	enabled := map[string]bool{}
 	seen := map[string]bool{}
+	managed := map[string]bool{}
+	for _, inst := range instances {
+		if inst.Worker {
+			managed[normalizeEndpoint(inst.BaseURL)] = true
+			if inst.CollectUsage && inst.BaseURL != "" {
+				id := cpaUsageID(inst.ID, inst.BaseURL)
+				enabled[id] = true
+				s.enableNativeUsage(id)
+			}
+		} else if inst.CollectUsage && inst.ManagementKey != "" && inst.BaseURL != "" {
+			enabled[cpaUsageID(inst.ID, inst.BaseURL)] = true
+		}
+	}
+	// 先撤销关闭的采集授权，不能等慢速外部实例完成轮询后再生效。
+	s.usagePolls.Range(func(k, v any) bool {
+		if !enabled[k.(string)] {
+			s.usagePolls.Delete(k)
+		}
+		return true
+	})
 	var wg sync.WaitGroup
 	limit := make(chan struct{}, 4)
 	for _, inst := range instances {
-		if !inst.CollectUsage || inst.ManagementKey == "" || inst.BaseURL == "" || ctx.Err() != nil {
+		if inst.Worker || !inst.CollectUsage || inst.ManagementKey == "" || inst.BaseURL == "" || ctx.Err() != nil {
 			continue
 		}
 		id := cpaUsageID(inst.ID, inst.BaseURL)
-		enabled[id] = true
 		base := normalizeEndpoint(inst.BaseURL)
-		if seen[base] {
+		if seen[base] || managed[base] {
 			s.usagePolls.Store(id, cpaPollState{status: "error"})
 			continue
 		}
@@ -74,19 +101,13 @@ func (s *Server) pollCPAInstances(ctx context.Context, instances []configops.CPA
 		}()
 	}
 	wg.Wait()
-	s.usagePolls.Range(func(k, v any) bool {
-		if !enabled[k.(string)] {
-			s.usagePolls.Delete(k)
-		}
-		return true
-	})
 }
 
 func (s *Server) pollCPA(ctx context.Context, client cpaManagementClient, store *metrics.Store, id string) {
 	value, _ := s.usagePolls.Load(id)
 	state, _ := value.(cpaPollState)
 	now := time.Now().Unix()
-	if state.store != store {
+	if state.store != store || state.native {
 		state = cpaPollState{store: store}
 	}
 	// 失败限频，尤其避免错误管理密钥重复触发 CPA 的鉴权封禁。
@@ -173,6 +194,9 @@ func (s *Server) accountStats(ctx context.Context, store *metrics.Store, inst *c
 	id := cpaUsageID(inst.ID, inst.BaseURL)
 	value, _ := s.usagePolls.Load(id)
 	state, _ := value.(cpaPollState)
+	if inst.Worker != nil && inst.Worker.State != "running" {
+		state = cpaPollState{status: "warming"}
+	}
 	if state.store != store && state.status != "error" {
 		state = cpaPollState{status: "warming"}
 	}

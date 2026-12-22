@@ -103,7 +103,7 @@ func (a *App) reload() {
 
 	if old.RequestTimeout != runtimeConfig.RequestTimeout ||
 		old.StreamFirstByteTimeout != runtimeConfig.StreamFirstByteTimeout {
-		client = newUpstreamClient(runtimeConfig)
+		client = a.newUpstreamClient(runtimeConfig)
 	}
 	if old.MetricsDBPath != runtimeConfig.MetricsDBPath {
 		opened, openErr := metrics.Open(runtimeConfig.MetricsDBPath)

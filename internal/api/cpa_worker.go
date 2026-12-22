@@ -56,6 +56,7 @@ func (s *Server) BindCPAWorkers(manager *cpaworker.Manager) {
 		return
 	}
 	s.Workers = manager
+	manager.SetUsageHandler(s.HandleWorkerUsage)
 	for _, inst := range instances {
 		if spec, ok := workerSpec(inst); ok {
 			s.workerSpecs.Store(inst.ID, spec)
@@ -112,18 +113,70 @@ func localWorkerRequest(r *http.Request) bool {
 	return true
 }
 
+func (s *Server) requireWorkerOps(r *http.Request) error {
+	cfg, err := s.authorizedConfig(r)
+	if err != nil {
+		return err
+	}
+	if !s.OpsEnabled || s.Workers == nil || !localWorkerRequest(r) || cfg.LocalAPIKey == "" {
+		return httpErrorf(403, "仅允许已配置主密钥的本机直连运维")
+	}
+	return nil
+}
+
+func (s *Server) boundWorker(id string) (cpaworker.Spec, bool) {
+	v, _ := s.workerSpecs.Load(id)
+	spec, ok := v.(cpaworker.Spec)
+	return spec, ok
+}
+
+// WorkerAt 只用于回环地址的拨号检查。重复分配的端口不应向错误实例发送推理请求。
+func (s *Server) WorkerAt(address string) (string, bool) {
+	var id string
+	found := false
+	s.workerSpecs.Range(func(_, value any) bool {
+		spec := value.(cpaworker.Spec)
+		if address == "127.0.0.1:"+strconv.Itoa(spec.Port) {
+			if found {
+				id = ""
+				return false
+			}
+			id, found = spec.ID, true
+		}
+		return true
+	})
+	return id, found
+}
+
+func (s *Server) runningWorker(r *http.Request) (cpaworker.Spec, error) {
+	if err := s.requireWorkerOps(r); err != nil {
+		return cpaworker.Spec{}, err
+	}
+	id := r.PathValue("instance_id")
+	data, err := s.managementConfigData()
+	if err != nil {
+		return cpaworker.Spec{}, err
+	}
+	instances, err := configops.ParseCPAInstances(data)
+	if err != nil {
+		return cpaworker.Spec{}, err
+	}
+	for _, inst := range instances {
+		if inst.ID == id && s.workerStatus(inst).State == "running" && s.Workers.Probe(r.Context(), id) {
+			spec, _ := s.boundWorker(id)
+			return spec, nil
+		}
+	}
+	return cpaworker.Spec{}, httpErrorf(409, "本机托管实例未运行或配置已变更")
+}
+
 func (s *Server) handleWorkerAction(w http.ResponseWriter, r *http.Request) {
 	s.run(w, http.StatusOK, func() (*canonical.Value, error) {
-		cfg, err := s.authorizedConfig(r)
-		if err != nil {
+		if err := s.requireWorkerOps(r); err != nil {
 			return nil, err
 		}
-		if !localWorkerRequest(r) || cfg.LocalAPIKey == "" {
-			return nil, httpErrorf(403, "仅允许已配置主密钥的本机直连运维")
-		}
 		id, action := r.PathValue("instance_id"), r.PathValue("action")
-		value, _ := s.workerSpecs.Load(id)
-		spec, ok := value.(cpaworker.Spec)
+		spec, ok := s.boundWorker(id)
 		if !ok || s.Workers == nil {
 			return nil, httpErrorf(409, "实例未绑定本机 Worker，请检查配置并重启 AMKR")
 		}

@@ -268,7 +268,7 @@ func New(options Options) (*App, error) {
 	app.metricsDirty = make(chan time.Duration, 1)
 	app.broadcastStart = time.Now()
 	app.bindMetricsDirty(store)
-	client := newUpstreamClient(options.Config)
+	client := app.newUpstreamClient(options.Config)
 	app.manager = runtime.NewRuntimeManager(
 		runtime.NewRuntimeResources(options.Config, keyPool, adapter, client),
 	)
@@ -281,6 +281,13 @@ func New(options Options) (*App, error) {
 	// 一个能采集账号资源的 api.Server。因此 api.Server 的构造被前移到 proxy 之前，
 	// 其余接缝（Reload/CurrentConfig/运维面等）逐字不变——它只依赖 manager 与配置
 	// 路径，这两者在上面都已就位。
+	prober := proberForSeam
+	transport := &http.Transport{Proxy: http.ProxyFromEnvironment}
+	if defaults, ok := http.DefaultTransport.(*http.Transport); ok {
+		transport = defaults.Clone()
+	}
+	transport.DialContext = app.dialUpstream
+	prober.Client = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	app.api = &api.Server{
 		ConfigPath:        app.configPath,
 		Reload:            app.reload,
@@ -299,9 +306,9 @@ func New(options Options) (*App, error) {
 		// 接缝），而不是静默成功——但那样这些功能就真的不可用，所以必须在此显式接上。
 		// 全部集中在 ops_seams.go 里说明与做签名断言。
 		RunServiceAction:             runServiceActionForSeam,
-		ProbeKeyCapability:           proberForSeam.ProbeKeyCapability,
-		ProbeProviderKeyCapabilities: proberForSeam.ProbeProviderKeyCapabilities,
-		ProbeKeyAvailability:         proberForSeam.ProbeKeyAvailability,
+		ProbeKeyCapability:           prober.ProbeKeyCapability,
+		ProbeProviderKeyCapabilities: prober.ProbeProviderKeyCapabilities,
+		ProbeKeyAvailability:         prober.ProbeKeyAvailability,
 		Integrations:                 opsIntegrations(),
 	}
 	if app.api.CheckUpdate == nil {
@@ -550,11 +557,11 @@ func (s *switchableSink) Record(ctx context.Context, record proxy.MetricRecord) 
 // 参照实现把后者的窗口放在 asyncio.timeout 里（proxy_handler.py:530-535），Go 侧
 // 由 upstream.Client 承担，因此装配时必须把它一起传进去——否则流式的首字节窗口
 // 会退化成「没有窗口」。
-func newUpstreamClient(cfg *config.RouterConfig) *upstream.Client {
-	return upstream.New(upstream.Config{
+func (a *App) newUpstreamClient(cfg *config.RouterConfig) *upstream.Client {
+	return upstream.NewWithDialer(upstream.Config{
 		RequestTimeout:   secondsDuration(cfg.RequestTimeout),
 		FirstByteTimeout: secondsDuration(cfg.StreamFirstByteTimeout),
-	})
+	}, a.dialUpstream)
 }
 
 // secondsDuration 把浮点秒折算成 time.Duration。

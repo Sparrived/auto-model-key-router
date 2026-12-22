@@ -286,6 +286,12 @@ func (s *Server) handleListCPAAccounts(w http.ResponseWriter, r *http.Request) {
 			return nil, err
 		}
 		report := s.collectAccountsReport(r.Context(), cfg, instances)
+		// 页面刷新 = 立即评估：把刚采到的读数直接交给评估器，不重新扇出（设计稿 4/6.2）。
+		// 评估器未装配（嵌入/测试）时这一步跳过，响应里的冻结字段退化成空。
+		if s.QuotaGuard != nil {
+			s.QuotaGuard.ApplyReport(report)
+		}
+		s.trackQuota(r.Context(), report, true)
 		if !localWorkerRequest(r) || cfg.LocalAPIKey == "" {
 			for i := range report.Instances {
 				if report.Instances[i].Worker != nil {
@@ -293,12 +299,6 @@ func (s *Server) handleListCPAAccounts(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		// 页面刷新 = 立即评估：把刚采到的读数直接交给评估器，不重新扇出（设计稿 4/6.2）。
-		// 评估器未装配（嵌入/测试）时这一步跳过，响应里的冻结字段退化成空。
-		if s.QuotaGuard != nil {
-			s.QuotaGuard.ApplyReport(report)
-		}
-		s.trackQuota(r.Context(), report, true)
 		return canonicalFromAny(s.cpaAccountsView(cfg, report))
 	})
 }
@@ -470,7 +470,7 @@ func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAI
 		return report
 	}
 
-	client := cpaManagementClient{baseURL: instance.BaseURL, key: instance.ManagementKey, http: cpaHTTPClient}
+	client := s.instanceClient(instance)
 	var page cpaAuthFilesPage
 	if err := client.do(ctx, http.MethodGet, "/v8/management/credentials", nil, &page); err != nil {
 		report.Error = err.Error()

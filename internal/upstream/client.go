@@ -96,6 +96,11 @@ type Client struct {
 
 // New 构造客户端；Config 里的零值按参照实现的默认值补齐。
 func New(config Config) *Client {
+	return NewWithDialer(config, nil)
+}
+
+// NewWithDialer 让宿主在写入推理请求前验证本机托管端口；其余传输策略不变。
+func NewWithDialer(config Config, dial func(context.Context, string, string) (net.Conn, error)) *Client {
 	if config.MaxConnections <= 0 {
 		config.MaxConnections = MaxConnections
 	}
@@ -107,6 +112,7 @@ func New(config Config) *Client {
 	}
 
 	transport := &http.Transport{
+		DialContext: dial,
 		// httpx 的 trust_env 默认为 True（httpx/_client.py:201），即默认尊重
 		// HTTP_PROXY / HTTPS_PROXY / NO_PROXY。Go 只有 http.DefaultTransport 自带
 		// ProxyFromEnvironment，自己 new 出来的 Transport 不设就完全不走代理。

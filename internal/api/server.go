@@ -218,6 +218,9 @@ func (s *Server) Handler() http.Handler {
 		// OpsEnabled 为 false 时一条都不注册——参照实现里 /api/logs 等会落进
 		// Starlette 的 404 {"detail":"Not Found"}，这里由下面的兜底处理器复刻。
 		s.RegisterOps(mux)
+		patterns = append(patterns, s.registerWorkerComponents(mux)...)
+		patterns = append(patterns, s.registerWorkerCredentials(mux)...)
+		patterns = append(patterns, s.registerWorkerTools(mux)...)
 		const workerAction = "POST /api/cpa-instances/{instance_id}/worker/{action}"
 		const workerCreate = "POST /api/cpa-workers"
 		mux.HandleFunc(workerCreate, s.handleCreateWorker)

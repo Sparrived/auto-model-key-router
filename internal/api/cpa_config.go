@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
+	"github.com/Sparrived/auto-model-key-router/internal/configops"
 )
 
 // CPA 配置与账号写操作只开放明确字段。配置树和凭据字段里含有上游密钥、OAuth token
@@ -26,6 +27,14 @@ type cpaAccountActionResponse struct {
 	Instance  string `json:"instance"`
 	AuthIndex string `json:"auth_index"`
 	Action    string `json:"action"`
+}
+
+func (s *Server) instanceClient(inst configops.CPAInstance) cpaManagementClient {
+	client := cpaHTTPClient
+	if inst.Worker {
+		client = s.Workers.Client(inst.ID, cpaAccountsBudget)
+	}
+	return cpaManagementClient{baseURL: inst.BaseURL, key: inst.ManagementKey, http: client}
 }
 
 func (s *Server) cpaClientForInstance(r *http.Request, instanceID string) (cpaManagementClient, error) {
@@ -50,7 +59,7 @@ func (s *Server) cpaClientForInstance(r *http.Request, instanceID string) (cpaMa
 		if instance.BaseURL == "" || instance.ManagementKey == "" {
 			return cpaManagementClient{}, httpErrorf(http.StatusConflict, "实例缺少 base_url 或 management_key，请先补全")
 		}
-		return cpaManagementClient{baseURL: instance.BaseURL, key: instance.ManagementKey, http: cpaHTTPClient}, nil
+		return s.instanceClient(instance), nil
 	}
 	return cpaManagementClient{}, httpErrorf(http.StatusNotFound, "CPA 实例不存在: %s", instanceID)
 }

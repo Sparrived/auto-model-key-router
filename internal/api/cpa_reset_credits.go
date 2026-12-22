@@ -170,7 +170,7 @@ func (s *Server) collectCPAInstanceResetCredits(ctx context.Context, instance co
 		return report
 	}
 
-	client := cpaManagementClient{baseURL: instance.BaseURL, key: instance.ManagementKey, http: cpaHTTPClient}
+	client := s.instanceClient(instance)
 	var page cpaAuthFilesPage
 	if err := client.do(ctx, http.MethodGet, "/v8/management/credentials", nil, &page); err != nil {
 		report.Error = err.Error()
@@ -281,7 +281,7 @@ func (s *Server) handleUseCPAResetCredit(w http.ResponseWriter, r *http.Request)
 			return nil, httpErrorf(http.StatusConflict, "实例缺少 base_url 或 management_key，请先补全")
 		}
 
-		client := cpaManagementClient{baseURL: instance.BaseURL, key: instance.ManagementKey, http: cpaHTTPClient}
+		client := s.instanceClient(*instance)
 		var page cpaAuthFilesPage
 		if err := client.do(r.Context(), http.MethodGet, "/v8/management/credentials", nil, &page); err != nil {
 			return nil, httpErrorf(http.StatusBadGateway, "读取 CPA 账号清单失败: %s", err.Error())
