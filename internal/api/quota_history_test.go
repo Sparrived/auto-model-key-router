@@ -8,6 +8,30 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/metrics"
 )
 
+func TestCodexHistorySurvivesImageAndGap(t *testing.T) {
+	store, err := metrics.Open(filepath.Join(t.TempDir(), "quota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	s := Server{WithQuotaHistory: func(f func(*metrics.Store)) { f(store) }}
+	now := time.Now().UTC().Truncate(time.Second)
+	read := func(minute, minutes int, remaining float64) *quotaForecast {
+		at := now.Add(time.Duration(minute) * time.Minute)
+		w := cpaQuotaWindow{Key: "codex/primary", Window: "primary", WindowMinutes: minutes, Source: "passive", Remaining: remaining, ResetAt: now.Add(time.Hour).Format(time.RFC3339)}
+		a := cpaAccount{AuthIndex: "a", Provider: "codex", quotaObservedAt: at.Format(time.RFC3339), Windows: []cpaQuotaWindow{w}}
+		s.trackQuota(t.Context(), cpaAccountsReport{Instances: []cpaInstanceAccountReport{{ID: "i", BaseURL: "http://localhost", OK: true, Accounts: []cpaAccount{a}}}}, true)
+		return a.Windows[0].Forecast
+	}
+	read(-12, 300, .92)
+	read(-7, 300, .90)
+	read(-6, 1440, 1)
+	f := read(-2, 300, .89)
+	if len(f.Trend) != 3 || f.RatePerHour == nil || !closeTo(*f.RatePerHour, .18) {
+		t.Fatalf("生图不应污染文本历史: %+v", f)
+	}
+}
+
 func TestQuotaHistoryFromInspectionToDashboard(t *testing.T) {
 	store, err := metrics.Open(filepath.Join(t.TempDir(), "metrics.db"))
 	if err != nil {

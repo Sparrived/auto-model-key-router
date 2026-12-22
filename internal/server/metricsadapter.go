@@ -83,6 +83,7 @@ func recordParams(record proxy.MetricRecord) metrics.RecordParams {
 		Usage:            record.Usage,
 		Retried:          record.Retried,
 		Failed:           record.Failed,
+		EmptyOutput:      record.EmptyOutput,
 		DurationMS:       record.DurationMS,
 		FirstTokenMS:     record.FirstTokenMS,
 		RequestedModelID: optionalText(record.RequestedModelID),

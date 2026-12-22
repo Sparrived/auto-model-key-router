@@ -218,7 +218,7 @@ func TestPassiveWindowsCodex(t *testing.T) {
 		t.Errorf("额外限额应带 limit id 与窗口长度、limit-reached 标 rejected: %+v", bengalfox)
 	}
 	primary := byKey["codex/primary"]
-	if primary.Label != "5 小时" || !closeTo(primary.Remaining, 0.42) || !primary.ResetAt.Equal(wantReset) {
+	if primary.Minutes != 300 || primary.Label != "5 小时" || !closeTo(primary.Remaining, 0.42) || !primary.ResetAt.Equal(wantReset) {
 		t.Errorf("primary 窗口解析不对: %+v", primary)
 	}
 	if primary.Status != "" {
@@ -264,13 +264,12 @@ func TestPassiveWindowsCodex(t *testing.T) {
 // TestCodexWindowMinutesLabel 钉住 window-minutes 的人话换算。
 func TestCodexWindowMinutesLabel(t *testing.T) {
 	cases := map[string]string{
-		"1440": "1 天",
-		"300":  "5 小时",
-		"120":  "2 小时",
-		"90":   "90 分钟",
-		"0":    "主要窗口",
-		"-30":  "主要窗口",
-		"bad":  "主要窗口",
+		"1440":  "24 小时",
+		"10080": "7 天",
+		"300":   "5 小时",
+		"120":   "2 小时",
+		"90":    "90 分钟",
+		"bad":   "主要窗口",
 	}
 	for minutes, want := range cases {
 		signals := map[string]string{
@@ -283,6 +282,27 @@ func TestCodexWindowMinutesLabel(t *testing.T) {
 		}
 		if windows[0].Label != want {
 			t.Errorf("window-minutes=%q 标签 = %q，期望 %q", minutes, windows[0].Label, want)
+		}
+	}
+}
+
+func TestCodexInvalidDurationPreservesHardLimit(t *testing.T) {
+	for _, minutes := range []string{"0", "-30"} {
+		headers := http.Header{
+			"X-Codex-Secondary-Window-Minutes": {minutes},
+			"X-Codex-Secondary-Used-Percent":   {"0"},
+		}
+		if got := HeaderWindows(headers); len(got) != 0 {
+			t.Fatalf("无效窗口不应显示满额: %+v", got)
+		}
+		headers.Set("X-Codex-Secondary-Limit-Reached", "true")
+		if got := HeaderWindows(headers); len(got) != 1 || got[0].Status != "rejected" || got[0].Remaining != 0 || !HardExhausted(got[0]) {
+			t.Fatalf("无效时长不应吞掉明确拒绝: %+v", got)
+		}
+		headers.Del("X-Codex-Secondary-Limit-Reached")
+		headers.Set("X-Codex-Secondary-Used-Percent", "100")
+		if got := HeaderWindows(headers); len(got) != 1 || !HardExhausted(got[0]) {
+			t.Fatalf("无效时长不应吞掉已耗尽的读数: %+v", got)
 		}
 	}
 }

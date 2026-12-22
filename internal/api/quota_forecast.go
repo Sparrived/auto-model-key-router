@@ -27,6 +27,10 @@ const quotaGapSeconds = 600
 
 // quotaSegment 从当前观测向前截取同一周期的连续段。调用者提供非空升序样本。
 func quotaSegment(samples []metrics.QuotaSample, since int64) []metrics.QuotaSample {
+	return segmentWithinGap(samples, since, quotaGapSeconds)
+}
+
+func segmentWithinGap(samples []metrics.QuotaSample, since, maxGap int64) []metrics.QuotaSample {
 	latest := samples[len(samples)-1]
 	// 回升可能是手动重置或滚动释放；断采期间也不能假定额度连续。
 	start := len(samples) - 1
@@ -36,7 +40,7 @@ func quotaSegment(samples []metrics.QuotaSample, since int64) []metrics.QuotaSam
 		if prev.Reset != next.Reset && (prev.Reset <= 0 || next.Reset <= 0 || math.Abs(float64(prev.Reset-next.Reset)) > 2) {
 			break
 		}
-		if prev.Key != latest.Key || prev.At < since || prev.At >= next.At || next.At-prev.At > quotaGapSeconds ||
+		if prev.Key != latest.Key || prev.At < since || prev.At >= next.At || next.At-prev.At > maxGap ||
 			!(prev.Remaining >= next.Remaining && prev.Remaining <= 1) {
 			break
 		}

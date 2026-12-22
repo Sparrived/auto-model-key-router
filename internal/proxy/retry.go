@@ -1008,9 +1008,15 @@ func (h *Handler) recordUpstreamResponse(
 		h.recordDownstreamCancellation(context, key, &status, content, durationMS)
 		return
 	}
+	payload := parseJSONOrNil(content)
+	path := context.Path
+	if (path == "messages" || path == "responses") && payload.Lookup("choices").IsArray() {
+		path = "chat/completions"
+	}
 	h.recordMetric(context, key, MetricRecord{
 		StatusCode:   &status,
-		Usage:        h.extractUsage(content),
+		Usage:        h.extract(payload),
+		EmptyOutput:  !failed && statusCode >= 200 && statusCode < 300 && isChatPath(path) && normalEmptyJSON(path, payload),
 		Retried:      retried,
 		Failed:       failed,
 		DurationMS:   durationMS,
@@ -1443,6 +1449,9 @@ func (h *Handler) logUpstreamCall(key config.KeyConfig, record MetricRecord) {
 		attrs = append(attrs, "first_token_ms", record.FirstTokenMS)
 	}
 	attrs = append(attrs, "retried", record.Retried)
+	if record.EmptyOutput {
+		attrs = append(attrs, "empty_output", true)
+	}
 	if record.Workspace != "" {
 		attrs = append(attrs, "workspace", record.Workspace)
 	}

@@ -39,11 +39,36 @@ func TestSDKUsageCallback(t *testing.T) {
 	at := time.Now().UTC().Add(-2 * time.Second)
 	usage.PublishRecord(t.Context(), usage.Record{Provider: "codex", AuthIndex: "index", RequestID: "exec", Model: "model", RequestedAt: at, Latency: time.Second,
 		APIKey: "sensitive-key", AuthID: "sensitive-id", Source: "sensitive-source", ResponseHeaders: http.Header{"Authorization": {"sensitive-token"}},
-		Detail: usage.Detail{InputTokens: 42, CacheReadTokens: 12, OutputTokens: 8, ReasoningTokens: 2, TotalTokens: 50}})
+		Detail: usage.Detail{InputTokens: 42, CacheReadTokens: 12, OutputTokens: 8, ReasoningTokens: 2, TotalTokens: 50,
+			ImageCount: usage.Int64Ptr(2), RequestedImageDetails: &usage.ImageDetails{Size: "sensitive-size"}}})
 	f := read()
+	if f.Event == nil || f.Event.ImageCount == nil || *f.Event.ImageCount != 2 {
+		t.Fatal("实际输出张数未通过 SDK 回调传入")
+	}
 	if first.Session == "" || first.Event != nil || f.Session != first.Session || f.Seq != first.Seq+1 || f.Event == nil || f.Event.Execution != "exec" || f.Event.AuthIndex != "index" || !f.Event.Timestamp.Equal(at.Add(time.Second)) || f.Event.Breakdown.Input.CacheReadTokens != 12 || f.Event.Breakdown.TotalTokens != 50 {
 		t.Fatal("执行归属、时序或缓存分类错误")
 	}
+}
+
+func TestUsageImageOutputEvidence(t *testing.T) {
+	s := usageStream{queue: make(chan usageFrame, 1)}
+	r := usage.Record{RequestID: "exec", AuthIndex: "acct", Model: "gpt-image-2", Detail: usage.Detail{
+		RequestedImageDetails: &usage.ImageDetails{Size: "1024x1024"}, MediaCounts: &usage.MediaCounts{CompletionMedia: usage.Int64Ptr(1)},
+	}}
+	check := func() {
+		t.Helper()
+		s.HandleUsage(t.Context(), r)
+		if (<-s.queue).Event.ImageCount != nil {
+			t.Fatal("错误地将未知输出记为实际张数")
+		}
+	}
+	check()
+	r.Detail.ImageCount = usage.Int64Ptr(3)
+	r.Failed = true
+	check()
+	r.Failed = false
+	r.Detail.ToolUsageDetails = &usage.ToolUsageDetails{ImageGenerationCalls: usage.Int64Ptr(3)}
+	check()
 }
 
 func TestUsageBackpressureMarksGap(t *testing.T) {

@@ -281,7 +281,7 @@ func (s *Store) accessKeyRecent(since, until *string, accessKeyID string, limit 
 		"SELECT m.created_at, m.model_id, m.provider_id, m.upstream_model_id,"+
 			" m.status_code, m.success, m.retried,"+
 			" m.prompt_tokens, m.completion_tokens, m.total_tokens, m.cached_tokens,"+
-			" m.first_token_ms, m.duration_ms"+
+			" m.first_token_ms, m.duration_ms, EXISTS(SELECT 1 FROM request_empty_output WHERE request_id = m.id)"+
 			" FROM request_metrics m JOIN request_access_key a ON a.request_id = m.id"+where+
 			" ORDER BY m.id DESC LIMIT ?",
 		parameters...,
@@ -299,19 +299,20 @@ func (s *Store) accessKeyRecent(since, until *string, accessKeyID string, limit 
 			success, retried                  int64
 			prompt, completion, total, cached int64
 			firstToken, duration              int64
+			emptyOutput                       bool
 		)
 		if err := rows.Scan(
 			&createdAt, &modelID, &providerID, &upstreamModelID,
 			&statusCode, &success, &retried,
 			&prompt, &completion, &total, &cached,
-			&firstToken, &duration,
+			&firstToken, &duration, &emptyOutput,
 		); err != nil {
 			return nil, err
 		}
 		// success / retried 在这里过 bool()（真正的 JSON 布尔），与 request_history
 		// 的 items 一致、与 key_stats 的 recent_requests 不同（后者给整数）。
 		// 明细是人看的，布尔比 0/1 更直白。
-		items.Arr = append(items.Arr, canonical.NewObjectOf(
+		item := canonical.NewObjectOf(
 			canonical.ObjectPair{Key: "created_at", Value: canonical.NewString(createdAt)},
 			canonical.ObjectPair{Key: "model_id", Value: canonical.NewString(modelID)},
 			canonical.ObjectPair{Key: "provider_id", Value: nullableString(providerID)},
@@ -325,7 +326,9 @@ func (s *Store) accessKeyRecent(since, until *string, accessKeyID string, limit 
 			canonical.ObjectPair{Key: "cached_tokens", Value: canonical.NewIntValue(cached)},
 			canonical.ObjectPair{Key: "first_token_ms", Value: canonical.NewIntValue(firstToken)},
 			canonical.ObjectPair{Key: "duration_ms", Value: canonical.NewIntValue(duration)},
-		))
+		)
+		markEmptyOutput(item, success, emptyOutput)
+		items.Arr = append(items.Arr, item)
 	}
 	return items, rows.Err()
 }

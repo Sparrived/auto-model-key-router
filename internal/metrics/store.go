@@ -93,6 +93,7 @@ type RecordParams struct {
 	Usage            *canonical.Value
 	Retried          bool
 	Failed           bool
+	EmptyOutput      bool
 	DurationMS       int64
 	FirstTokenMS     int64
 	RequestedModelID *string
@@ -321,13 +322,16 @@ func (s *Store) initSchema() error {
 	if _, err := s.writeDB.Exec(createRequestShapeTableSQL); err != nil {
 		return err
 	}
+	if _, err := s.writeDB.Exec(createEmptyOutputSQL); err != nil {
+		return err
+	}
 	if err := s.initQuotaSamples(); err != nil {
 		return err
 	}
 	if _, err := s.writeDB.Exec(createRequestQuotaSQL); err != nil {
 		return err
 	}
-	if _, err := s.writeDB.Exec(createCPAUsageSQL); err != nil {
+	if err := s.initCPAUsage(); err != nil {
 		return err
 	}
 	if err := s.initQuotaAnalysis(); err != nil {
@@ -457,7 +461,8 @@ func (s *Store) recordSync(
 		durationMS = 0
 	}
 	hasQuota := params.QuotaEndpoint != "" || params.QuotaCredential != ""
-	hasSideTables := hasQuota || params.Workspace != "" || params.AccessKeyID != "" ||
+	emptyOutput := params.EmptyOutput && !failure
+	hasSideTables := emptyOutput || hasQuota || params.Workspace != "" || params.AccessKeyID != "" ||
 		params.ClientAddr != "" || params.APIFormat != ""
 
 	now := nowBeijing()
@@ -513,6 +518,11 @@ func (s *Store) recordSync(
 	requestID, err := result.LastInsertId()
 	if err != nil {
 		return err
+	}
+	if emptyOutput {
+		if _, err := tx.Exec(`INSERT INTO request_empty_output (request_id) VALUES (?)`, requestID); err != nil {
+			return err
+		}
 	}
 	// 没有归属就不写：历史行与不走 proxy 的写入路径都不会凭空获得一个工作空间。
 	if params.Workspace != "" {
@@ -713,7 +723,8 @@ func (s *Store) keyStatsSync(modelID, keyName string, hours *float64) (*canonica
 	rows, err := s.db().Query(
 		"SELECT created_at, status_code, success, retried,\n"+
 			"                   prompt_tokens, completion_tokens, total_tokens,\n"+
-			"                   cached_tokens, first_token_ms, duration_ms\n"+
+			"                   cached_tokens, first_token_ms, duration_ms,\n"+
+			"                   EXISTS(SELECT 1 FROM request_empty_output WHERE request_id = request_metrics.id)\n"+
 			"            FROM request_metrics\n"+
 			"            WHERE "+whereSQL+"\n"+
 			"            ORDER BY id DESC LIMIT 50",
@@ -731,16 +742,17 @@ func (s *Store) keyStatsSync(modelID, keyName string, hours *float64) (*canonica
 			success, retried                  int64
 			prompt, completion, total, cached int64
 			firstToken, duration              int64
+			emptyOutput                       bool
 		)
 		if err := rows.Scan(
 			&createdAt, &statusCode, &success, &retried,
-			&prompt, &completion, &total, &cached, &firstToken, &duration,
+			&prompt, &completion, &total, &cached, &firstToken, &duration, &emptyOutput,
 		); err != nil {
 			return nil, err
 		}
 		// 注意：这里的 success / retried 是**整数**，与 request_history 的
 		// items 不同（后者过 bool()）。照抄 metrics.py:609-610。
-		recent.Arr = append(recent.Arr, canonical.NewObjectOf(
+		item := canonical.NewObjectOf(
 			canonical.ObjectPair{Key: "created_at", Value: canonical.NewString(createdAt)},
 			canonical.ObjectPair{Key: "status_code", Value: nullableInt(statusCode)},
 			canonical.ObjectPair{Key: "success", Value: canonical.NewIntValue(success)},
@@ -751,7 +763,9 @@ func (s *Store) keyStatsSync(modelID, keyName string, hours *float64) (*canonica
 			canonical.ObjectPair{Key: "cached_tokens", Value: canonical.NewIntValue(cached)},
 			canonical.ObjectPair{Key: "first_token_ms", Value: canonical.NewIntValue(firstToken)},
 			canonical.ObjectPair{Key: "duration_ms", Value: canonical.NewIntValue(duration)},
-		))
+		)
+		markEmptyOutput(item, success, emptyOutput)
+		recent.Arr = append(recent.Arr, item)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -924,6 +938,7 @@ func (s *Store) requestHistorySync(params RequestHistoryParams, now time.Time) (
 		"                   completion_tokens, total_tokens, cached_tokens,\n" +
 		"                   cache_creation_input_tokens, cache_read_input_tokens,\n" +
 		"                   first_token_ms, duration_ms,\n" +
+		"                   EXISTS(SELECT 1 FROM request_empty_output WHERE request_id = request_metrics.id),\n" +
 		"                   w.workspace, s.client_addr, s.user_agent,\n" +
 		"                   sh.stream, sh.api_format, sh.reasoning_effort,\n" +
 		"                   ak.access_key_id\n" +

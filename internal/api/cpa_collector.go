@@ -165,23 +165,40 @@ func (s *Server) pollCPA(ctx context.Context, client cpaManagementClient, store 
 }
 
 type accountUsage struct {
-	Requests   int64           `json:"requests"`
-	Failed     int64           `json:"failed"`
-	Incomplete bool            `json:"incomplete,omitempty"`
-	Usage      []capacityUsage `json:"usage"`
+	ImageRequests        int64           `json:"image_requests,omitempty"`
+	Images               *int64          `json:"images,omitempty"`
+	UnknownImageRequests int64           `json:"unknown_image_requests,omitempty"`
+	MissingRequests      int64           `json:"missing_requests,omitempty"`
+	Requests             int64           `json:"requests"`
+	Failed               int64           `json:"failed"`
+	Incomplete           bool            `json:"incomplete,omitempty"`
+	Usage                []capacityUsage `json:"usage"`
 }
 
 func sumCPAUsage(rows []metrics.QuotaRequest) *accountUsage {
 	u := &accountUsage{Usage: []capacityUsage{}}
 	for _, r := range rows {
 		u.Requests += r.Count
+		if r.ImageRequest || r.ImageCount != nil || isImageModel(r.Model) {
+			u.ImageRequests += r.Count
+			if r.ImageCount == nil || !r.Success {
+				u.UnknownImageRequests += r.Count
+			} else {
+				if u.Images == nil {
+					u.Images = new(int64)
+				}
+				*u.Images += *r.ImageCount
+			}
+		}
 		if !r.Success {
 			u.Failed += r.Count
 		}
 		if r.Incomplete {
 			u.Incomplete = true
+			u.MissingRequests += r.Count
 		}
-		u.Usage = append(u.Usage, capacityUsage{Model: r.Model, Prompt: r.Prompt, Completion: r.Completion, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite})
+		u.Usage = append(u.Usage, capacityUsage{Model: r.Model, Prompt: r.Prompt, Completion: r.Completion, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite,
+			Requests: r.Count, Incomplete: r.Incomplete, Failed: !r.Success})
 	}
 	return u
 }

@@ -235,6 +235,23 @@ func TestStreamBusinessOutcomes(t *testing.T) {
 		{"heartbeat_malformed", "chat/completions", ": ping\n\nevent: ping\n\ndata: nope\n\n", "", false, true, "upstream_stream_error"},
 		{"missing_terminal", "chat/completions", text, "", false, true, "upstream_stream_error"},
 		{"done_no_output", "chat/completions", done, "", false, true, "upstream_stream_error"},
+		{"silent_chat", "chat/completions", finish + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n" + done, "", false, false, done},
+		{"silent_json", "chat/completions", `{"choices":[{"message":{"role":"assistant","content":null},"finish_reason":"stop"}]}`, "application/json", false, false, "stop"},
+		{"silent_convert_messages", "messages", finish + done, "", false, false, "message_stop"},
+		{"silent_convert_responses", "responses", finish + done, "", false, false, `"output":[]`},
+		{"silent_native_responses", "responses", "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[]}}\n\n", "", true, false, "response.completed"},
+		{"silent_native_messages", "messages", "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]}}\n\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n", "", true, false, "message_stop"},
+		{"empty_length", "chat/completions", strings.Replace(finish, "stop", "length", 1) + done, "", false, true, "upstream_stream_error"},
+		{"empty_multiple_unfinished", "chat/completions", "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"},{\"index\":1,\"delta\":{}}]}\n\n" + done, "", false, true, "upstream_stream_error"},
+		{"empty_wrong_protocol", "chat/completions", "data: {\"type\":\"response.completed\",\"response\":{\"output\":[]}}\n\n", "", false, true, "upstream_stream_error"},
+		{"empty_role_done", "chat/completions", "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\"}}]}\n\n" + done, "", false, true, "upstream_stream_error"},
+		{"empty_orphan_stop", "messages", "data: {\"type\":\"message_stop\"}\n\n", "", true, true, "upstream_stream_error"},
+		{"empty_missing_end_turn", "messages", "data: {\"type\":\"message_start\",\"message\":{\"role\":\"assistant\",\"content\":[]}}\n\ndata: {\"type\":\"message_stop\"}\n\n", "", true, true, "upstream_stream_error"},
+		{"json_wrong_protocol", "chat/completions", `{"status":"completed","output":[]}`, "application/json", false, true, "completed"},
+		{"json_failed_nested", "responses", `{"response":{"status":"failed","output":[{"text":"partial"}]}}`, "application/json", true, true, "partial"},
+		{"empty_orphan_completed", "responses", "data: {\"type\":\"response.completed\"}\n\n", "", true, true, "upstream_stream_error"},
+		{"empty_corrupt", "chat/completions", "data: broken\n\n" + finish, "", false, true, "upstream_stream_error"},
+		{"empty_late_error", "chat/completions", finish + errFrame, "", false, true, "private-detail"},
 		{"normal_finish_usage_done", "chat/completions", text + finish + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n" + done, "", false, false, "hi"},
 		{"normal_finish_only", "chat/completions", text + finish, "", false, false, "hi"},
 		{"raw_error_once", "chat/completions", errFrame + done, "", false, true, "private-detail"},
@@ -251,12 +268,15 @@ func TestStreamBusinessOutcomes(t *testing.T) {
 		{"raw_multidata_usage", "chat/completions", text + finish + "data: {\"choices\":[],\ndata: \"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}\n\n" + done, "", false, false, "hi"},
 		{"json_error", "chat/completions", "{\"error\":{\"message\":\"private-detail\"},\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":1}}", "application/json", false, true, "private-detail"},
 		{"json_empty", "chat/completions", "", "application/json", false, true, ""},
+		{"json_message_shell", "chat/completions", `{"choices":[{"message":{},"finish_reason":"stop"}]}`, "application/json", false, true, "stop"},
 		{"json_normal_no_terminal", "chat/completions", "{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}", "application/json", false, false, "hi"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := simpleChatConfig()
 			cfg.Models[0].NativeFirst = tc.native
 			env := newTestEnv(t, cfg, Options{})
+			probe := &streamHealthProbe{KeyPool: env.pool}
+			env.resources.KeyPool = probe
 			path := "/v1/chat/completions"
 			if tc.path == "responses" {
 				_ = env.pool.UpdateNativeEndpoint("https://upstream.test", tc.native, "v1/responses", "test")
@@ -278,6 +298,13 @@ func TestStreamBusinessOutcomes(t *testing.T) {
 			}
 			if !strings.Contains(body, tc.want) || len(env.transport.calls) != 1 {
 				t.Fatalf("body=%q calls=%d", body, len(env.transport.calls))
+			}
+			silent := strings.HasPrefix(tc.name, "silent_")
+			if records[0].EmptyOutput != silent || (silent && (strings.Contains(body, "upstream_stream_error") || probe.failures != 0 || probe.successes != 1 || probe.releases != 1)) {
+				t.Fatalf("静默标记、收尾或 Key 健康异常: %+v %+v %s", records[0], probe, body)
+			}
+			if tc.name == "silent_chat" && body != tc.body {
+				t.Fatalf("原生静默响应必须原样透传：%q", body)
 			}
 			if tc.failed && !tc.native && tc.path != "chat/completions" && (strings.Contains(body, "message_stop") || strings.Contains(body, "response.completed") || strings.Contains(body, "private-detail")) {
 				t.Fatalf("转换失败不得成功收尾或泄露上游detail: %s", body)

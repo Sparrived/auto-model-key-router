@@ -21,8 +21,14 @@ var (
 // streamOutcome 只检查聊天 SSE；传输 EOF 不等于模型已经完成。事件缓冲保留分片边界，
 // 正常终止后仍继续读 usage 尾帧，不重放已经开始的请求。
 type streamOutcome struct {
-	splitter       sseEventSplitter
-	content        bool
+	path     string // 实际上游协议；转换流的上游是 Chat Completions。
+	splitter sseEventSplitter
+	content  bool
+	// 空输出必须有明确的正常完成证据。[DONE] 只有传输结束语义。
+	emptyStop      bool
+	invalidEmpty   bool
+	messageStarted bool
+	messageEnded   bool
 	terminal       bool
 	failure        error
 	forwardedError bool
@@ -31,17 +37,27 @@ type streamOutcome struct {
 	payload        *canonical.Value
 }
 
-func checkStreamOutcome(path, mediaType string) bool {
-	return isSSEMediaType(mediaType) && (path == "chat/completions" || path == "messages" || path == "responses")
+func isChatPath(path string) bool {
+	return path == "chat/completions" || path == "messages" || path == "responses"
 }
 
-func (s *streamOutcome) complete() bool { return s.content && s.terminal && s.failure == nil }
+func checkStreamOutcome(path, mediaType string) bool {
+	return isSSEMediaType(mediaType) && isChatPath(path)
+}
+
+func (s *streamOutcome) silent() bool {
+	return !s.content && s.emptyStop && !s.invalidEmpty && s.terminal && s.failure == nil
+}
+
+func (s *streamOutcome) complete() bool {
+	return (s.content || s.silent()) && s.terminal && s.failure == nil
+}
 
 func (s *streamOutcome) eofError() error {
 	if s.failure != nil {
 		return s.failure
 	}
-	if !s.content {
+	if !s.content && !s.silent() {
 		return errEmptyStream
 	}
 	if !s.terminal {
@@ -64,11 +80,14 @@ func (s *streamOutcome) observe(event []byte) {
 		}
 	}
 	raw := bytes.TrimSpace(bytes.Join(data, []byte{'\n'}))
-	if bytes.Equal(raw, []byte("[DONE]")) {
+	if bytes.Equal(raw, []byte("[DONE]")) && name != "error" && name != "response.failed" && name != "response.incomplete" {
 		s.terminal = true
 		return
 	}
 	payload := parseJSONOrNil(raw)
+	if len(raw) > 0 && !payload.IsObject() {
+		s.invalidEmpty = true
+	}
 	s.payload = payload
 	kind, _ := payload.Lookup("type").AsString()
 	if kind == "" {
@@ -88,6 +107,9 @@ func (s *streamOutcome) observe(event []byte) {
 	}
 
 	choices := protocol.OpenaiChoices(payload)
+	if v, ok := payload.LookupOK("choices"); ok && (!v.IsArray() || v.Len() != len(choices)) {
+		s.invalidEmpty = true
+	}
 	for index, choice := range choices {
 		if s.choices == nil {
 			s.choices = map[string]bool{}
@@ -100,16 +122,18 @@ func (s *streamOutcome) observe(event []byte) {
 			s.choices[key] = false
 		}
 		for _, delta := range []*canonical.Value{choice.Lookup("delta"), choice.Lookup("message")} {
-			if hasStreamContent(delta.Lookup("content")) ||
-				delta.Lookup("reasoning_content").Truthy() || delta.Lookup("reasoning").Truthy() ||
-				delta.Lookup("thinking").Truthy() || delta.Lookup("refusal").Truthy() ||
-				delta.Lookup("tool_calls").Truthy() || delta.Lookup("function_call").Truthy() ||
-				delta.Lookup("audio").Truthy() {
+			if hasChatOutput(delta) {
 				s.content = true
 			}
 		}
 		if reason := choice.Lookup("finish_reason"); reason.Truthy() {
 			s.choices[key] = true
+			if reason.Str != "stop" || !(validAssistantPart(choice.Lookup("delta")) || validChatMessage(choice.Lookup("message"))) {
+				s.invalidEmpty = true
+			}
+			if reason.Str == "length" && !s.content {
+				s.neutralHealth = true
+			}
 			if reason.Str == "content_filter" {
 				s.content = true
 			}
@@ -120,19 +144,32 @@ func (s *streamOutcome) observe(event []byte) {
 		for _, finished := range s.choices {
 			s.terminal = s.terminal && finished
 		}
+		s.emptyStop = s.path == "chat/completions" && s.terminal
 	}
 
 	switch kind {
 	case "message_start":
+		s.messageStarted = s.path == "messages" && assistantMessage(payload.Lookup("message"))
+		s.messageEnded = false
 		s.content = s.content || hasStreamContent(payload.Lookup("message").Lookup("content"))
+	case "message_delta":
+		s.messageEnded = s.messageStarted && normalMessageStop(payload.Lookup("delta").Lookup("stop_reason").StringValue())
+		if reason := payload.Lookup("delta").Lookup("stop_reason"); !reason.IsNull() && !normalMessageStop(reason.Str) {
+			s.invalidEmpty = true
+			if reason.Str == "max_tokens" && !s.content {
+				s.neutralHealth = true
+			}
+		}
 	case "content_block_start":
 		s.content = s.content || hasStreamContent(payload.Lookup("content_block"))
 	case "content_block_delta":
 		delta := payload.Lookup("delta")
 		s.content = s.content || delta.Lookup("text").Truthy() || delta.Lookup("thinking").Truthy() || delta.Lookup("partial_json").Truthy()
 	case "message_stop":
+		s.emptyStop = s.messageEnded && payload.IsObject()
 		s.terminal = true
 	case "response.completed":
+		s.emptyStop = s.path == "responses" && emptyResponse(response, true)
 		s.content = s.content || hasStreamContent(response.Lookup("output"))
 		s.terminal = true
 	case "response.output_item.added", "response.output_item.done":
@@ -146,6 +183,82 @@ func (s *streamOutcome) observe(event []byte) {
 	case "response.function_call_arguments.done":
 		s.content = s.content || payload.Lookup("arguments").Truthy()
 	}
+}
+
+func normalMessageStop(reason string) bool { return reason == "end_turn" || reason == "stop_sequence" }
+
+func validAssistantPart(m *canonical.Value) bool {
+	role, content := m.Lookup("role"), m.Lookup("content")
+	return m.IsObject() && (role.IsNull() || role.StringValue() == "assistant") && (content.IsNull() || content.IsString() || content.IsArray())
+}
+
+func validChatMessage(m *canonical.Value) bool {
+	_, hasContent := m.LookupOK("content")
+	return validAssistantPart(m) && (hasContent || m.Lookup("role").StringValue() == "assistant")
+}
+
+func assistantMessage(m *canonical.Value) bool {
+	return m.Lookup("role").StringValue() == "assistant" && m.Lookup("content").IsArray()
+}
+
+func emptyResponse(r *canonical.Value, event bool) bool {
+	status := r.Lookup("status")
+	output := r.Lookup("output")
+	if !(status.StringValue() == "completed" || (event && status.IsNull())) || !output.IsArray() || r.Lookup("error").Truthy() || r.Lookup("incomplete_details").Truthy() {
+		return false
+	}
+	for _, item := range output.Items() {
+		if item.Lookup("type").StringValue() != "message" || !assistantMessage(item) || hasStreamContent(item) {
+			return false
+		}
+	}
+	return true
+}
+
+func failedJSON(p *canonical.Value) bool {
+	for _, part := range []*canonical.Value{p, p.Lookup("response")} {
+		status := part.Lookup("status").StringValue()
+		if part.Lookup("error").Truthy() || status == "failed" || status == "incomplete" || status == "cancelled" {
+			return true
+		}
+	}
+	switch p.Lookup("type").StringValue() {
+	case "error", "response.failed", "response.incomplete":
+		return true
+	}
+	return false
+}
+
+// 非流式和流请求收到的 JSON 回退共用此口径。识别工具、拒答和推理时不能标成静默。
+func normalEmptyJSON(path string, p *canonical.Value) bool {
+	if !p.IsObject() || failedJSON(p) {
+		return false
+	}
+	switch path {
+	case "responses":
+		return emptyResponse(p, false) || (p.Lookup("type").StringValue() == "response.completed" && emptyResponse(p.Lookup("response"), true))
+	case "messages":
+		return assistantMessage(p) && normalMessageStop(p.Lookup("stop_reason").StringValue()) && p.Lookup("content").Len() == 0
+	case "chat/completions":
+	default:
+		return false
+	}
+	choices := p.Lookup("choices")
+	if !choices.IsArray() || choices.Len() == 0 {
+		return false
+	}
+	for _, c := range choices.Items() {
+		m := c.Lookup("message")
+		if !validChatMessage(m) || c.Lookup("finish_reason").StringValue() != "stop" || hasChatOutput(m) {
+			return false
+		}
+	}
+	return true
+}
+
+func hasChatOutput(delta *canonical.Value) bool {
+	return hasStreamContent(delta.Lookup("content")) || delta.Lookup("reasoning_content").Truthy() || delta.Lookup("reasoning").Truthy() ||
+		delta.Lookup("thinking").Truthy() || delta.Lookup("refusal").Truthy() || delta.Lookup("tool_calls").Truthy() || delta.Lookup("function_call").Truthy() || delta.Lookup("audio").Truthy()
 }
 
 func hasStreamContent(value *canonical.Value) bool {

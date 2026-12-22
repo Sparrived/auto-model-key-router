@@ -228,6 +228,13 @@ const insertRequestShapeSQL = `
         INSERT OR REPLACE INTO request_shape (request_id, stream, api_format, reasoning_effort) VALUES (?, ?, ?, ?)
         `
 
+// 仅记录已明确正常结束的空输出。旧行及普通请求不写标记，不改主表，也不按 Token 数回填。
+const createEmptyOutputSQL = `
+CREATE TABLE IF NOT EXISTS request_empty_output (request_id INTEGER PRIMARY KEY);
+CREATE TRIGGER IF NOT EXISTS delete_request_empty_output AFTER DELETE ON request_metrics BEGIN
+    DELETE FROM request_empty_output WHERE request_id = OLD.id;
+END;`
+
 // createIndexStatements 对应 metrics.py:929-947 的 7 条索引。
 //
 // requested_model_id / caller / provider / upstream_model 四类维度是后加的，

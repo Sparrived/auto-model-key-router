@@ -28,7 +28,7 @@ func analyzeQuota(ctx context.Context, store *metrics.Store, samples []metrics.Q
 	a.utilization(samples)
 	last := samples[len(samples)-1]
 	if store != nil && last.Key != "" && forecast.Status != "stale" {
-		if c := forecast.Capacity; c != nil && c.Status == "estimated" {
+		if c := forecast.Capacity; c != nil && c.reliable() {
 			// 校准失败不覆盖当前估计，也不影响回测与已保存的历史。
 			_ = store.RecordQuotaCapacity(ctx, last, c.Drop, c.TotalTokens)
 		}

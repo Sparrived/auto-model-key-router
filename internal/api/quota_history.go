@@ -5,6 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"math"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/metrics"
@@ -41,20 +44,32 @@ func (s *Server) trackQuotaInStore(ctx context.Context, store *metrics.Store, re
 		at := quota.ParseResetText(observed)
 		for i := range list {
 			w := &list[i]
+			w.ObservedAt = observed
 			if at.IsZero() || at.After(now) {
 				if display {
 					w.Forecast = &quotaForecast{Status: "unknown"}
 				}
 				continue
 			}
-			p := metrics.QuotaSample{Key: quotaSeriesID(id, w.Source, w.Group, w.Window, w.Key), At: at.Unix(), Remaining: w.Remaining}
+			series := quotaSeriesID(id, w.Source, w.Group, w.Window, w.Key)
+			if strings.HasPrefix(w.Key, "codex/") {
+				// 即使缺少时长也使用新命名空间，避免复用旧版混合了不同池的历史。
+				series = quotaSeriesID(series, "codex-v2", strconv.Itoa(w.WindowMinutes))
+			}
+			if w.Resource == "image" {
+				series = quotaSeriesID(series, "image")
+			}
+			p := metrics.QuotaSample{Key: series, At: at.Unix(), Remaining: w.Remaining}
 			p.Attributable = scope.supports(*w) && !(w.Remaining > 0 && quota.HardExhausted(quota.Window{Status: w.Status, Remaining: w.Remaining}))
 			if reset := quota.ParseResetText(w.ResetAt); !reset.IsZero() {
 				p.Reset = reset.Unix() - offsetMS/1000
 			}
 			samples = append(samples, p)
 			windows = append(windows, w)
-			scopes = append(scopes, scope)
+			current := scope
+			current.minutes = capacityMinutes(*w)
+			current.windowKey = w.Key
+			scopes = append(scopes, current)
 		}
 	}
 	for index, instance := range report.Instances {
@@ -70,7 +85,7 @@ func (s *Server) trackQuotaInStore(ctx context.Context, store *metrics.Store, re
 				continue
 			}
 			id := quotaSeriesID("cpa", instance.ID, instance.BaseURL, a.Provider, a.AuthIndex, a.Name, a.ProjectID, a.Email, a.Plan, a.TierID)
-			var scope quotaScope
+			scope := quotaScope{models: a.ModelQuotas}
 			if instance.collectUsage && !a.Disabled && a.AuthIndex != "" && counts[a.AuthIndex] == 1 {
 				scope.account = quotaSeriesID(cpaUsageID(instance.ID, instance.BaseURL), a.AuthIndex)
 				if state := states[index]; state.status == "active" {
@@ -79,9 +94,18 @@ func (s *Server) trackQuotaInStore(ctx context.Context, store *metrics.Store, re
 			} else if !instance.collectUsage && len(instance.Accounts) == 1 && !a.Disabled {
 				scope.endpoint, _ = quota.UsageIDs(instance.BaseURL, "")
 			}
+			markQuotaResources(a)
 			add(id, a.quotaObservedAt, a.ServerTimeOffsetMs, a.Windows, scope)
 			for model, q := range a.ModelQuotas {
-				add(quotaSeriesID(id, model), q.ObservedAt, 0, q.Windows, quotaScope{})
+				for i, w := range q.Windows {
+					// 同档模型共享账号池历史；最后一次调用切到生图时，仍能在逐模型区域查看文本池。
+					// 各模型仍以自身观测时间为终点，不借用其它模型更新的读数。
+					if strings.HasPrefix(w.Key, "codex/") && w.WindowMinutes > 0 && scope.supports(w) {
+						add(id, q.ObservedAt, 0, q.Windows[i:i+1], scope)
+					} else {
+						add(quotaSeriesID(id, model), q.ObservedAt, 0, q.Windows[i:i+1], quotaScope{})
+					}
+				}
 			}
 		}
 	}
@@ -122,7 +146,7 @@ func (s *Server) trackQuotaInStore(ctx context.Context, store *metrics.Store, re
 		}
 		w := windows[i]
 		lookback := 24 * time.Hour
-		if display {
+		if display || scopes[i].minutes >= 7*1440 {
 			lookback *= 7
 		}
 		history, err := store.QuotaHistory(ctx, sample.Key, now.Add(-lookback).Unix())
@@ -138,16 +162,31 @@ func (s *Server) trackQuotaInStore(ctx context.Context, store *metrics.Store, re
 			history = history[:len(history)-1]
 		}
 		segment := append(history, sample)
+		if w.Resource == "image" {
+			w.ImageQuota = imageQuotaForWindow(ctx, store, scopes[i], segment, now.Unix())
+			if display {
+				w.Forecast.Analysis = analyzeQuota(ctx, nil, segment, w.Forecast)
+			}
+			continue
+		}
 		if !display {
 			// 关闭看板后仍积累历史周期代表值，无需生成趋势图或回放。
 			c := estimateCapacity(ctx, store, scopes[i], segment)
-			if c.Status == "estimated" {
+			if c.reliable() {
 				_ = store.RecordQuotaCapacity(ctx, sample, c.Drop, c.TotalTokens)
 			}
 			continue
 		}
 		if w.Forecast.Status != "stale" && ctx.Err() == nil {
-			w.Forecast.Capacity = estimateCapacity(ctx, store, scopes[i], segment)
+			c := estimateCapacity(ctx, store, scopes[i], segment)
+			w.Forecast.Capacity = c
+			if c.Status == "insufficient" && sample.Attributable && sample.Reset > sample.At && c.Reason != "coverage" {
+				if n, at := store.CurrentQuotaCapacity(ctx, sample); n > 0 {
+					left := int64(math.Round(float64(n) * sample.Remaining))
+					c.Status, c.Retained, c.EstimatedAt = "estimated", true, time.Unix(at, 0).UTC().Format(time.RFC3339)
+					c.TotalTokens, c.RemainingTokens = n, &left
+				}
+			}
 		}
 		w.Forecast.Analysis = analyzeQuota(ctx, store, segment, w.Forecast)
 	}

@@ -598,6 +598,7 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		success, retried                                    sql.NullInt64
 		promptTokens, completionTokens, totalTokens, cached sql.NullInt64
 		cacheCreation, cacheRead, firstTokenMS, durationMS  sql.NullInt64
+		emptyOutput                                         bool
 		workspace, clientAddr, userAgent                    sql.NullString
 		stream                                              sql.NullInt64
 		apiFormat, reasoningEffort                          sql.NullString
@@ -609,6 +610,7 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		&statusCode, &success, &retried, &promptTokens,
 		&completionTokens, &totalTokens, &cached,
 		&cacheCreation, &cacheRead, &firstTokenMS, &durationMS,
+		&emptyOutput,
 		&workspace, &clientAddr, &userAgent,
 		&stream, &apiFormat, &reasoningEffort,
 		&accessKeyID,
@@ -621,7 +623,7 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 	if uncached < 0 {
 		uncached = 0
 	}
-	return canonical.NewObjectOf(
+	item := canonical.NewObjectOf(
 		canonical.ObjectPair{Key: "id", Value: canonical.NewIntValue(id)},
 		canonical.ObjectPair{Key: "created_at", Value: canonical.NewString(createdAt.String)},
 		canonical.ObjectPair{Key: "caller_type", Value: canonical.NewString(callerType.String)},
@@ -657,7 +659,15 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		// —— 发起请求的那把访问密钥（同样增补）——
 		// 只给 key_id：显示名是配置的属性，指标层不存也不编（由服务端从配置补 name）。
 		canonical.ObjectPair{Key: "access_key_id", Value: nullableString(accessKeyID)},
-	), nil
+	)
+	markEmptyOutput(item, success.Int64, emptyOutput)
+	return item, nil
+}
+
+func markEmptyOutput(item *canonical.Value, success int64, emptyOutput bool) {
+	if success != 0 && emptyOutput {
+		item.SetKey("empty_output", canonical.NewBool(true))
+	}
 }
 
 // nullableString 把 SQL NULL 渲染成 JSON null，否则给字符串。

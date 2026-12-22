@@ -93,3 +93,37 @@ func TestCPAQueueTokenSemantics(t *testing.T) {
 		}
 	}
 }
+
+func TestCPAImageOutputEvidence(t *testing.T) {
+	for _, tc := range []struct {
+		fields string
+		image  bool
+		count  int64
+	}{
+		{`"model":"gpt-image-2.6-sunburst","image_count":2`, true, 2},
+		{`"model":"grok-imagine-image","image_count":3`, true, 3},
+		{`"model":"gpt-image-2","generate":false,"image_count":1`, true, -1},
+		{`"model":"alias","endpoint":"POST /v1/images/edits","image_count":0`, true, 0},
+		{`"model":"gpt-image-2","image_count":"2"`, true, -1},
+		{`"model":"gpt-image-2","image_count":-1`, true, -1},
+		{`"model":"gpt-image-2","requested_image_details":{"n":4},"image_details":{"size":"1024x1024"}`, true, -1},
+		{`"model":"alias","endpoint":"POST /v1/images/generations","tokens":{"image_count":3}`, true, -1},
+		{`"model":"gpt-6.3-astra","image_count":0`, false, -1},
+		{`"model":"gpt-6.3-astra","endpoint":"POST /v1/images/generations"`, false, -1},
+		{`"model":"gpt-6.3-astra","image_count":2,"tool_usage_details":{"image_generation_calls":2}`, false, -1},
+		{`"model":"grok-imagine-video-1.5-lite","media_counts":{"completion_media":1},"image_details":{"resolution":"720p"}`, false, -1},
+	} {
+		var event cpaUsageEvent
+		if err := json.Unmarshal([]byte(`{"auth_index":"a","execution_id":"x","timestamp":"2026-12-22T08:00:00Z","failed":false,`+tc.fields+`}`), &event); err != nil {
+			t.Fatal(err)
+		}
+		row, ok := event.execution("i")
+		if !ok || !row.Incomplete || row.ImageRequest != tc.image || (row.ImageCount == nil) != (tc.count < 0) || (row.ImageCount != nil && *row.ImageCount != tc.count) {
+			t.Fatalf("%s: %+v", tc.fields, row)
+		}
+		*event.Failed = true
+		if row, ok := event.execution("i"); !ok || row.ImageCount != nil || row.ImageRequest != tc.image {
+			t.Fatalf("失败执行 %s: %+v", tc.fields, row)
+		}
+	}
+}

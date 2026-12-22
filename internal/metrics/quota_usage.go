@@ -24,8 +24,10 @@ const insertRequestQuotaSQL = `INSERT INTO request_quota(request_id, observed_at
 
 // QuotaRequest 表示一次上游尝试。失败和缺用量尝试也要交给估计器识别。
 type QuotaRequest struct {
-	Count      int64 // CPA 汇总行的执行次数；普通逐请求记录不使用。
-	Incomplete bool  // CPA 未提供完整的 Token 分类，不能按零成本处理。
+	Count        int64  // CPA 汇总行的执行次数；普通逐请求记录不使用。
+	Incomplete   bool   // CPA 未提供完整的 Token 分类，不能按零成本处理。
+	ImageRequest bool   // 生图执行标识与 Token 用量完整性相互独立。
+	ImageCount   *int64 // nil 表示未知，不得与明确返回零张混用；汇总时为该组的已知总张数。
 
 	At                                        int64
 	Model                                     string

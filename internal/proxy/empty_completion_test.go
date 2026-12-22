@@ -110,6 +110,18 @@ func TestEmptyChatCompletionExhaustedReturnsBadGateway(t *testing.T) {
 	}
 }
 
+func TestNormalSilentCompletionDoesNotRetry(t *testing.T) {
+	logger, logs := capturingLogger()
+	env := newTestEnv(t, emptyResponseConfig(), Options{Logger: logger})
+	body := `{"choices":[{"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":7555,"completion_tokens":4}}`
+	env.route("/v1/chat/completions", jsonStep(200, body))
+	result := env.request(http.MethodPost, "chat/completions", `{"model":"vendor-model","messages":[]}`, nil)
+	rows := env.metrics.take()
+	if result.Code != 200 || result.Body.String() != body || len(env.transport.calls) != 1 || len(rows) != 1 || rows[0].Failed || rows[0].Retried || !rows[0].EmptyOutput || rows[0].Usage.Lookup("completion_tokens").PyStr() != "4" || !strings.Contains(logs.String(), "empty_output") {
+		t.Fatalf("正常静默应原样返回、记用量且不重试: %+v %s", rows, result.Body.String())
+	}
+}
+
 // TestChatCompletionWithChoicesPassesThrough 防误伤：带 choices 的正常响应原样透传，
 // 不多记行、不重试。
 func TestChatCompletionWithChoicesPassesThrough(t *testing.T) {

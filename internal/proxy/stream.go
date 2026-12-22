@@ -377,17 +377,20 @@ func (h *Handler) pumpUpstream(
 	mediaType string,
 	w http.ResponseWriter,
 ) {
+	rawWriter, rawStreamWriter := stream.(*rawStream)
 	var outcome *streamOutcome
 	if checkStreamOutcome(context.Path, mediaType) {
-		outcome = &streamOutcome{}
+		path := context.Path
+		if !rawStreamWriter {
+			path = "chat/completions"
+		}
+		outcome = &streamOutcome{path: path}
 	}
-	rawWriter, rawStreamWriter := stream.(*rawStream)
 	payloadWriter, supportsPayloadPush := stream.(interface {
 		pushPayload(w http.ResponseWriter, payload *canonical.Value) error
 	})
 	baseType := strings.ToLower(strings.TrimSpace(strings.Split(mediaType, ";")[0]))
-	inspectJSON := rawStreamWriter && (baseType == "application/json" || strings.HasSuffix(baseType, "+json")) &&
-		(context.Path == "chat/completions" || context.Path == "messages" || context.Path == "responses")
+	inspectJSON := rawStreamWriter && (baseType == "application/json" || strings.HasSuffix(baseType, "+json")) && isChatPath(context.Path)
 	// shortcut: JSON fallback只观察1MiB，超限原样透传但不宣称成功、不惩罚Key；需支持更大JSON时改为增量解析。
 	var jsonBody []byte
 	jsonTooLarge := false
@@ -405,7 +408,7 @@ func (h *Handler) pumpUpstream(
 			}
 			return outcome.failure
 		}
-		if outcome.terminal && !outcome.content {
+		if outcome.terminal && !outcome.complete() {
 			return errEmptyStream
 		}
 		if rawStreamWriter {
@@ -469,14 +472,15 @@ func (h *Handler) pumpUpstream(
 		switch {
 		case jsonTooLarge:
 			err = errStreamConversion
-		case payload == nil || payload.Lookup("error").Truthy() || payload.Lookup("response").Lookup("error").Truthy():
+		case payload == nil || failedJSON(payload):
 			err = errUpstreamStream
+		case normalEmptyJSON(context.Path, payload):
+			lifecycle.emptyOutput = true
 		case !hasStreamContent(payload.Lookup("content")) && !hasStreamContent(payload.Lookup("output")) &&
 			!hasStreamContent(payload.Lookup("response").Lookup("output")):
 			valid := false
 			for _, choice := range protocol.OpenaiChoices(payload) {
-				valid = valid || hasStreamContent(choice.Lookup("message").Lookup("content")) ||
-					choice.Lookup("message").Lookup("tool_calls").Truthy() || choice.Lookup("message").Lookup("refusal").Truthy() ||
+				valid = valid || hasChatOutput(choice.Lookup("message")) ||
 					choice.Lookup("finish_reason").PyStr() == "content_filter"
 			}
 			if !valid {
@@ -497,6 +501,9 @@ func (h *Handler) pumpUpstream(
 		if err == nil {
 			err = errDownstreamWrite
 		}
+	}
+	if err == nil && outcome != nil {
+		lifecycle.emptyOutput = outcome.silent()
 	}
 	if err == nil && !downstreamEnded {
 		err = stream.flush(w)

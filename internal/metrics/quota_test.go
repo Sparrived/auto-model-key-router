@@ -26,6 +26,38 @@ func TestQuotaHistoryUpgrade(t *testing.T) {
 	}
 }
 
+func TestCurrentCapacityRejectsRefillAndFuture(t *testing.T) {
+	s := tempStore(t)
+	now := time.Now().Unix()
+	p := QuotaSample{Key: "a", At: now - 1200, Reset: now + 3600, Remaining: .6, Attributable: true}
+	if err := s.RecordQuotaCapacity(t.Context(), p, .1, 8000000); err != nil {
+		t.Fatal(err)
+	}
+	q := p
+	q.At = now - 60
+	q.Remaining = .55
+	q.Reset++
+	if err := s.RecordQuotaSamples(t.Context(), []QuotaSample{p, q}); err != nil {
+		t.Fatal(err)
+	}
+	if n, at := s.CurrentQuotaCapacity(t.Context(), q); n != 8000000 || at != p.At {
+		t.Fatal("断采后同周期代表值丢失", n, at)
+	}
+	earlier := p
+	earlier.At--
+	if n, _ := s.CurrentQuotaCapacity(t.Context(), earlier); n != 0 {
+		t.Fatal("不应读取未来数据")
+	}
+	q.At = now
+	q.Remaining = .9
+	if err := s.RecordQuotaSamples(t.Context(), []QuotaSample{q}); err != nil {
+		t.Fatal(err)
+	}
+	if n, _ := s.CurrentQuotaCapacity(t.Context(), q); n != 0 {
+		t.Fatal("同重置时刻的回升也要切段")
+	}
+}
+
 func TestQuotaHistory(t *testing.T) {
 	ctx := context.Background()
 	const now = 1800000000

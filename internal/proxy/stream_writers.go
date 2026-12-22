@@ -211,9 +211,9 @@ func (s *anthropicStream) absorbUsage(usage *canonical.Value) {
 	s.lifecycle.SetUsage(mergeUsage(s.lifecycle.Usage(), usage))
 }
 
-// flush 仅在上游完整结束且已转换出内容后收尾，空输出不能补成成功消息。
+// 仅在上游明确正常静默时允许无内容收尾，避免把转换丢失的内容当作静默。
 func (s *anthropicStream) flush(w http.ResponseWriter) error {
-	if s.state.NextContentIndex == 0 && len(s.state.ToolCalls) == 0 {
+	if !s.lifecycle.emptyOutput && s.state.NextContentIndex == 0 && len(s.state.ToolCalls) == 0 {
 		return errEmptyStream
 	}
 	events, usage := s.state.Finish()
@@ -236,7 +236,7 @@ func (s *anthropicStream) flush(w http.ResponseWriter) error {
 			return errDownstreamWrite
 		}
 	}
-	if state.NextContentIndex == 0 {
+	if state.NextContentIndex == 0 && !s.lifecycle.emptyOutput {
 		if !writeSSE(w, "content_block_start", anthropicEmptyTextBlock()) {
 			return errDownstreamWrite
 		}
@@ -326,7 +326,7 @@ func (s *responsesStream) absorbUsage(usage *canonical.Value) {
 //  2. 每个累积的 output item 一个 response.output_item.done；
 //  3. response.completed（带 id / model / usage）。
 func (s *responsesStream) flush(w http.ResponseWriter) error {
-	if !hasStreamContent(s.state.OutputItems()) {
+	if !s.lifecycle.emptyOutput && !hasStreamContent(s.state.OutputItems()) {
 		return errEmptyStream
 	}
 	events, usage, err := s.state.Flush()
@@ -351,6 +351,11 @@ func (s *responsesStream) flush(w http.ResponseWriter) error {
 	completed, usageErr := responsesCompleted(s.lifecycle.requestedModelID, s.lifecycle.Usage())
 	if usageErr != nil {
 		return errStreamConversion
+	}
+	if s.lifecycle.emptyOutput {
+		response := completed.Lookup("response")
+		response.SetKey("status", canonical.NewString("completed"))
+		response.SetKey("output", canonical.NewArray())
 	}
 	if !writeSSE(w, "response.completed", completed) {
 		return errDownstreamWrite

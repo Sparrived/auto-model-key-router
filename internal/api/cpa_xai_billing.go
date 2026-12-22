@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
-	"strconv"
 )
 
 func fillXAIBilling(ctx context.Context, client cpaManagementClient, a *cpaAccount) {
@@ -30,15 +29,18 @@ func fillXAIBilling(ctx context.Context, client cpaManagementClient, a *cpaAccou
 		a.QuotaError = "xai billing response invalid"
 		return
 	}
+	// monthlyLimit 的名字不代表 used 与其同单位、同周期；只展示原值，不推算比例或冻结窗口。
 	a.Summary = appendXAIVal(a.Summary, "xai_used", "xAI 已用（原始值）", body.Config.Used.Val)
 	a.Summary = appendXAIVal(a.Summary, "xai_monthly_limit", "xAI 月上限（原始值）", body.Config.MonthlyLimit.Val)
 }
 
 func appendXAIVal(s []cpaQuotaMetric, key, label string, raw json.RawMessage) []cpaQuotaMetric {
-	if len(raw) == 0 {
+	// 按字段解析，兼容 JSON 数值与引号包裹的十进制数；无效值不影响另一项。
+	var value json.Number
+	if json.Unmarshal(raw, &value) != nil {
 		return s
 	}
-	n, err := strconv.ParseFloat(string(raw), 64)
+	n, err := value.Float64()
 	if err != nil || n < 0 {
 		return s
 	}

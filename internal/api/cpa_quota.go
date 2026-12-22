@@ -24,16 +24,21 @@ import (
 // 也能把「还有多少」与「为什么是这么多」分开呈现——Antigravity 的双组双窗口正是靠
 // group 才说得清：Gemini 与 Claude/GPT 各有一套 5 小时 + 周期额度。
 type cpaQuotaWindow struct {
-	Key         string         `json:"key"`
-	Label       string         `json:"label"`
-	Window      string         `json:"window,omitempty"`
-	Group       string         `json:"group,omitempty"`
-	Description string         `json:"description,omitempty"`
-	Remaining   float64        `json:"remaining"`
-	ResetAt     string         `json:"reset_at,omitempty"`
-	Status      string         `json:"status,omitempty"`
-	Source      string         `json:"source"`
-	Forecast    *quotaForecast `json:"forecast,omitempty"`
+	Resource   string      `json:"resource,omitempty"`
+	ObservedAt string      `json:"observed_at,omitempty"`
+	ImageQuota *imageQuota `json:"image_quota,omitempty"`
+
+	Key           string         `json:"key"`
+	Label         string         `json:"label"`
+	Window        string         `json:"window,omitempty"`
+	WindowMinutes int            `json:"window_minutes,omitempty"`
+	Group         string         `json:"group,omitempty"`
+	Description   string         `json:"description,omitempty"`
+	Remaining     float64        `json:"remaining"`
+	ResetAt       string         `json:"reset_at,omitempty"`
+	Status        string         `json:"status,omitempty"`
+	Source        string         `json:"source"`
+	Forecast      *quotaForecast `json:"forecast,omitempty"`
 }
 
 // quotaWindowLabel 把上游的窗口名归一成界面上那套话术。
@@ -59,12 +64,13 @@ func passiveQuotaWindows(provider string, signals map[string]any) []cpaQuotaWind
 			Key: window.Key,
 			// Window 是上游原始窗口名，底限判定靠它识别 5h/7d；不能只靠 Key，
 			// codex 的 Key 带 limit id（可能叫 weekly），按词面猜会认错档位。
-			Window:    window.Raw,
-			Label:     window.Label,
-			Remaining: window.Remaining,
-			ResetAt:   quota.ResetText(window.ResetAt),
-			Status:    window.Status,
-			Source:    "passive",
+			Window:        window.Raw,
+			WindowMinutes: window.Minutes,
+			Label:         window.Label,
+			Remaining:     window.Remaining,
+			ResetAt:       quota.ResetText(window.ResetAt),
+			Status:        window.Status,
+			Source:        "passive",
 		})
 	}
 	return out

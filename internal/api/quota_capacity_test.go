@@ -2,6 +2,7 @@ package api
 
 import (
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -9,6 +10,86 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/metrics"
 	"github.com/Sparrived/auto-model-key-router/internal/quota"
 )
+
+func TestCodexPoolsAndProvisionalCapacity(t *testing.T) {
+	store, err := metrics.Open(filepath.Join(t.TempDir(), "quota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now().Unix()
+	const primary = "codex/primary"
+	window := func(minutes int) cpaModelQuota {
+		return cpaModelQuota{Windows: []cpaQuotaWindow{{Key: primary, WindowMinutes: minutes}}}
+	}
+	scope := quotaScope{account: "a", since: now - 90000, until: now, windowKey: primary, minutes: 10080, models: map[string]cpaModelQuota{"text-a": window(10080), "text-b": window(10080), "image": window(1440)}}
+	var rows []metrics.CPAExecution
+	for i, model := range []string{"text-a", "image", "text-b", "text-a"} {
+		r := metrics.QuotaRequest{At: now - 88000 + int64(i)*29000, Model: model, Success: true, Prompt: 100}
+		if model == "image" {
+			r.Prompt = 9000
+		}
+		rows = append(rows, metrics.CPAExecution{Account: "a", Execution: strconv.Itoa(i), QuotaRequest: r})
+	}
+	if _, err := store.RecordCPAUsage(t.Context(), "inst", rows); err != nil {
+		t.Fatal(err)
+	}
+	var samples []metrics.QuotaSample
+	for i, remaining := range []float64{.59, .59, .58} {
+		samples = append(samples, metrics.QuotaSample{Key: "week", Remaining: remaining, At: now - 89000 + int64(i)*44500, Reset: now + 3600, Attributable: true})
+	}
+	c := estimateCapacity(t.Context(), store, scope, samples)
+	if !c.Provisional || c.reliable() || c.TotalTokens != 30000 || len(c.Usage) != 2 || c.Requests != 3 {
+		t.Fatalf("跨日周额度应只用两个文本模型：%+v", c)
+	}
+	scope.since = now - 2000
+	if c := estimateCapacity(t.Context(), store, scope, samples); c.Status != "insufficient" {
+		t.Fatalf("不能跨断采：%+v", c)
+	}
+	scope.since = now - 90000
+	delete(scope.models, "image")
+	if c := estimateCapacity(t.Context(), store, scope, samples); c.Reason != "mixed" {
+		t.Fatalf("未知模型不得整池摊派：%+v", c)
+	}
+}
+
+func TestUsageAccountingSeparatesFailures(t *testing.T) {
+	u := sumCPAUsage([]metrics.QuotaRequest{{Model: "text", Success: true, Count: 185, Prompt: 16908213, Completion: 25491, CacheRead: 15995574}, {Model: "image", Success: true, Count: 2, Prompt: 100}, {Model: "text", Count: 1, Incomplete: true}, {Model: "text", Count: 1, Prompt: 3}})
+	if u.Requests != 189 || u.MissingRequests != 1 || u.Failed != 2 || u.Usage[0].Requests != 185 || !u.Usage[2].Incomplete || !u.Usage[3].Failed || u.Usage[3].Incomplete {
+		t.Fatalf("计价分组错误: %+v", u)
+	}
+}
+
+func TestCapacityStartsAfterIncompleteAttempt(t *testing.T) {
+	store, err := metrics.Open(filepath.Join(t.TempDir(), "quota.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+	now := time.Now().Unix()
+	scope := quotaScope{account: "a", since: now - 1200, until: now, windowKey: "codex/primary", minutes: 300, models: map[string]cpaModelQuota{
+		"text": {Windows: []cpaQuotaWindow{{Key: "codex/primary", WindowMinutes: 300}}},
+	}}
+	var batch []metrics.CPAExecution
+	for i, offset := range []int64{850, 590, 310, 60} {
+		r := metrics.QuotaRequest{At: now - offset, Model: "text", Success: true, Prompt: 100}
+		if i == 0 {
+			r = metrics.QuotaRequest{At: r.At, Incomplete: true}
+		}
+		batch = append(batch, metrics.CPAExecution{Account: "a", Execution: strconv.Itoa(i), QuotaRequest: r})
+	}
+	if _, err := store.RecordCPAUsage(t.Context(), "inst", batch); err != nil {
+		t.Fatal(err)
+	}
+	var samples []metrics.QuotaSample
+	for i, remaining := range []float64{1, .9, .88, .87} {
+		samples = append(samples, metrics.QuotaSample{Key: "5h", At: now - 900 + 300*int64(i), Remaining: remaining, Reset: now + 900, Attributable: true})
+	}
+	c := estimateCapacity(t.Context(), store, scope, samples)
+	if !c.Provisional || c.TotalTokens != 10000 || c.Samples != 3 || c.Span != 600 {
+		t.Fatalf("异常前后不能混算: %+v", c)
+	}
+}
 
 func TestCapacityFromAttributedRequests(t *testing.T) {
 	store, err := metrics.Open(filepath.Join(t.TempDir(), "metrics.db"))

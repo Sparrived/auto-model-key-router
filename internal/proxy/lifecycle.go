@@ -49,6 +49,7 @@ type streamLifecycle struct {
 	firstTokenMS int64
 	usage        *canonical.Value
 	finishOnce   sync.Once
+	emptyOutput  bool // 转发协程在最终收尾前设置，写失败时不标成功静默。
 }
 
 // ObserveChunk 记录一块已转发给下游的数据。
@@ -154,6 +155,7 @@ func (l *streamLifecycle) Finish(failed bool, responseBody io.Closer, neutralHea
 			// 而 record 的默认值是 False——这里显式写出来以免被误改。
 			Retried:          false,
 			Failed:           failed,
+			EmptyOutput:      !failed && l.emptyOutput,
 			DurationMS:       l.ElapsedMS(),
 			FirstTokenMS:     firstTokenMS,
 			RequestedModelID: l.requestedModelID,

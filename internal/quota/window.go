@@ -19,6 +19,8 @@ type Window struct {
 	Key string
 	// Raw 是上游原始窗口名（如 5h / weekly / primary），供底限判定按窗口语义分档。
 	Raw string
+	// Minutes 是上游明确给出的窗口长度。primary 可能是 5 小时、24 小时或 7 天，不能靠位置推断。
+	Minutes int
 	// Label 是给人看的窗口名，如「5 小时」「7 天」；认不出的窗口保留上游原文。
 	Label string
 	// Remaining 是剩余比例，已夹进 0..1。
@@ -304,14 +306,27 @@ func codexPassiveWindows(signals map[string]string) []Window {
 		if !ok {
 			continue
 		}
+		rejected := truthySignal(codexCompanion(signals, additional, scope, "Limit-Reached"))
+		minutes, err := strconv.Atoi(codexCompanion(signals, additional, scope, "Window-Minutes"))
+		if err != nil {
+			// 兼容没有时长或格式无法识别的旧信号，沿用位置标签。
+			minutes = 0
+		} else if minutes <= 0 {
+			// 无效占位不能冒充满额；明确拒绝或已耗尽仍要传给冻结判定。
+			if !rejected && used < 1 {
+				continue
+			}
+			minutes, used = 0, 1
+		}
 		window := Window{
 			Key:       "codex/" + scope,
 			Raw:       windowName,
-			Label:     codexWindowLabel(limitID, windowName, codexCompanion(signals, additional, scope, "Window-Minutes")),
+			Minutes:   minutes,
+			Label:     codexWindowLabel(limitID, windowName, minutes),
 			Remaining: clampFraction(1 - used),
 			ResetAt:   ParseResetText(codexCompanion(signals, additional, scope, "Reset-At")),
 		}
-		if truthySignal(codexCompanion(signals, additional, scope, "Limit-Reached")) {
+		if rejected {
 			window.Status = "rejected"
 		}
 		windows = append(windows, window)
@@ -352,9 +367,9 @@ func splitCodexScope(scope string) (limitID, window string) {
 
 // codexWindowLabel 给窗口起个人能看懂的名字：优先用上游给的窗口长度，
 // 没有就退回 primary/secondary 的位置说法。
-func codexWindowLabel(limitID, window, minutesRaw string) string {
+func codexWindowLabel(limitID, window string, minutes int) string {
 	base := map[string]string{"primary": "主要窗口", "secondary": "次要窗口"}[window]
-	if minutes, err := strconv.Atoi(strings.TrimSpace(minutesRaw)); err == nil && minutes > 0 {
+	if minutes > 0 {
 		base = humanMinutes(minutes)
 	}
 	// limit id 保留原文而不翻译：它是用户在上游那边认得出的名字（bengalfox 之类），
@@ -368,7 +383,7 @@ func codexWindowLabel(limitID, window, minutesRaw string) string {
 // humanMinutes 把分钟数写成人话。
 func humanMinutes(minutes int) string {
 	switch {
-	case minutes%1440 == 0:
+	case minutes > 1440 && minutes%1440 == 0:
 		return strconv.Itoa(minutes/1440) + " 天"
 	case minutes%60 == 0:
 		return strconv.Itoa(minutes/60) + " 小时"

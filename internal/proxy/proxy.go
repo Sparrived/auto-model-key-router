@@ -205,6 +205,7 @@ type MetricRecord struct {
 	Usage            *canonical.Value
 	Retried          bool
 	Failed           bool
+	EmptyOutput      bool // 协议正常完成但没有业务输出，不由 Token 数推断。
 	DurationMS       int64
 	FirstTokenMS     int64
 	RequestedModelID string

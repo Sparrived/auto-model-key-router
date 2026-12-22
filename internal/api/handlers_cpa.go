@@ -177,6 +177,8 @@ type cpaAccountsResponse struct {
 // size 等：那些是 CPA 本地排查用的。id_token 里的 chatgpt_account_id 只在服务端代查
 // Codex 重置卡时使用（见 cpa_reset_credits.go），不会出现在响应里。
 type cpaAccount struct {
+	DisplayWindows []cpaQuotaWindow `json:"display_windows,omitempty"`
+
 	UsageToday *accountUsage `json:"usage_today,omitempty"`
 	UsageMonth *accountUsage `json:"usage_month,omitempty"`
 
@@ -348,6 +350,8 @@ func (s *Server) cpaAccountsView(cfg *config.RouterConfig, report cpaAccountsRep
 		accounts := make([]cpaAccount, len(instance.Accounts))
 		copy(accounts, instance.Accounts)
 		for index := range accounts {
+			// 仅展示时合并逐模型快照，冻结和选路仍使用原始账号读数。
+			accounts[index].DisplayWindows = displayQuotaWindows(accounts[index])
 			accounts[index].QuotaExhausted = len(hardQuotaWindows(accounts[index].Windows)) > 0
 			accounts[index].QuotaBelowFloor = accountBelowFloor(accounts[index], policy.Thresholds)
 		}

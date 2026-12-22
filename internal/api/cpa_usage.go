@@ -61,14 +61,20 @@ func collectCPAUsage(ctx context.Context, client cpaManagementClient, store *met
 
 // 仅解析归属、时间与计费所需的白名单字段；尤其不要保存 api_key、source 和 response_headers。
 type cpaUsageEvent struct {
-	Execution string             `json:"execution_id"`
-	AuthIndex string             `json:"auth_index"`
-	Timestamp time.Time          `json:"timestamp"`
-	LatencyMS int64              `json:"latency_ms"`
-	Model     string             `json:"model"`
-	Provider  string             `json:"provider"`
-	Executor  string             `json:"executor_type"`
-	Failed    *bool              `json:"failed"`
+	Execution  string          `json:"execution_id"`
+	AuthIndex  string          `json:"auth_index"`
+	Timestamp  time.Time       `json:"timestamp"`
+	LatencyMS  int64           `json:"latency_ms"`
+	Model      string          `json:"model"`
+	Provider   string          `json:"provider"`
+	Executor   string          `json:"executor_type"`
+	Failed     *bool           `json:"failed"`
+	Endpoint   string          `json:"endpoint"`
+	Generate   *bool           `json:"generate"`
+	ImageCount json.RawMessage `json:"image_count"`
+	Tools      struct {
+		ImageCalls json.RawMessage `json:"image_generation_calls"`
+	} `json:"tool_usage_details"`
 	Breakdown *cpaUsageBreakdown `json:"token_breakdown"`
 	Tokens    *cpaUsageTokens    `json:"tokens"`
 }
@@ -120,7 +126,25 @@ func (e cpaUsageEvent) execution(instance string) (metrics.CPAExecution, bool) {
 		r.Model = ""
 	}
 	r.Success = !*e.Failed
+	r.ImageRequest, r.ImageCount = e.imageOutput(r.Model, r.Success)
 	return metrics.CPAExecution{Execution: quotaSeriesID(instance, id), Account: quotaSeriesID(instance, account), QuotaRequest: r}, true
+}
+
+// 只使用成功执行的顶层 image_count；请求的 n、缓存的图片参数及通用媒体数不能证明出图。
+// 外部 CPA 可带 endpoint，托管 SDK 无此字段，缺数时仍按模型识别。旧数据不补一张。
+func (e cpaUsageEvent) imageOutput(model string, success bool) (bool, *int64) {
+	path := strings.TrimPrefix(strings.TrimSpace(e.Endpoint), "POST ")
+	// Codex 可能在同一图像端点分别上报文本主模型和图片执行，只有未知模型才靠路径补判。
+	kind := resourceKind(model)
+	image := kind == "image" || ((kind == "unknown" || kind == "") && (path == "/v1/images/generations" || path == "/v1/images/edits"))
+	if !success || (e.Generate != nil && !*e.Generate) || len(e.ImageCount) == 0 || len(e.Tools.ImageCalls) > 0 {
+		return image, nil
+	}
+	var count *int64
+	if json.Unmarshal(e.ImageCount, &count) != nil || count == nil || *count < 0 || *count > 1<<31-1 || (*count == 0 && !image) {
+		return image, nil
+	}
+	return true, count
 }
 
 func validCPATokens(values ...int64) bool {

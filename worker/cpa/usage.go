@@ -15,12 +15,13 @@ import (
 
 // 永不序列化 SDK Record：其中有 APIKey、响应头、客户端地址、凭据来源等敏感数据。
 type usageEvent struct {
-	Execution string               `json:"execution_id"`
-	AuthIndex string               `json:"auth_index"`
-	Model     string               `json:"model"`
-	Timestamp time.Time            `json:"timestamp"`
-	Failed    bool                 `json:"failed"`
-	Breakdown usage.TokenBreakdown `json:"token_breakdown"`
+	Execution  string               `json:"execution_id"`
+	AuthIndex  string               `json:"auth_index"`
+	Model      string               `json:"model"`
+	Timestamp  time.Time            `json:"timestamp"`
+	Failed     bool                 `json:"failed"`
+	ImageCount *int64               `json:"image_count,omitempty"`
+	Breakdown  usage.TokenBreakdown `json:"token_breakdown"`
 }
 
 // 未携带 event 的帧是心跳。序号检测管道丢帧，累计 dropped 检测回调缓冲区溢出。
@@ -63,6 +64,12 @@ func (s *usageStream) HandleUsage(_ context.Context, r usage.Record) {
 	}
 	e := &usageEvent{Execution: id, AuthIndex: account, Model: r.Model, Timestamp: end.UTC(), Failed: r.Failed,
 		Breakdown: usage.EnsureTokenBreakdownForProvider(r.Detail, r.Provider, r.ExecutorType).TokenBreakdown}
+	// SDK 的普通工具记录也可能用调用次数填充 ImageCount；仅接受没有该歧义的成功输出。
+	// 不转发请求参数、媒体总数（可能是视频）、尺寸、提示词或原始工具记录。
+	tools := r.Detail.ToolUsageDetails
+	if count := r.Detail.ImageCount; !r.Failed && usage.GenerateEnabled(r.Generate) && count != nil && *count >= 0 && (tools == nil || tools.ImageGenerationCalls == nil) {
+		e.ImageCount = usage.CloneInt64Ptr(count)
+	}
 	// SDK 的派发器串行调用插件，不能让宿主磁盘慢反压到整个 SDK 的事件处理。
 	select {
 	case s.queue <- usageFrame{At: at.Unix(), Dropped: s.dropped.Load(), Event: e}:
