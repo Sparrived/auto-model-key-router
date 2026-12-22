@@ -96,6 +96,7 @@ x-api-key: your-local-api-key
 | `POST` | `/api/access-keys/{key_id}/rotate` | 仅本地 | 换掉该访问密钥的明文（旧 key 立即失效）；新 key 仅在本次响应返回 |
 | `GET/PUT` | `/api/cpa-instances` | 仅本地 | 列出或**整体替换** CPA 实例清单（外部实例返回管理密钥，托管实例省略两把密钥） |
 | `POST` | `/api/cpa-instances/{instance_id}/worker/{action}` | 本机直连、完整权限、启用运维 | 对托管实例执行 `start` / `stop` / `restart`，无请求体 |
+| `POST` | `/api/cpa-workers` | 本机直连、完整权限、启用运维 | 分配端口与密钥、保存托管实例，可同时新建同名供应商；不启动进程 |
 | `GET/PATCH` | `/api/cpa-instances/{instance_id}/runtime-config` | 仅本地 | 读取或差量更新 CPA 的受控运行配置；写操作要求 CPA ETag |
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/status` | 仅本地 | 按 `name + auth_index` 启停 CPA 凭据 |
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/fields` | 仅本地 | 修改 CPA 凭据的 `label` / `note`，不开放任意凭据字段 |
@@ -1529,7 +1530,12 @@ curl -X POST http://127.0.0.1:8000/api/routes \
 }
 ```
 
-**SDK Worker**：只有本机配置文件在 AMKR 启动时声明的 `worker: true` 实例允许托管，见[使用说明](USAGE.md#cpa-worker)。
+**SDK Worker**：托管仅接受 AMKR 启动时绑定的本机配置，或通过专用接口新建的实例，见[使用说明](USAGE.md#cpa-worker)。
+`GET /api/cpa-instances` 返回当前请求的 `can_create_worker`，它不是二进制安装检测。创建使用
+`POST /api/cpa-workers`，请求体 `{"id":"claude-main","label":"Claude","auto_start":false,"bind_provider":false,"config_revision":"当前版本"}`。
+`id`、`config_revision` 必填；可选布尔字段默认关闭。`bind_provider` 在同一配置事务中新建同名供应商及默认停用的 `worker` 推理 Key，
+不覆盖已有供应商。成功 200 返回 `id`、`base_url` 和 `worker`（初始 `state` 为 `stopped`），不返回密钥。
+拒绝指定进程路径、端口或密钥；配置版本过期、ID 或目录冲突返回 409。创建成功即可单独调用启动接口。
 清单 GET/PUT 响应省略托管实例的 `management_key` 和 `worker_api_key`。PUT 必须保留该 ID、地址及
 `worker: true`，仅可修改名称与 `collect_usage`；不提交密钥或 `auto_start`。托管实例禁用 `runtime-config` 接口。
 `GET /api/cpa-accounts` 的 `instances[].worker` 与操作成功响应均为 `{state, pid?, error?}`；状态为

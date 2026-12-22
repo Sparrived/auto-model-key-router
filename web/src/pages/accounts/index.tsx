@@ -2,7 +2,7 @@
 //
 // 口径（与 legacy accounts.js 一致）：
 // - 浏览器不直接访问 CPA，所有读数走 /api/cpa-accounts 的服务端扇出；
-// - 进页只取账号读数，管理密钥只在打开「管理实例」时读取；
+// - 进页只取账号读数，管理清单仅在管理实例或新建托管实例时按需读取；
 // - 每 60 秒自动刷新一次，后台标签页暂停；手动刷新或冻结到期另外触发，一次刷新只发一次账号请求；
 // - 额度显示**剩余**比例，≤5% 用 critical，≤20% 用 warn；
 // - 单个实例读取失败只影响自己的面板，搜索/筛选对所有实例统一生效；
@@ -57,6 +57,7 @@ import { Meter } from "@/components/charts";
 import { QuotaForecastRow } from "./quota-forecast";
 import { AccountUsage, PoolUsage } from "./account-usage";
 import { WorkerControls } from "./worker-controls";
+import { CreateWorker } from "./create-worker";
 import { QuotaFreezeConfigSheet } from "./quota-freeze-config";
 import { QuotaFreezePolicySheet } from "./quota-freeze-policy";
 import { CPARuntimeConfigSheet } from "./cpa-runtime-config";
@@ -796,6 +797,7 @@ export default function AccountsPage() {
           </Button>
           <Button size="sm" variant="secondary" onClick={() => setConfigOpen(true)}>默认冻结规则</Button>
           <Button size="sm" onClick={() => void openManage()}>管理实例</Button>
+          <CreateWorker />
         </>
       )}
     />

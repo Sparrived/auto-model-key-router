@@ -608,6 +608,15 @@ export interface CPAInstance {
 export interface CPAInstancesResponse {
   instances: CPAInstance[];
   config_revision?: string;
+  can_create_worker?: boolean;
+}
+
+export interface CPACreateWorkerRequest {
+  id: string;
+  label: string;
+  auto_start: boolean;
+  bind_provider: boolean;
+  config_revision: string;
 }
 
 export interface CPARuntimeConfigResponse {

@@ -98,6 +98,7 @@ function renderPage(client: QueryClient = new QueryClient({ defaultOptions: { qu
 
 function installFetch(options: {
   instances?: unknown;
+  canCreateWorker?: boolean;
   resetStatus?: number;
   useStatus?: number;
   report?: unknown;
@@ -152,7 +153,8 @@ function installFetch(options: {
       if (options.useStatus && options.useStatus !== 200) return json({ detail: "消耗失败" }, options.useStatus);
       return json({ instance: "cpa-main", auth_index: "0", credit_id: "c1" });
     }
-    if (url.pathname === "/api/cpa-instances") return json({ config_revision: "rev-1", instances: options.instances ?? {} });
+    if (url.pathname === "/api/cpa-instances") return json({ config_revision: "rev-1", instances: options.instances ?? {}, can_create_worker: options.canCreateWorker });
+    if (url.pathname === "/api/cpa-workers" && method === "POST") return json({ id: "demo-1", base_url: "http://127.0.0.1:18317", worker: { state: "stopped" } });
     if (url.pathname === "/api/cpa-instances/cpa-broken/worker/start" && method === "POST") return json({ state: "running", pid: 8317 });
     if (url.pathname === "/api/settings" && options.settings !== undefined) return json(options.settings);
     return json({ detail: "not found" }, 404);
@@ -171,6 +173,40 @@ afterEach(() => {
 });
 
 describe("账号资源页", () => {
+  it("托管实例单独创建，不发整表、密钥或启动指令，成功刷新卡片", async () => {
+    const user = userEvent.setup();
+    const worker = { id: "demo-1", label: "演示实例", base_url: "http://127.0.0.1:18317", worker: { state: "stopped" }, ok: false, accounts: [] };
+    const calls = installFetch({ canCreateWorker: true, instances: { other: { management_key: "external" } },
+      reports: [report, { ...report, instances: [worker] }] });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "新建托管实例" }));
+    const dialog = within(await screen.findByRole("dialog", { name: "新建托管实例" }));
+    const id = dialog.getByRole("textbox", { name: /实例 ID/ });
+    await user.type(id, "Demo/1");
+    expect(dialog.getByRole("button", { name: "创建实例" })).toBeDisabled();
+    await user.clear(id);
+    await user.type(id, "demo-1");
+    await user.type(dialog.getByRole("textbox", { name: "显示名称" }), "演示实例");
+    expect(dialog.getByRole("checkbox", { name: "下次随 AMKR 启动" })).not.toBeChecked();
+    const provider = dialog.getByRole("checkbox", { name: "同时创建同名供应商" });
+    expect(provider).not.toBeChecked();
+    await user.click(provider);
+    await user.click(dialog.getByRole("button", { name: "创建实例" }));
+    expect(await screen.findByText("演示实例")).toBeVisible();
+    expect(calls.filter((c) => c.method !== "GET")).toEqual([{ path: "/api/cpa-workers", method: "POST", body: {
+      id: "demo-1", label: "演示实例", auto_start: false, bind_provider: true, config_revision: "rev-1",
+    } }]);
+  });
+
+  it("未声明创建权限时只提示本机运维条件", async () => {
+    const calls = installFetch();
+    renderPage();
+    fireEvent.click(await screen.findByRole("button", { name: "新建托管实例" }));
+    expect(await screen.findByText(/当前无法创建/)).toBeVisible();
+    expect(screen.queryByRole("button", { name: "创建实例" })).not.toBeInTheDocument();
+    expect(calls.some((c) => c.method !== "GET")).toBe(false);
+  });
+
   it("托管实例锁定本地字段，保存时保留托管标记且不回传管理密钥", async () => {
     const user = userEvent.setup();
     const worker = { worker: true, base_url: "http://127.0.0.1:9317", label: "托管" };
