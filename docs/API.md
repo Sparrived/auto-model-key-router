@@ -1539,10 +1539,26 @@ curl -X POST http://127.0.0.1:8000/api/routes \
 清单 GET/PUT 响应省略托管实例的 `management_key` 和 `worker_api_key`。PUT 必须保留该 ID、地址及
 `worker: true`，仅可修改名称与 `collect_usage`；不提交密钥或 `auto_start`。托管实例禁用 `runtime-config` 接口。
 `GET /api/cpa-accounts` 的 `instances[].worker` 与操作成功响应均为 `{state, pid?, error?}`；状态为
-`stopped` / `starting` / `running` / `stopping` / `failed` / `disabled`。运行中仅表示进程及启动时管理面就绪，不保证账号可用。
+`stopped` / `starting` / `running` / `stopping` / `restarting` / `failed` / `disabled`。运行中仅表示进程及启动时管理面就绪，不保证账号可用。
 未开启运维时不注册操作接口（404）；要求非空本地主密钥和回环直连，拒绝常见转发头（403）。未绑定或动作冲突返回 409。
 
-`collect_usage` 是可选布尔值，默认关闭。打开表示授权 AMKR 独占消费该实例的 CPA v8 用量队列；
+以下新增操作同样要求本机直连、完整权限、启用运维，`{base}` 指 `/api/cpa-instances/{instance_id}`：
+
+| 方法与路径 | 参数与返回 |
+| --- | --- |
+| `GET /api/cpa-worker-component` | 本机共享组件 `platform, installed, version?, busy, can_rollback, rollback_version?` |
+| `POST /api/cpa-worker-component/{action}` | `check` / `install` / `rollback` 无参数；检查另返回 `latest_version, update_available`，安装亦用于升级 |
+| `POST {base}/credentials/login` | `provider` 为 `claude` 或 `codex`，返回 `url, state` |
+| `POST {base}/credentials/status` | `state` → `status: wait/ok/error` |
+| `POST {base}/credentials/callback` | `provider, state, url` 仅接受对应本机回调，随后查询状态 |
+| `POST {base}/credentials/import` | `name, credential`（对象），拒绝覆盖和非白名单字段 |
+| `POST {base}/credentials/delete` | `name, auth_index` 必须同时唯一匹配；删除和导入成功返回 `status: ok, restart_required: true` |
+| `GET {base}/worker/models` | 当前 `models` 字符串数组、已匹配 `provider, key` 名称及 `config_revision` |
+| `POST {base}/worker/models/import` | `models`（1–100 个）、`config_revision`、可选 `prefix, bind_provider`；重新检查目录，原子新增，返回 `imported` 数量 |
+| `GET {base}/worker/diagnostics` | `worker, healthy?, events[]`，仅运行时探测；事件含 `at, message` |
+
+`collect_usage` 是可选布尔值，默认关闭。托管实例开启后直接接收 SDK 用量回调，不调用用量队列；
+外部实例打开表示授权 AMKR 独占消费该实例的 CPA v8 用量队列；
 **读取会移除事件**。AMKR 不修改上游开关。后台约每 10 秒轮询，每轮最多 5 批、每批 200 条，
 按实例和执行 ID 去重，独立于全局请求指标。按实例和 `auth_index` 摘要归属；采集时清理 35 天前事件。
 
