@@ -1617,7 +1617,10 @@ curl -X PUT http://127.0.0.1:8000/api/cpa-instances \
 `routing/cooldown/reset`。旧实例若不支持这些 v8 接口，会在对应弹层或操作中返回错误，不会静默降级到 v0 写入。
 
 `GET /api/cpa-accounts` 由 AMKR 的**服务端**替调用方去问各实例与各订阅端点，返回归一化后的账号与
-额度。`instances[]` 是 CPA 实例，`subscriptions[]` 是订阅类供应商：
+额度。账号资源与订阅管理复用这份响应。`instances[]` 是 CPA 实例，`subscriptions[]` 是直接订阅。
+`provider_keys[]` 是其余上游 Key 的配置摘要，只含 `provider_id`、`key_name`、`enabled`、绑定的本地
+模型名 `models[]` 及可选 `freeze`，不含密钥值和端点。已关联 CPA 的供应商以及已展示的订阅坐标不会重复列出；
+停用后未生成直接订阅的 Key 仍可在普通 Key 中管理。`config_revision` 用于启停时校验版本。响应示例：
 
 ```json
 {

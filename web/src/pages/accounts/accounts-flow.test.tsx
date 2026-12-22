@@ -9,6 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmProvider } from "@/components/ui/ConfirmProvider";
 import { SecretProvider } from "@/components/ui/SecretDialog";
 import AccountsPage from "./index";
+import SubscriptionsPage from "../subscriptions";
 
 const report = {
   fetched_at: "2026-10-24T17:00:00+08:00",
@@ -72,13 +73,12 @@ function installFetch(options: { report?: unknown; settings?: unknown; runtimePa
   return calls;
 }
 
-function renderPage() {
-  const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+function renderPage(client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } }), subscriptions = false) {
   return render(
     <QueryClientProvider client={client}>
       <ConfirmProvider>
         <SecretProvider>
-          <AccountsPage />
+          {subscriptions ? <SubscriptionsPage /> : <AccountsPage />}
           <Toaster />
         </SecretProvider>
       </ConfirmProvider>
@@ -127,7 +127,7 @@ describe("账号资源页操作流", () => {
   it("实例操作菜单里再打开实例配置与冻结规则", async () => {
     const user = userEvent.setup();
     installFetch();
-    renderPage();
+    renderPage(undefined, true);
 
     expect(await screen.findByText("主力 CPA")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "实例操作" }));
@@ -181,7 +181,7 @@ describe("账号资源页操作流", () => {
 
   it("实例详情默认折叠，展开后显示端点与关联供应商", async () => {
     installFetch();
-    renderPage();
+    renderPage(undefined, true);
 
     expect(await screen.findByText("主力 CPA")).toBeInTheDocument();
     const panel = screen.getByRole("heading", { name: "主力 CPA" }).closest("section") as HTMLElement;
@@ -239,7 +239,7 @@ describe("账号资源页操作流", () => {
   it("实例配置冲突时保留草稿并锁住再次保存", async () => {
     const user = userEvent.setup();
     installFetch({ runtimePatchStatus: 409 });
-    renderPage();
+    renderPage(undefined, true);
 
     expect(await screen.findByText("主力 CPA")).toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "实例操作" }));

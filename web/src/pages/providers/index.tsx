@@ -115,7 +115,10 @@ export default function ProvidersPage() {
       queryFn: () => api.providers(),
       staleTime: 0,
     });
-    await client.invalidateQueries({ queryKey: queryKeys.routes() });
+    await Promise.all([
+      client.invalidateQueries({ queryKey: queryKeys.routes() }),
+      client.invalidateQueries({ queryKey: queryKeys.cpaAccounts() }),
+    ]);
     return data;
   }
 

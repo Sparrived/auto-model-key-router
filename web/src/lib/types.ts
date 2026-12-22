@@ -872,7 +872,17 @@ export interface CPASubscription {
   [key: string]: unknown;
 }
 
+export interface ProviderAccountResource {
+  provider_id: string;
+  key_name: string;
+  enabled: boolean;
+  models: string[];
+  freeze?: QuotaFreeze;
+}
+
 export interface CPAAccountsResponse {
+  config_revision?: string;
+  provider_keys?: ProviderAccountResource[];
   fetched_at?: string;
   /** 全部当前冻结（与 GET /api/quota-freezes 的 freezes 同形）。 */
   freezes?: QuotaFreeze[];

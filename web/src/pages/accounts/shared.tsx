@@ -1,0 +1,149 @@
+import { useMemo, useState } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
+import { api, ApiError } from "@/lib/api";
+import { errorText, formatDateTime } from "@/lib/format";
+import { queryKeys } from "@/lib/query-keys";
+import {
+  freezeLookupKey,
+  indexQuotaFreezes,
+  invalidateFreezeViews,
+  useDeadlineRefresh,
+  useNow,
+} from "@/lib/quota-freeze";
+import type { CPAAccount, CPAAccountsResponse, CPAQuotaWindow, QuotaFreeze, QuotaFreezePolicy } from "@/lib/types";
+import { Badge } from "@/components/ui/Badge";
+const AUTO_REFRESH_MS = 60_000;
+const FOCUS_REFRESH_STALE_MS = 30_000;
+export function findAccountPolicy(
+  policies: QuotaFreezePolicy[] | undefined,
+  scope: QuotaFreezePolicy["scope"],
+  target: string,
+): QuotaFreezePolicy | undefined {
+  return (policies ?? []).find((policy) => policy.scope === scope && policy.target === target);
+}
+
+export function PolicyBadge({ policy, available }: { policy?: QuotaFreezePolicy; available: boolean }) {
+  if (!available) return null;
+  if (!policy) return <Badge tone="neutral">继承全局</Badge>;
+  if (policy.enabled === false) return <Badge tone="warn">已关闭自动冻结</Badge>;
+  return <Badge tone="accent">自定义</Badge>;
+}
+
+export function clampPercent(value: unknown): number {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return 0;
+  return Math.max(0, Math.min(1, number));
+}
+
+export function lowestRemaining(account: { windows?: CPAQuotaWindow[] }): number | null {
+  const values = (account.windows ?? []).map((window) => clampPercent(window.remaining));
+  return values.length ? Math.min(...values) : null;
+}
+
+export function canUse(account: CPAAccount): boolean {
+  return !account.disabled && !account.unavailable && !account.quota_exhausted && lowestRemaining(account) !== 0;
+}
+
+// 低额度账号在耗尽之前仍可用，两个筛选允许重叠。
+export function needsAttention(account: CPAAccount): boolean {
+  const lowest = lowestRemaining(account);
+  return Boolean(account.disabled || account.unavailable || account.quota_exhausted || account.quota_below_floor || account.quota_error)
+    || (lowest !== null && lowest <= 0.2);
+}
+
+export function statusBadge(account: CPAAccount): { text: string; tone: "good" | "warn" | "neutral" | "critical" } {
+  if (account.disabled) return { text: "已停用", tone: "neutral" };
+  if (account.unavailable) return { text: "冷却中", tone: "warn" };
+  if (!canUse(account)) return { text: "不可用", tone: "critical" };
+  if (account.status && account.status !== "active") return { text: account.status, tone: "neutral" };
+  return { text: "可用", tone: "good" };
+}
+
+export function useAccountReport() {
+  const accountsQuery = useQuery({
+    queryKey: queryKeys.cpaAccounts(),
+    queryFn: api.cpaAccounts,
+    // 自动刷新只替换查询数据；后台标签页暂停，切回前台时补刷一次。
+    // 每次刷新都是对 CPA 与上游的一次真实扇出：读数 30 秒内视为新鲜，来回切标签页
+    // 不会连发请求。staleTime 只拦切回前台这一路，周期刷新、手动刷新与冻结到期不受影响。
+    retry: false,
+    staleTime: FOCUS_REFRESH_STALE_MS,
+    refetchInterval: AUTO_REFRESH_MS,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
+  });
+  const settingsQuery = useQuery({
+    queryKey: queryKeys.settings(),
+    queryFn: api.settings,
+    retry: false,
+    refetchOnWindowFocus: false,
+  });
+  const client = useQueryClient();
+  // 倒计时只重算本地时间；60 秒周期刷新之外，到最近一条 expires_at 还会额外 refetch 一次。
+  const now = useNow();
+  // 正在解冻的 Key（freezeLookupKey 结果）；同一时刻只放行一次解冻请求。
+  const [releasing, setReleasing] = useState<string | null>(null);
+  const report = accountsQuery.data as CPAAccountsResponse | undefined;
+  const settings = settingsQuery.data?.settings;
+  const policies = settings?.quota_freeze_policies;
+  const policyAvailable = Boolean(settings);
+
+  // 冻结列表随账号资源响应一起回来（顶层 freezes），不再单独请求一次；逐 Key 的徽标/明细
+  // 按 provider_id + key_name 索引出来。顶层数组缺省（后端过渡版本）时退回逐条字段汇总，
+  // 不让「有冻结徽标但计数为 0」这种自相矛盾的画面出现。
+  const freezes = useMemo(() => {
+    if (report?.freezes) return report.freezes;
+    const fallback = new Map<string, QuotaFreeze>();
+    for (const entry of [...report?.subscriptions ?? [], ...report?.provider_keys ?? []]) {
+      if (entry.freeze) fallback.set(freezeLookupKey(entry.freeze.provider_id, entry.freeze.key_name), entry.freeze);
+    }
+    for (const instance of report?.instances ?? []) {
+      for (const item of instance.frozen_keys ?? []) {
+        fallback.set(freezeLookupKey(item.provider_id, item.key_name), {
+          provider_id: item.provider_id,
+          key_name: item.key_name,
+        });
+      }
+    }
+    return [...fallback.values()];
+  }, [report]);
+  const freezeIndex = useMemo(() => indexQuotaFreezes(freezes), [freezes]);
+  // 顶层 freezes 已包含全部冻结；订阅条目里的 freeze 再合并一次，兼容顶层数组暂缺的
+  // 过渡版本。expires_at 是冻结到期额外补刷的时间，不能用 reset_at 代替。
+  const freezeDeadlines = useMemo(() => {
+    const list = [
+      ...(report?.freezes ?? []),
+      ...[...report?.subscriptions ?? [], ...report?.provider_keys ?? []].flatMap((entry) => entry.freeze ? [entry.freeze] : []),
+    ];
+    return list.map((freeze) => freeze.expires_at);
+  }, [report]);
+  useDeadlineRefresh(freezeDeadlines, () => {
+    // 到点徽标必须自己消失：周期刷新之外，expires_at 到点再补一次 refetch。
+    void accountsQuery.refetch();
+  });
+  // 手工解冻：DELETE 只解除本次冻结并附抑制窗口，不写配置；成功后账号资源与
+  // 冻结列表两个查询一起失效（供应商页共用同一份冻结列表缓存）。
+  async function releaseFreeze(freeze: Pick<QuotaFreeze, "provider_id" | "key_name">) {
+    const id = freezeLookupKey(freeze.provider_id, freeze.key_name);
+    if (releasing) return;
+    setReleasing(id);
+    try {
+      const result = await api.releaseQuotaFreeze(freeze.provider_id, freeze.key_name);
+      const suppressed = result.suppressed_until ? `，抑制至 ${formatDateTime(result.suppressed_until)}` : "";
+      toast.success(`已解除 ${freeze.provider_id} · ${freeze.key_name} 的额度冻结${suppressed}。`);
+      await invalidateFreezeViews(client);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 404) {
+        // 冻结已被别的路径解除（到期自动解冻/别处手工解冻）：刷新一下追上真实状态。
+        toast("该 Key 当前没有冻结，已刷新列表。");
+        await invalidateFreezeViews(client);
+      } else {
+        toast.error(`解除额度冻结失败：${errorText(error)}`);
+      }
+    } finally {
+      setReleasing(null);
+    }
+  }
+  return { accountsQuery, report, settings, policies, policyAvailable, freezes, freezeIndex, now, releasing, releaseFreeze };
+}

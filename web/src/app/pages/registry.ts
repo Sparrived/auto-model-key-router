@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   CircleDollarSign,
+  CreditCard,
   FlaskConical,
   Gauge,
   KeyRound,
@@ -38,6 +39,7 @@ const ActivityPage = lazy(() => import("./ActivityPage"));
 const CostPage = lazy(() => import("./CostPage"));
 const WorkspacesPage = lazy(() => import("./WorkspacesPage"));
 const AccountsPage = lazy(() => import("./AccountsPage"));
+const SubscriptionsPage = lazy(() => import("@/pages/subscriptions"));
 const LogsPage = lazy(() => import("./LogsPage"));
 const ProvidersPage = lazy(() => import("./ProvidersPage"));
 const RoutingPage = lazy(() => import("./RoutingPage"));
@@ -64,6 +66,7 @@ export const PAGE_GROUPS: PageGroup[] = [
     label: "配置",
     items: [
       { id: "providers", title: "供应商", group: "配置", icon: Server, component: ProvidersPage },
+      { id: "subscriptions", title: "订阅管理", group: "配置", icon: CreditCard, component: SubscriptionsPage },
       { id: "routing", title: "模型路由", group: "配置", icon: Route, component: RoutingPage },
       { id: "tasks", title: "任务路由", group: "配置", icon: ListChecks, component: TasksPage },
       { id: "access-keys", title: "访问密钥", group: "配置", icon: KeyRound, component: AccessKeysPage },

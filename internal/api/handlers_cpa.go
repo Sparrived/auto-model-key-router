@@ -158,8 +158,7 @@ type cpaInstanceAccountView struct {
 
 // cpaAccountsResponse 是 GET /api/cpa-accounts 的响应形状。
 //
-// 前三块（fetched_at / instances / subscriptions）与既有契约逐字一致，冻结读数以
-// freezes / guard 追加在最后：老前端只取前面几块，新前端多读两块，互不干扰。
+// 账号、冻结和供应商 Key 视图分开返回，普通 Key 不进入额度采集和冻结评估。
 type cpaAccountsResponse struct {
 	FetchedAt     string                   `json:"fetched_at"`
 	Instances     []cpaInstanceAccountView `json:"instances"`
@@ -167,7 +166,9 @@ type cpaAccountsResponse struct {
 	// Freezes 是当前全部生效的冻结（与 GET /api/quota-freezes 的数组同形）。
 	Freezes []QuotaFreezeView `json:"freezes"`
 	// Guard 是评估器状态；未装配时 enabled=false、其余为零值。
-	Guard QuotaGuardStatus `json:"guard"`
+	Guard          QuotaGuardStatus  `json:"guard"`
+	ProviderKeys   []providerKeyView `json:"provider_keys"`
+	ConfigRevision string            `json:"config_revision"`
 }
 
 // cpaAccount 是一个账号在账号资源页上的全部读数。
@@ -299,7 +300,11 @@ func (s *Server) handleListCPAAccounts(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		return canonicalFromAny(s.cpaAccountsView(cfg, report))
+		view := s.cpaAccountsView(cfg, report)
+		// 与清单更新使用同一份迁移后的配置版本，不在网络扇出后重读磁盘。
+		view.ConfigRevision = canonical.RevisionHash(data)
+		view.ProviderKeys = providerKeyViews(data, view)
+		return canonicalFromAny(view)
 	})
 }
 

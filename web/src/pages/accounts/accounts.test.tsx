@@ -12,6 +12,7 @@ import { formatDateTime } from "@/lib/format";
 import { currentIndex } from "@/lib/pricing";
 import { queryKeys } from "@/lib/query-keys";
 import AccountsPage from "./index";
+import SubscriptionsPage from "../subscriptions";
 
 interface Call {
   path: string;
@@ -83,12 +84,12 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-function renderPage(client: QueryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } })) {
+function renderPage(client: QueryClient = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } }), subscriptions = false) {
   return render(
     <QueryClientProvider client={client}>
       <ConfirmProvider>
         <SecretProvider>
-          <AccountsPage />
+          {subscriptions ? <SubscriptionsPage /> : <AccountsPage />}
           <Toaster />
         </SecretProvider>
       </ConfirmProvider>
@@ -155,6 +156,7 @@ function installFetch(options: {
     }
     if (url.pathname === "/api/cpa-instances") return json({ config_revision: "rev-1", instances: options.instances ?? {}, can_create_worker: options.canCreateWorker });
     if (url.pathname === "/api/cpa-workers" && method === "POST") return json({ id: "demo-1", base_url: "http://127.0.0.1:18317", worker: { state: "stopped" } });
+    if (url.pathname === "/api/providers/plain/keys/backup" && method === "PUT") return json({ enabled: true });
     if (url.pathname === "/api/cpa-instances/cpa-broken/worker/start" && method === "POST") return json({ state: "running", pid: 8317 });
     if (url.pathname === "/api/settings" && options.settings !== undefined) return json(options.settings);
     return json({ detail: "not found" }, 404);
@@ -169,16 +171,57 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  window.history.replaceState(null, "", "/");
   vi.unstubAllGlobals();
 });
 
 describe("账号资源页", () => {
+  it("三种来源共用筛选，普通 Key 只提交启停与版本，不取管理清单", async () => {
+    const user = userEvent.setup();
+    const calls = installFetch({ report: { ...report, config_revision: "rev-key", provider_keys: [
+      { provider_id: "plain", key_name: "backup", enabled: false, models: ["image-local"] },
+    ] } });
+    renderPage();
+    expect(await screen.findByText("显示 4 / 4 个账号")).toBeVisible();
+    expect(screen.queryByText("管理实例")).toBeNull();
+    expect(screen.queryByText("运行组件")).toBeNull();
+    const search = screen.getByLabelText("搜索账号、邮箱、供应商或项目");
+    await user.type(search, "image-local");
+    expect(screen.getByText("显示 1 / 4 个账号")).toBeVisible();
+    expect(screen.queryByText("OpenCode Go")).toBeNull();
+    await user.click(screen.getByRole("button", { name: "启用" }));
+    await user.click(await screen.findByText("确认启用"));
+    await waitFor(() => expect(calls.filter(c => c.method === "PUT")).toEqual([
+      { path: "/api/providers/plain/keys/backup", method: "PUT", body: { enabled: true, config_revision: "rev-key" } },
+    ]));
+    await user.clear(search);
+    await user.selectOptions(screen.getByLabelText("资源来源"), "direct");
+    expect(screen.getByText("OpenCode Go")).toBeVisible();
+    expect(screen.queryByText("backup")).toBeNull();
+    expect(calls.some(c => ["/api/providers", "/api/cpa-instances"].includes(c.path))).toBe(false);
+  });
+
+  it("订阅管理只列 CPA，点击索引为 0 的账号能定位并清除范围", async () => {
+    installFetch();
+    renderPage(undefined, true);
+    const link = await screen.findByRole("link", { name: "codex-main.json" });
+    expect(link).toHaveAttribute("href", "#/accounts?instance=cpa-main&account=0");
+    expect(screen.queryByText("OpenCode Go")).toBeNull();
+    cleanup();
+    window.history.replaceState(null, "", link.getAttribute("href")!);
+    renderPage();
+    expect(await screen.findByText("codex-main.json")).toBeVisible();
+    expect(screen.queryByText("claude-team.json")).toBeNull();
+    fireEvent.click(screen.getByText(/清除筛选/));
+    expect(await screen.findByText("claude-team.json")).toBeVisible();
+  });
+
   it("托管实例单独创建，不发整表、密钥或启动指令，成功刷新卡片", async () => {
     const user = userEvent.setup();
     const worker = { id: "demo-1", label: "演示实例", base_url: "http://127.0.0.1:18317", worker: { state: "stopped" }, ok: false, accounts: [] };
     const calls = installFetch({ canCreateWorker: true, instances: { other: { management_key: "external" } },
       reports: [report, { ...report, instances: [worker] }] });
-    renderPage();
+    renderPage(undefined, true);
     await user.click(await screen.findByRole("button", { name: "新建托管实例" }));
     const dialog = within(await screen.findByRole("dialog", { name: "新建托管实例" }));
     const id = dialog.getByRole("textbox", { name: /实例 ID/ });
@@ -200,7 +243,7 @@ describe("账号资源页", () => {
 
   it("未声明创建权限时只提示本机运维条件", async () => {
     const calls = installFetch();
-    renderPage();
+    renderPage(undefined, true);
     fireEvent.click(await screen.findByRole("button", { name: "新建托管实例" }));
     expect(await screen.findByText(/当前无法创建/)).toBeVisible();
     expect(screen.queryByRole("button", { name: "创建实例" })).not.toBeInTheDocument();
@@ -211,7 +254,7 @@ describe("账号资源页", () => {
     const user = userEvent.setup();
     const worker = { worker: true, base_url: "http://127.0.0.1:9317", label: "托管" };
     const calls = installFetch({ instances: { managed: worker, other: { base_url: "https://external.test", management_key: "external" } } });
-    renderPage();
+    renderPage(undefined, true);
     await user.click(await screen.findByRole("button", { name: "管理实例" }));
     expect(await screen.findByDisplayValue("managed")).toBeDisabled();
     expect(screen.getByDisplayValue(worker.base_url)).toBeDisabled();
@@ -228,7 +271,7 @@ describe("账号资源页", () => {
     const user = userEvent.setup();
     const snapshot = (worker: unknown) => ({ ...report, instances: [report.instances[0], { ...report.instances[1], worker }] });
     const calls = installFetch({ reports: [snapshot({ state: "failed", error: "进程异常退出" }), snapshot({ state: "running", pid: 8317 }), snapshot({ state: "disabled" })] });
-    renderPage();
+    renderPage(undefined, true);
     expect(await screen.findByText("进程异常退出")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "启动" }));
     expect(await screen.findByText("PID 8317")).toBeVisible();
@@ -246,7 +289,7 @@ describe("账号资源页", () => {
     const calls = installFetch({ instances: {
       first: { base_url: "https://a.test" }, second: { base_url: "https://b.test", collect_usage: true },
     } });
-    renderPage();
+    renderPage(undefined, true);
     await user.click(await screen.findByRole("button", { name: "管理实例" }));
     const toggles = await screen.findAllByRole("switch", { name: "逐账号用量采集" });
     expect(toggles[0]).not.toBeChecked();
@@ -273,7 +316,7 @@ describe("账号资源页", () => {
     Object.assign(pool.accounts[0], { windows: [five, week], usage_today: { requests: 3, failed: 1, usage } });
     Object.assign(pool.accounts[1], { windows: [five, five], usage_today: { requests: 4, failed: 0, usage }, usage_month: { requests: 5, failed: 0, usage, incomplete: true } });
     installFetch({ report: data });
-    renderPage();
+    renderPage(undefined, true);
     const summary = await screen.findByText("账号池用量与容量 · 采集中");
     fireEvent.click(summary);
     const details = within(summary.parentElement!);
@@ -283,7 +326,9 @@ describe("账号资源页", () => {
     expect(details.getByText("2M Token · 等效 $4.00")).toBeVisible();
     expect(details.getByText("1M Token · 等效 —")).toBeVisible();
     expect(details.getByText("缓存读 1M · 写 500K Token")).toBeVisible();
-    const history = screen.getAllByText("历史分析 · 可信度中")[0];
+    cleanup();
+    renderPage();
+    const history = (await screen.findAllByText("历史分析 · 可信度中"))[0];
     fireEvent.click(history);
     expect(history.parentElement).toHaveTextContent("30 分钟预测平均绝对误差 3.4 个百分点（6 次回测）");
     expect(history.parentElement).toHaveTextContent("额度利用率 92%（3 个周期）");
@@ -364,7 +409,7 @@ describe("账号资源页", () => {
     const user = userEvent.setup();
     installFetch();
     renderPage();
-    expect(await screen.findByText("主力 CPA")).toBeInTheDocument();
+    expect(await screen.findAllByText("主力 CPA")).toHaveLength(2);
     expect(screen.getByText("无法连接 CPA: connection refused")).toBeInTheDocument();
     await user.type(screen.getByLabelText("搜索账号、邮箱、供应商或项目"), "claude-team");
     await waitFor(() => expect(screen.queryByText("codex-main.json")).not.toBeInTheDocument());
@@ -445,7 +490,7 @@ describe("账号资源页", () => {
     vi.useFakeTimers();
     try {
       installFetch();
-      renderPage();
+      renderPage(undefined, true);
       await act(async () => { await vi.advanceTimersByTimeAsync(0); });
 
       const search = screen.getByLabelText("搜索账号、邮箱、供应商或项目");
@@ -478,7 +523,7 @@ describe("账号资源页", () => {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
     const invalidate = vi.spyOn(client, "invalidateQueries");
     installFetch({ settings: { config_revision: "rev-1", settings: {} } });
-    renderPage(client);
+    renderPage(client, true);
 
     await user.click(await screen.findByRole("button", { name: "管理实例" }));
     const dialog = await screen.findByRole("dialog", { name: "管理 CPA 实例" });
@@ -706,7 +751,7 @@ describe("账号资源页", () => {
           ],
         },
       });
-      renderPage();
+      renderPage(undefined, true);
 
       expect(await screen.findByText(
         "实例内全部账号额度均已低于冻结底限，已冻结指向该实例的 1 把 Key",
@@ -733,7 +778,7 @@ describe("账号资源页", () => {
           },
         },
       });
-      renderPage();
+      renderPage(undefined, true);
 
       // 策略徽标先确认页面已读到 settings；此时联动横幅不能继续宣称 Key 已被冻结。
       expect(await screen.findByText("已关闭自动冻结")).toBeInTheDocument();
@@ -744,7 +789,7 @@ describe("账号资源页", () => {
     it("实例内账号全部耗尽时显示联动横幅，逐把解冻并刷新", async () => {
       const user = userEvent.setup();
       const calls = installFetch({ reports: [allExhaustedReport(), clearedSubscriptionReport()] });
-      renderPage();
+      renderPage(undefined, true);
 
       expect(await screen.findByText(
         "实例内全部账号额度均已用尽，已冻结指向该实例的 2 把 Key",
