@@ -50,9 +50,13 @@ import { PageHeader } from "@/components/ui/PageHeader";
 import { Panel } from "@/components/ui/Panel";
 import { Segmented } from "@/components/ui/Segmented";
 import { Sheet } from "@/components/ui/Sheet";
+import { Switch } from "@/components/ui/Switch";
 import { Skeleton } from "@/components/ui/Skeleton";
 import { useConfirm } from "@/components/ui/ConfirmProvider";
 import { Meter } from "@/components/charts";
+import { QuotaForecastRow } from "./quota-forecast";
+import { AccountUsage, PoolUsage } from "./account-usage";
+import { WorkerControls } from "./worker-controls";
 import { QuotaFreezeConfigSheet } from "./quota-freeze-config";
 import { QuotaFreezePolicySheet } from "./quota-freeze-policy";
 import { CPARuntimeConfigSheet } from "./cpa-runtime-config";
@@ -65,9 +69,11 @@ type StatusFilter = "all" | "usable" | "attention";
 
 interface InstanceRow {
   id: string;
+  worker?: boolean;
   label: string;
   base_url: string;
   management_key: string;
+  collect_usage: boolean;
 }
 
 interface PolicyTarget {
@@ -176,18 +182,22 @@ function normalizeInstances(value: unknown): InstanceRow[] {
       const entry = (item && typeof item === "object" ? item : {}) as Partial<CPAInstance> & { id?: string };
       return {
         id: String(entry.id ?? ""),
+        worker: entry.worker === true,
         label: String(entry.label ?? ""),
         base_url: String(entry.base_url ?? ""),
-        management_key: String(entry.management_key ?? ""),
+        management_key: entry.worker === true ? "" : String(entry.management_key ?? ""),
+        collect_usage: entry.collect_usage === true,
       };
     });
   }
   if (value && typeof value === "object") {
     return Object.entries(value as Record<string, Partial<CPAInstance>>).map(([id, item]) => ({
       id,
+      worker: item?.worker === true,
       label: String(item?.label ?? ""),
       base_url: String(item?.base_url ?? ""),
-      management_key: String(item?.management_key ?? ""),
+      management_key: item?.worker === true ? "" : String(item?.management_key ?? ""),
+      collect_usage: item?.collect_usage === true,
     }));
   }
   return [];
@@ -262,6 +272,7 @@ function QuotaSection({ account, now }: { account: CPAAccount; now: number }) {
                       ariaLabel={`${label} 剩余额度`}
                       format={(value) => `${Math.floor(value * 100 + 1e-9)}%`}
                     />
+                    <QuotaForecastRow window={window} now={now} offset={offset} />
                   </div>
                 );
               })}
@@ -299,6 +310,7 @@ function QuotaSection({ account, now }: { account: CPAAccount; now: number }) {
                           tone={quotaTone(remaining)}
                           format={(v) => `${Math.floor(v * 100 + 1e-9)}%`}
                         />
+                        <QuotaForecastRow window={window} now={now} />
                       </div>
                     );
                   })}
@@ -423,6 +435,7 @@ function SubscriptionCard({
                   tone={quotaTone(remaining)}
                   format={(value) => `${Math.floor(value * 100 + 1e-9)}%`}
                 />
+                <QuotaForecastRow window={window} now={now} />
               </div>
             );
           })}
@@ -490,6 +503,7 @@ export default function AccountsPage() {
   const [manageError, setManageError] = useState("");
   const [manageRevision, setManageRevision] = useState("");
   const [manageRows, setManageRows] = useState<InstanceRow[]>([]);
+  const collecting = useRef(new Map<string, string>());
 
   const report = accountsQuery.data as CPAAccountsResponse | undefined;
   const instances = report?.instances ?? [];
@@ -559,6 +573,7 @@ export default function AccountsPage() {
     return instances.map((instance) => ({
       ...instance,
       originalAccountCount: (instance.accounts ?? []).length,
+      poolAccounts: instance.accounts ?? [],
       accounts: (instance.accounts ?? []).filter((account) => {
         if (statusFilter === "usable" && (account.disabled || account.unavailable)) return false;
         if (statusFilter === "attention" && !needsAttention(account)) return false;
@@ -639,7 +654,9 @@ export default function AccountsPage() {
     try {
       const listed = await api.cpaInstances();
       setManageRevision(listed.config_revision ?? "");
-      setManageRows(normalizeInstances(listed.instances));
+      const rows = normalizeInstances(listed.instances);
+      collecting.current = new Map(rows.filter((row) => row.collect_usage).map((row) => [row.id, row.base_url]));
+      setManageRows(rows);
     } catch (error) {
       setManageError(errorText(error));
     } finally {
@@ -649,7 +666,7 @@ export default function AccountsPage() {
 
   async function saveManage() {
     if (manageSaving) return;
-    const object: Record<string, { label: string; base_url: string; management_key: string }> = {};
+    const object: Record<string, CPAInstance> = {};
     for (const row of manageRows) {
       const id = row.id.trim();
       if (!id) {
@@ -661,11 +678,19 @@ export default function AccountsPage() {
         return;
       }
       object[id] = {
+        ...(row.worker ? { worker: true } : { management_key: row.management_key.trim() }),
         label: row.label.trim(),
         base_url: row.base_url.trim(),
-        management_key: row.management_key.trim(),
+        collect_usage: row.collect_usage,
       };
     }
+    const starting = Object.entries(object).filter(([id, row]) => row.collect_usage && collecting.current.get(id) !== row.base_url);
+    if (starting.length && !await confirm({
+      title: "开启逐账号用量采集？",
+      message: `实例 ${starting.map(([id]) => id).join("、")} 的用量事件读取后会从 CPA 队列移除。请确保 AMKR 独占该队列，否则其他统计工具会漏记。`,
+      confirmLabel: "开启并保存",
+      danger: true,
+    })) return;
     setManageSaving(true);
     setManageError("");
     try {
@@ -896,7 +921,7 @@ export default function AccountsPage() {
               <Panel
                 key={instance.id}
                 title={instance.label || instance.id}
-                description={`${usable} / ${instance.accounts?.length ?? 0} 个账号可用${low ? ` · ${low} 个额度告警` : " · 额度正常"}`}
+                description={instance.ok === false ? "暂时无法获取账号读数" : `${usable} / ${instance.accounts?.length ?? 0} 个账号可用${low ? ` · ${low} 个额度告警` : " · 额度正常"}`}
                 actions={(
                   <div className="flex items-center gap-2">
                     {instance.ok === false ? <Badge tone="critical">读取失败</Badge> : null}
@@ -904,7 +929,7 @@ export default function AccountsPage() {
                       align="end"
                       trigger={<Button size="sm" variant="secondary" trailingIcon={<ChevronDown aria-hidden className="size-3.5" />}>实例操作</Button>}
                     >
-                      <DropdownMenuItem onSelect={() => setRuntimeConfigTarget(instance)}>实例配置</DropdownMenuItem>
+                      <DropdownMenuItem disabled={!!instance.worker} onSelect={() => setRuntimeConfigTarget(instance)}>实例配置</DropdownMenuItem>
                       <DropdownMenuItem onSelect={() => openPolicy("cpa_instance", instance.id, `${instance.label || instance.id} · 冻结规则`)}>
                         冻结规则
                       </DropdownMenuItem>
@@ -913,6 +938,8 @@ export default function AccountsPage() {
                 )}
                 padding={false}
               >
+                {instance.worker && <WorkerControls id={instance.id} worker={instance.worker} />}
+                <PoolUsage accounts={instance.poolAccounts} status={instance.usage_status} now={now} />
                 {instance.error ? (
                   <div className="p-4"><Banner tone="critical">{instance.error}</Banner></div>
                 ) : (
@@ -1036,6 +1063,7 @@ export default function AccountsPage() {
                               </div>
 
                               <QuotaSection account={account} now={now} />
+                              <AccountUsage account={account} />
 
                               <details className="text-meta text-ink-3">
                                 <summary className="w-fit cursor-pointer">诊断信息</summary>
@@ -1123,19 +1151,23 @@ export default function AccountsPage() {
             {!manageRows.length ? <Banner tone="info">还没有实例。填一个 CPA 的地址与管理密钥，保存后看板就会列出它的账号。</Banner> : null}
             {manageRows.map((row, index) => (
               <div key={`${row.id}-${index}`} className="instance-editor space-y-2 rounded-control border border-rule p-3">
+                {row.worker && <p className="text-meta text-ink-3">本机托管 · 实例 ID、地址和管理密钥仅可在本机配置文件中修改，移除实例也需在本机操作。</p>}
                 <div className="grid gap-2 sm:grid-cols-2">
-                  <Field label="实例 ID"><Input value={row.id} placeholder="cpa-a" onChange={(event) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, id: event.target.value } : item))} /></Field>
+                  <Field label="实例 ID"><Input disabled={row.worker} value={row.id} placeholder="cpa-a" onChange={(event) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, id: event.target.value } : item))} /></Field>
                   <Field label="名称"><Input value={row.label} placeholder="主力 CPA" onChange={(event) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, label: event.target.value } : item))} /></Field>
-                  <Field label="地址"><Input value={row.base_url} placeholder="http://127.0.0.1:8317" onChange={(event) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, base_url: event.target.value } : item))} /></Field>
-                  <Field label="管理密钥"><Input type="password" autoComplete="off" value={row.management_key} onChange={(event) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, management_key: event.target.value } : item))} /></Field>
+                  <Field label="地址"><Input disabled={row.worker} value={row.base_url} placeholder="http://127.0.0.1:8317" onChange={(event) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, base_url: event.target.value } : item))} /></Field>
+                  {!row.worker && <Field label="管理密钥"><Input type="password" autoComplete="off" value={row.management_key} onChange={(event) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, management_key: event.target.value } : item))} /></Field>}
                 </div>
-                <Button size="sm" variant="ghost" onClick={() => setManageRows((current) => current.filter((_, i) => i !== index))}>移除</Button>
+                <Switch label="逐账号用量采集" checked={row.collect_usage}
+                  description="读取后从 CPA 队列移除事件，需由 AMKR 独占队列。"
+                  onCheckedChange={(collect_usage) => setManageRows((current) => current.map((item, i) => i === index ? { ...item, collect_usage } : item))} />
+                {!row.worker && <Button size="sm" variant="ghost" onClick={() => setManageRows((current) => current.filter((_, i) => i !== index))}>移除</Button>}
               </div>
             ))}
             <Button
               size="sm"
               variant="secondary"
-              onClick={() => setManageRows((current) => [...current, { id: "", label: "", base_url: "", management_key: "" }])}
+              onClick={() => setManageRows((current) => [...current, { id: "", label: "", base_url: "", management_key: "", collect_usage: false }])}
             >
               添加实例
             </Button>

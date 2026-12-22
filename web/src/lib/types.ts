@@ -598,6 +598,8 @@ export interface WorkspaceCreateResponse extends WorkspaceSummary {
 
 export interface CPAInstance {
   id?: string;
+  worker?: boolean;
+  collect_usage?: boolean;
   base_url?: string;
   management_key?: string;
   [key: string]: unknown;
@@ -632,12 +634,46 @@ export interface CPAAccountActionResponse {
   action: "status" | "fields" | "routing-reset";
 }
 
+export interface QuotaCapacity {
+  status: "estimated" | "insufficient" | "ambiguous" | "incomplete" | "external";
+  requests?: number;
+  drop?: number;
+  total_tokens?: number;
+  remaining_tokens?: number;
+  usage?: Array<{
+    upstream_model_id: string;
+    prompt_tokens: number;
+    completion_tokens: number;
+    cache_read_input_tokens: number;
+    cache_creation_input_tokens: number;
+  }>;
+}
+
+export interface QuotaForecast {
+  analysis?: {
+    typical_tokens?: number;
+    cycles?: number;
+    confidence?: "low" | "medium" | "high";
+    backtests?: number;
+    mae?: number;
+    utilization?: number;
+    utilization_cycles?: number;
+  };
+  capacity?: QuotaCapacity;
+  status: "warming" | "stale" | "idle" | "exhausted" | "early" | "sustainable" | "unknown";
+  rate_per_hour?: number;
+  budget_per_hour?: number;
+  exhaust_at?: string;
+  trend?: { at: string; remaining: number }[];
+}
+
 export interface CPAQuotaWindow {
   key?: string;
   label?: string;
   window?: string;
   group?: string;
   remaining?: number;
+  forecast?: QuotaForecast;
   reset_at?: string | null;
   source?: string;
   status?: string;
@@ -735,7 +771,16 @@ export interface QuotaFreezeReleaseResponse {
   [key: string]: unknown;
 }
 
+export interface CPAUsage {
+  incomplete?: boolean;
+  requests: number;
+  failed: number;
+  usage: NonNullable<QuotaCapacity["usage"]>;
+}
+
 export interface CPAAccount {
+  usage_today?: CPAUsage;
+  usage_month?: CPAUsage;
   /** 该账号是否有硬性耗尽的额度窗口。 */
   quota_exhausted?: boolean;
   /** 该账号是否有低于 5h/7d 配置底限的额度窗口。 */
@@ -767,7 +812,17 @@ export interface CPAAccount {
   [key: string]: unknown;
 }
 
+export type CPAWorkerAction = "start" | "stop" | "restart";
+
+export interface CPAWorkerStatus {
+  state: "stopped" | "starting" | "running" | "stopping" | "failed" | "disabled";
+  pid?: number;
+  error?: string;
+}
+
 export interface CPAAccountInstance {
+  worker?: CPAWorkerStatus;
+  usage_status?: "warming" | "active" | "error" | "disabled" | "unsupported" | "off";
   id: string;
   label?: string;
   base_url?: string;

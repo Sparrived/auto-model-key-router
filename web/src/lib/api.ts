@@ -20,6 +20,8 @@ import type {
   ConfigRevisionResponse,
   CPAAccountsResponse,
   CPAInstancesResponse,
+  CPAWorkerAction,
+  CPAWorkerStatus,
   CPAAccountActionResponse,
   CPARuntimeConfigPatch,
   CPARuntimeConfigResponse,
@@ -662,6 +664,8 @@ export const api = {
       body: { config_revision: revision, instances },
     }),
   cpaAccounts: (): Promise<CPAAccountsResponse> => request("/api/cpa-accounts"),
+  controlCPAWorker: (instanceId: string, action: CPAWorkerAction): Promise<CPAWorkerStatus> =>
+    request(`/api/cpa-instances/${encodeURIComponent(instanceId)}/worker/${action}`, { method: "POST" }),
   cpaRuntimeConfig: (instanceId: string): Promise<CPARuntimeConfigResponse> =>
     request("/api/cpa-instances/" + encodeURIComponent(instanceId) + "/runtime-config"),
   patchCPARuntimeConfig: (instanceId: string, patch: CPARuntimeConfigPatch): Promise<CPARuntimeConfigResponse> =>

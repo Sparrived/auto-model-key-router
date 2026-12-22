@@ -8,6 +8,8 @@ import { Toaster } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmProvider } from "@/components/ui/ConfirmProvider";
 import { SecretProvider } from "@/components/ui/SecretDialog";
+import { formatDateTime } from "@/lib/format";
+import { currentIndex } from "@/lib/pricing";
 import { queryKeys } from "@/lib/query-keys";
 import AccountsPage from "./index";
 
@@ -95,6 +97,7 @@ function renderPage(client: QueryClient = new QueryClient({ defaultOptions: { qu
 }
 
 function installFetch(options: {
+  instances?: unknown;
   resetStatus?: number;
   useStatus?: number;
   report?: unknown;
@@ -111,6 +114,10 @@ function installFetch(options: {
     let body: unknown = null;
     try { body = init?.body ? JSON.parse(String(init.body)) : null; } catch { body = init?.body; }
     calls.push({ path: url.pathname, method, body });
+    if (url.pathname === "/ui/pricing.json") return json({ models: {
+      a: { input: 2, output: 8, cache_read: 1, cache_write: 4 },
+      b: { input: 1, output: 5 },
+    } });
     if (url.pathname === "/api/cpa-accounts") {
       const queue = options.reports;
       const current = queue ? queue[Math.min(accountReads, queue.length - 1)] : options.report ?? report;
@@ -145,7 +152,8 @@ function installFetch(options: {
       if (options.useStatus && options.useStatus !== 200) return json({ detail: "消耗失败" }, options.useStatus);
       return json({ instance: "cpa-main", auth_index: "0", credit_id: "c1" });
     }
-    if (url.pathname === "/api/cpa-instances") return json({ config_revision: "rev-1", instances: {} });
+    if (url.pathname === "/api/cpa-instances") return json({ config_revision: "rev-1", instances: options.instances ?? {} });
+    if (url.pathname === "/api/cpa-instances/cpa-broken/worker/start" && method === "POST") return json({ state: "running", pid: 8317 });
     if (url.pathname === "/api/settings" && options.settings !== undefined) return json(options.settings);
     return json({ detail: "not found" }, 404);
   }));
@@ -163,6 +171,134 @@ afterEach(() => {
 });
 
 describe("账号资源页", () => {
+  it("托管实例锁定本地字段，保存时保留托管标记且不回传管理密钥", async () => {
+    const user = userEvent.setup();
+    const worker = { worker: true, base_url: "http://127.0.0.1:9317", label: "托管" };
+    const calls = installFetch({ instances: { managed: worker, other: { base_url: "https://external.test", management_key: "external" } } });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "管理实例" }));
+    expect(await screen.findByDisplayValue("managed")).toBeDisabled();
+    expect(screen.getByDisplayValue(worker.base_url)).toBeDisabled();
+    expect(screen.getByDisplayValue("external")).toBeEnabled();
+    expect(screen.getAllByRole("button", { name: "移除" })).toHaveLength(1);
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+      config_revision: "rev-1", instances: { managed: { ...worker, collect_usage: false },
+        other: { label: "", base_url: "https://external.test", management_key: "external", collect_usage: false } },
+    }));
+  });
+
+  it("连接失败仍可启动托管进程，停止须确认；本机操作禁用时不允许启动", async () => {
+    const user = userEvent.setup();
+    const snapshot = (worker: unknown) => ({ ...report, instances: [report.instances[0], { ...report.instances[1], worker }] });
+    const calls = installFetch({ reports: [snapshot({ state: "failed", error: "进程异常退出" }), snapshot({ state: "running", pid: 8317 }), snapshot({ state: "disabled" })] });
+    renderPage();
+    expect(await screen.findByText("进程异常退出")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "启动" }));
+    expect(await screen.findByText("PID 8317")).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "停止" }));
+    const stop = await screen.findByRole("button", { name: "确认停止" });
+    expect(calls.filter((c) => c.method === "POST")).toEqual([{ method: "POST", path: "/api/cpa-instances/cpa-broken/worker/start", body: null }]);
+    await user.click(stop);
+    expect(await screen.findByText(/停止实例 cpa-broken 失败/)).toBeVisible();
+    expect(await screen.findByText("控制已禁用")).toBeVisible();
+    for (const name of ["启动", "停止", "重启"]) expect(screen.getByRole("button", { name })).toBeDisabled();
+  });
+
+  it("用量采集默认关，首次开启须确认移除事件，保存时保留既有采集配置", async () => {
+    const user = userEvent.setup();
+    const calls = installFetch({ instances: {
+      first: { base_url: "https://a.test" }, second: { base_url: "https://b.test", collect_usage: true },
+    } });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "管理实例" }));
+    const toggles = await screen.findAllByRole("switch", { name: "逐账号用量采集" });
+    expect(toggles[0]).not.toBeChecked();
+    expect(toggles[1]).toBeChecked();
+    await user.click(toggles[0]);
+    await user.click(screen.getByRole("button", { name: "保存" }));
+    expect(await screen.findByText(/实例 first 的用量事件读取后会从 CPA 队列移除/)).toBeVisible();
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    await user.click(screen.getByRole("button", { name: "开启并保存" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toMatchObject({
+      config_revision: "rev-1", instances: { first: { collect_usage: true }, second: { collect_usage: true } },
+    }));
+  });
+
+  it("账号池分窗汇总且不重复计入，缺失用量不报金额，展示历史误差和利用率", async () => {
+    const data = structuredClone(report);
+    const pool = data.instances[0];
+    const usage = [{ upstream_model_id: "a", prompt_tokens: 1_000_000, completion_tokens: 0, cache_read_input_tokens: 500_000, cache_creation_input_tokens: 250_000 }];
+    const capacity = { status: "estimated", remaining_tokens: 2_500_000, drop: 0.2, usage };
+    const analysis = { typical_tokens: 5_000_000, cycles: 4, confidence: "medium", backtests: 6, mae: 0.034, utilization: 0.92, utilization_cycles: 3 };
+    const five = { label: "5 小时", remaining: 0.5, forecast: { status: "sustainable", capacity, analysis } };
+    const week = { window: "weekly", remaining: 0.2, forecast: { status: "early", capacity: { ...capacity, remaining_tokens: 1_000_000 } } };
+    Object.assign(pool, { usage_status: "active" });
+    Object.assign(pool.accounts[0], { windows: [five, week], usage_today: { requests: 3, failed: 1, usage } });
+    Object.assign(pool.accounts[1], { windows: [five, five], usage_today: { requests: 4, failed: 0, usage }, usage_month: { requests: 5, failed: 0, usage, incomplete: true } });
+    installFetch({ report: data });
+    renderPage();
+    const summary = await screen.findByText("账号池用量与容量 · 采集中");
+    fireEvent.click(summary);
+    const details = within(summary.parentElement!);
+    expect(await details.findByText("5 小时预计剩余 2.5M Token · 等效 $5.00 · 覆盖 1/2 个账号")).toBeVisible();
+    expect(details.getByText("7 天预计剩余 1M Token · 等效 $2.00 · 覆盖 1/2 个账号")).toBeVisible();
+    expect(details.getByText("请求 7 次 · 失败 1 次")).toBeVisible();
+    expect(details.getByText("2M Token · 等效 $4.00")).toBeVisible();
+    expect(details.getByText("1M Token · 等效 —")).toBeVisible();
+    expect(details.getByText("缓存读 1M · 写 500K Token")).toBeVisible();
+    const history = screen.getAllByText("历史分析 · 可信度中")[0];
+    fireEvent.click(history);
+    expect(history.parentElement).toHaveTextContent("30 分钟预测平均绝对误差 3.4 个百分点（6 次回测）");
+    expect(history.parentElement).toHaveTextContent("额度利用率 92%（3 个周期）");
+  });
+
+  it("按实际模型和缓存计价反推整窗，部分缺价保留 Token、不显示部分金额", async () => {
+    const cached = currentIndex() != null;
+    const data = structuredClone(report);
+    const usage = [
+      { upstream_model_id: "vendor/a", prompt_tokens: 1_000_000, cache_read_input_tokens: 500_000, cache_creation_input_tokens: 250_000, completion_tokens: 0 },
+      { upstream_model_id: "b", prompt_tokens: 0, completion_tokens: 1_000_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+    ];
+    const capacity = { status: "estimated", requests: 30, drop: 0.2, total_tokens: 10_000_000, remaining_tokens: 5_000_000, usage };
+    Object.assign(data.subscriptions[0].windows[0], { forecast: { status: "sustainable", capacity } });
+    Object.assign(data.instances[0].accounts[1].windows[0], { forecast: { status: "unknown", capacity: {
+      ...capacity, remaining_tokens: 1_500_000, usage: [usage[0], { ...usage[1], upstream_model_id: "missing" }],
+    } } });
+    Object.assign(data.instances[0].accounts[0].windows[0], { reset_at: null, forecast: { status: "warming", capacity: { status: "ambiguous" } } });
+    const calls = installFetch({ report: data });
+    renderPage();
+    const summary = await screen.findByText("预计剩余 5M Token · 等效 $17.50");
+    fireEvent.click(summary);
+    expect(screen.getByText("整窗约 10M Token · 等效 $35.00")).toBeVisible();
+    expect(within(summary.parentElement!).getByText("30 次请求 · 额度下降 20 个百分点")).toBeVisible();
+    const partial = screen.getByText("预计剩余 1.5M Token");
+    expect(partial.parentElement).not.toHaveTextContent("$");
+    expect(partial.parentElement).toHaveTextContent("不估算金额");
+    expect(screen.getByText("容量暂不可估：无法确定请求归属")).toBeVisible();
+    expect(calls.filter(({ path }) => path === "/ui/pricing.json")).toHaveLength(cached ? 0 : 1);
+  });
+
+  it("CPA 和直接订阅按百分点展示预测，样本不足仍可显示预算，过期不显示旧速度", async () => {
+    const data = structuredClone(report);
+    const now = Date.now();
+    const exhaustAt = new Date(now + 1_200_000).toISOString();
+    Object.assign(data.instances[0].accounts[0].windows[0], { reset_at: new Date(now + 3_600_000).toISOString(), forecast: {
+      status: "early", rate_per_hour: 0.12, budget_per_hour: 0.04, exhaust_at: exhaustAt,
+      trend: [{ at: new Date(now - 1_800_000).toISOString(), remaining: 0.1 }, { at: new Date(now).toISOString(), remaining: 0.04 }],
+    } });
+    Object.assign(data.instances[0].accounts[1].windows[0], { forecast: { status: "early", exhaust_at: new Date(now - 60_000).toISOString(), rate_per_hour: 0.99 } });
+    Object.assign(data.subscriptions[0].windows[0], { forecast: { status: "warming", budget_per_hour: 0.00001 } });
+    installFetch({ report: data });
+    renderPage();
+    expect(await screen.findByText(`预计 ${formatDateTime(exhaustAt)} 耗尽`)).toBeInTheDocument();
+    expect(screen.getByText("消耗 12 · 预算 4 个百分点/小时")).toBeInTheDocument();
+    expect(screen.getByRole("img", { name: /剩余额度趋势：.*10\.0% → .*4\.0%/ })).toBeInTheDocument();
+    expect(screen.getByText("预算 <0.01 个百分点/小时")).toBeInTheDocument();
+    expect(screen.getByText("数据已过期，暂停预测")).toBeInTheDocument();
+    expect(screen.queryByText(/消耗 99/)).not.toBeInTheDocument();
+  });
+
   it("额度显示剩余比例，并在 5% / 20% 处标出 critical / warn", async () => {
     installFetch();
     renderPage();
