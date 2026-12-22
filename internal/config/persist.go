@@ -178,7 +178,17 @@ func SaveConfigData(path string, data *canonical.Value) error {
 	}()
 
 	content := canonical.DumpsIndent(data, 2) + "\n"
-	if err := os.WriteFile(temporaryPath, []byte(translateNewlines(content)), 0o644); err != nil {
+	// 托管实例会自动写入管理和推理密钥。后续任意配置更新也不能再将其放宽为全局可读。
+	mode := os.FileMode(0o644)
+	if instances := data.Lookup("cpa_instances"); instances.IsObject() {
+		for _, id := range instances.Obj.Keys() {
+			if managed, _ := instances.Lookup(id).Lookup("worker").AsBool(); managed {
+				mode = 0o600
+				break
+			}
+		}
+	}
+	if err := os.WriteFile(temporaryPath, []byte(translateNewlines(content)), mode); err != nil {
 		return err
 	}
 	return replaceWithRetry(temporaryPath, path)

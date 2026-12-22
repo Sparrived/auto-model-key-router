@@ -42,7 +42,7 @@ func workerSpec(inst configops.CPAInstance) (cpaworker.Spec, bool) {
 	return cpaworker.Spec{ID: inst.ID, Port: port, ManagementKey: inst.ManagementKey, APIKey: inst.WorkerKey}, true
 }
 
-// 在开放 HTTP 服务前固定本机许可的实例，后续导入配置和热重载不能扩大进程控制范围。
+// 启动时绑定本机许可的实例；之后仅专用创建接口能新增，导入配置和热重载不能扩大控制范围。
 func (s *Server) BindCPAWorkers(manager *cpaworker.Manager) {
 	if !s.OpsEnabled || manager == nil {
 		return
@@ -56,10 +56,9 @@ func (s *Server) BindCPAWorkers(manager *cpaworker.Manager) {
 		return
 	}
 	s.Workers = manager
-	s.workerSpecs = map[string]cpaworker.Spec{}
 	for _, inst := range instances {
 		if spec, ok := workerSpec(inst); ok {
-			s.workerSpecs[inst.ID] = spec
+			s.workerSpecs.Store(inst.ID, spec)
 			if inst.AutoStart {
 				s.workerAuto = append(s.workerAuto, spec)
 			}
@@ -82,7 +81,8 @@ func (s *Server) workerStatus(inst configops.CPAInstance) cpaworker.Status {
 	if !s.OpsEnabled || s.Workers == nil {
 		return cpaworker.Status{State: "disabled"}
 	}
-	if spec, ok := workerSpec(inst); !ok || spec != s.workerSpecs[inst.ID] {
+	bound, _ := s.workerSpecs.Load(inst.ID)
+	if spec, ok := workerSpec(inst); !ok || spec != bound {
 		return cpaworker.Status{State: "disabled", Error: "检查托管实例的本机配置并重启 AMKR"}
 	}
 	return s.Workers.Status(inst.ID)
@@ -122,7 +122,8 @@ func (s *Server) handleWorkerAction(w http.ResponseWriter, r *http.Request) {
 			return nil, httpErrorf(403, "仅允许已配置主密钥的本机直连运维")
 		}
 		id, action := r.PathValue("instance_id"), r.PathValue("action")
-		spec, ok := s.workerSpecs[id]
+		value, _ := s.workerSpecs.Load(id)
+		spec, ok := value.(cpaworker.Spec)
 		if !ok || s.Workers == nil {
 			return nil, httpErrorf(409, "实例未绑定本机 Worker，请检查配置并重启 AMKR")
 		}

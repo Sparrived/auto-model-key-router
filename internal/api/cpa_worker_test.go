@@ -31,12 +31,79 @@ func workerFixture(t *testing.T, binary string) (*Server, string) {
 }
 
 func workerRequest(s *Server, path string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest("POST", path, nil)
+	return localWorkerCall(s, "POST", path, "")
+}
+
+func localWorkerCall(s *Server, method, path, body string) *httptest.ResponseRecorder {
+	r := httptest.NewRequest(method, path, strings.NewReader(body))
 	r.RemoteAddr = "127.0.0.1:12345"
 	r.Header.Set("Authorization", "Bearer local-key")
 	w := httptest.NewRecorder()
 	s.Handler().ServeHTTP(w, r)
 	return w
+}
+
+func TestCreateWorker(t *testing.T) {
+	s := cpaServer(t, `{}`)
+	s.OpsEnabled = true
+	root := t.TempDir()
+	s.BindCPAWorkers(cpaworker.New(os.Getenv("AMKR_TEST_CPA_WORKER"), root))
+	t.Cleanup(func() { s.Workers.Close() })
+	const path = "/api/cpa-workers"
+	list := localWorkerCall(s, "GET", "/api/cpa-instances", "")
+	if !strings.Contains(list.Body.String(), `"can_create_worker":true`) {
+		t.Fatal("未开放创建")
+	}
+	rev := decodeCPAInstances(t, list).ConfigRevision
+	body := fmt.Sprintf(`{"id":"local-test","config_revision":%q,"auto_start":true,"bind_provider":true}`, rev)
+	if got := callCPA(t, s, "POST", path, body); got.Code != 403 {
+		t.Fatal(got.Code)
+	}
+	for _, invalid := range []string{strings.Replace(body, "local-test", "../outside", 1), strings.Replace(body, `"id":`, `"binary":"bad","id":`, 1)} {
+		if got := localWorkerCall(s, "POST", path, invalid); got.Code != 422 {
+			t.Fatal(got.Code)
+		}
+	}
+	if err := os.Mkdir(filepath.Join(root, "old"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if got := localWorkerCall(s, "POST", path, strings.Replace(body, "local-test", "old", 1)); got.Code != 409 {
+		t.Fatal("未拒绝遗留凭据目录")
+	}
+	created := localWorkerCall(s, "POST", path, body)
+	if created.Code != 200 {
+		t.Fatal(created.Code, created.Body.String())
+	}
+	if got := localWorkerCall(s, "POST", path, body); got.Code != 409 {
+		t.Fatal("未拒绝过期配置版本")
+	}
+	data, err := s.managementConfigData()
+	if err != nil {
+		t.Fatal(err)
+	}
+	row := data.Lookup("cpa_instances").Lookup("local-test")
+	key := row.Lookup("worker_api_key").StringValue()
+	mgmt := row.Lookup("management_key").StringValue()
+	provider := data.Lookup("providers").Lookup("local-test")
+	if enabled, ok := provider.Lookup("keys").Lookup("worker").Lookup("enabled").AsBool(); !ok || enabled {
+		t.Fatal("未启动的实例不能默认启用推理密钥")
+	}
+	if len(key) != 64 || len(mgmt) != 64 || key == mgmt || provider.Lookup("keys").Lookup("worker").Lookup("api_key").StringValue() != key || provider.Lookup("base_url").StringValue() != row.Lookup("base_url").StringValue() {
+		t.Fatal("生成密钥或原子绑定失败")
+	}
+	for _, resp := range []*httptest.ResponseRecorder{created, localWorkerCall(s, "GET", "/api/cpa-instances", "")} {
+		if strings.Contains(resp.Body.String(), key) || strings.Contains(resp.Body.String(), mgmt) {
+			t.Fatal("响应泄露密钥")
+		}
+	}
+	if s.Workers.Status("local-test").State != "stopped" {
+		t.Fatal("创建不应隐式启动")
+	}
+	if os.Getenv("AMKR_TEST_CPA_WORKER") != "" {
+		if got := workerRequest(s, "/api/cpa-instances/local-test/worker/start"); got.Code != 200 {
+			t.Fatal(got.Code, got.Body.String())
+		}
+	}
 }
 
 func TestWorkerOperationsBoundary(t *testing.T) {

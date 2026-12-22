@@ -139,7 +139,7 @@ type Server struct {
 	// 零值是 false，因此既不改变既有管理路由的行为，也要求装配层显式打开。
 	OpsEnabled  bool
 	Workers     *cpaworker.Manager
-	workerSpecs map[string]cpaworker.Spec
+	workerSpecs sync.Map // 实例 ID → cpaworker.Spec；仅启动和本机创建成功后登记。
 	workerAuto  []cpaworker.Spec
 	// Version 是 `GET /api/tool` 汇报的进程版本，对应 ops_api.py:163 的 __version__。
 	// 装配层用 ldflags 注入的版本号填充（迁移方案「版本单一来源」）；为空时响应里
@@ -219,8 +219,10 @@ func (s *Server) Handler() http.Handler {
 		// Starlette 的 404 {"detail":"Not Found"}，这里由下面的兜底处理器复刻。
 		s.RegisterOps(mux)
 		const workerAction = "POST /api/cpa-instances/{instance_id}/worker/{action}"
+		const workerCreate = "POST /api/cpa-workers"
+		mux.HandleFunc(workerCreate, s.handleCreateWorker)
 		mux.HandleFunc(workerAction, s.handleWorkerAction)
-		patterns = append(patterns, workerAction)
+		patterns = append(patterns, workerAction, workerCreate)
 		patterns = append(patterns, opsRoutePatterns()...)
 	}
 	// 未注册路径在 FastAPI 下是 {"detail":"Not Found"}（404 JSON），而 ServeMux

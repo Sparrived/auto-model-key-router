@@ -45,14 +45,15 @@ const (
 
 // —— GET /api/cpa-instances ——
 
-// handleListCPAInstances 返回配置里的 CPA 实例清单（含 management_key）。
+// handleListCPAInstances 返回配置里的 CPA 实例清单（仅外部实例含 management_key）。
 //
 // 明文回 management_key 与 /api/providers 回 api_key 是同一条取舍：这个接口要求完整
 // 管理权限，而完整权限本来就能导出整份配置（/api/config/export 里全是明文上游 key）。
 // 真正的边界是「谁能调到这个接口」，不是「响应里藏不藏」——藏了只会让界面没法编辑。
 func (s *Server) handleListCPAInstances(w http.ResponseWriter, r *http.Request) {
 	s.run(w, http.StatusOK, func() (*canonical.Value, error) {
-		if _, err := s.authorizedConfig(r); err != nil {
+		cfg, err := s.authorizedConfig(r)
+		if err != nil {
 			return nil, err
 		}
 		data, err := s.managementConfigData()
@@ -64,6 +65,7 @@ func (s *Server) handleListCPAInstances(w http.ResponseWriter, r *http.Request) 
 			return nil, err
 		}
 		return withRevision(data, objectOf(
+			canonical.ObjectPair{Key: "can_create_worker", Value: canonical.NewBool(s.OpsEnabled && s.Workers != nil && cfg.LocalAPIKey != "" && localWorkerRequest(r))},
 			canonical.ObjectPair{Key: "instances", Value: instances},
 		))
 	})

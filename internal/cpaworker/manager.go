@@ -61,6 +61,18 @@ func ValidID(id string) bool {
 	return idPattern.MatchString(id) && !devicePattern.MatchString(id)
 }
 
+// CanCreate 不接管磁盘残留的 auth 目录；恢复旧实例必须由操作者在本机显式配置。
+func (m *Manager) CanCreate(id string) bool {
+	if !ValidID(id) || !filepath.IsAbs(m.root) {
+		return false
+	}
+	if info, err := os.Lstat(m.root); err == nil && !info.IsDir() {
+		return false
+	}
+	_, err := os.Lstat(filepath.Join(m.root, id))
+	return errors.Is(err, fs.ErrNotExist)
+}
+
 // 根目录由宿主决定；实例目录不能指向兄弟目录，也不允许已有的凭据路径经链接跳出。
 func instanceDir(root, id string) (string, error) {
 	if err := os.MkdirAll(root, 0700); err != nil {
