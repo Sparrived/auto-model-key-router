@@ -236,7 +236,8 @@ func (p *parser) peek() byte {
 }
 
 func (p *parser) hasPrefix(lit string) bool {
-	return strings.HasPrefix(string(p.data[p.pos:]), lit)
+	// 只比较字面量长度，避免每遇到 true/false/null 就复制大型目录的整个剩余部分。
+	return len(p.data)-p.pos >= len(lit) && string(p.data[p.pos:p.pos+len(lit)]) == lit
 }
 
 func (p *parser) parseValue() (*Value, error) {
