@@ -87,9 +87,11 @@ type Options struct {
 	// models.dev——既慢，又让 CI 依赖外网。因此真实性由调用方显式选择：
 	// cmd/amkr 传 pricing.HTTPFetcher(nil)。
 	//
-	// 为 nil 时 /ui/pricing.json 仍然注册（路由不随开关增删），但因为没有目录而回
+	// 两个来源都为 nil 时 /ui/pricing.json 仍然注册，但因为没有目录而回
 	// 503，界面显示"无定价"——这正是"不静默算成 $0"的要求。
 	PricingFetch pricing.Fetcher
+	// 两条来源分别注入，测试和嵌入场景未提供时绝不联网。
+	LiteLLMFetch pricing.Fetcher
 	// Logger 交给 internal/proxy 做结构化日志；nil 时按 AMKR_LOG_FORMAT 选择格式。
 	Logger *slog.Logger
 	// AccessLogger 接收每个 HTTP 请求的访问日志，对应参照实现里 uvicorn 的
@@ -389,9 +391,10 @@ func New(options Options) (*App, error) {
 	app.wsProxy = &wsproxy.Handler{Proxy: app.proxy.Handle, Logger: options.Logger}
 
 	// 价格目录（models.dev）：只驻内存，独立于指标库，因此不受热重载影响。
-	// PricingFetch 为 nil 时 Catalog 仍然可用，但没有任何目录 → /ui/pricing.json
+	// 两个 Fetcher 都为 nil 时 Catalog 仍然可用，但没有任何目录 → /ui/pricing.json
 	// 回 503（不联网，见 Options.PricingFetch）。
-	app.pricing = newPricingCatalog(options.PricingFetch)
+	app.pricing = newPricingCatalog(options.PricingFetch, options.LiteLLMFetch)
+	store.SetPricing(app.pricing)
 	// 定期刷新循环（用户要求"缓存可以，但是需要定期更新"）：立刻预热一次、此后每
 	// TTL 复验一次。**不依赖有人打开界面**，所以冷启动后的首个请求就有价格。
 	// 它在 handler 装配之前起，保证路由生效时目录已经在路上。

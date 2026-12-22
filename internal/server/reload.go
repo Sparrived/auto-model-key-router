@@ -112,6 +112,7 @@ func (a *App) reload() {
 				"path", runtimeConfig.MetricsDBPath, "error", openErr)
 			return
 		}
+		opened.SetPricing(a.pricing)
 		store = newMetricsAdapter(opened)
 		// app.py:468 的 `metrics.on_record = old_runtime.metrics.on_record`：把「写指标后
 		// 唤醒广播」的回调带到新库上。少了这一步，换库之后写入不再产生 dirty 信号，

@@ -3,6 +3,8 @@ package metrics
 import (
 	"context"
 	"errors"
+
+	"github.com/Sparrived/auto-model-key-router/internal/pricing"
 )
 
 // 只归属新请求。观测秒与主表 created_at 取自同一时刻，不在查询时解析带微秒的本地时间。
@@ -24,10 +26,12 @@ const insertRequestQuotaSQL = `INSERT INTO request_quota(request_id, observed_at
 
 // QuotaRequest 表示一次上游尝试。失败和缺用量尝试也要交给估计器识别。
 type QuotaRequest struct {
-	Count        int64  // CPA 汇总行的执行次数；普通逐请求记录不使用。
-	Incomplete   bool   // CPA 未提供完整的 Token 分类，不能按零成本处理。
-	ImageRequest bool   // 生图执行标识与 Token 用量完整性相互独立。
-	ImageCount   *int64 // nil 表示未知，不得与明确返回零张混用；汇总时为该组的已知总张数。
+	Billing      BillingDetails
+	Billed       *pricing.Charge `json:"-"`
+	Count        int64           // CPA 汇总行的执行次数；普通逐请求记录不使用。
+	Incomplete   bool            // CPA 未提供完整的 Token 分类，不能按零成本处理。
+	ImageRequest bool            // 生图执行标识与 Token 用量完整性相互独立。
+	ImageCount   *int64          // nil 表示未知，不得与明确返回零张混用；汇总时为该组的已知总张数。
 
 	At                                        int64
 	Model                                     string
@@ -48,8 +52,9 @@ func (s *Store) QuotaUsage(ctx context.Context, endpoint, credential string, sta
 	rows, err := s.readDB.QueryContext(ctx, `
 		SELECT q.observed_at, COALESCE(m.upstream_model_id, ''), m.success,
 		       m.prompt_tokens, m.completion_tokens,
-		       COALESCE(NULLIF(m.cache_read_input_tokens, 0), m.cached_tokens), m.cache_creation_input_tokens
+		       COALESCE(NULLIF(m.cache_read_input_tokens, 0), m.cached_tokens), m.cache_creation_input_tokens, rb.billing_details
 		FROM request_quota q JOIN request_metrics m ON m.id = q.request_id
+		LEFT JOIN request_billing rb ON rb.request_id=q.request_id
 		WHERE q.`+column+` = ? AND q.observed_at > ? AND q.observed_at <= ?
 		ORDER BY q.observed_at, q.request_id LIMIT ?`, key, start, end, limit+1)
 	if err != nil {
@@ -62,7 +67,7 @@ func (s *Store) QuotaUsage(ctx context.Context, endpoint, credential string, sta
 			return nil, errors.New("额度区间请求数超过 10000，无法完整估计")
 		}
 		var r QuotaRequest
-		if err := rows.Scan(&r.At, &r.Model, &r.Success, &r.Prompt, &r.Completion, &r.CacheRead, &r.CacheWrite); err != nil {
+		if err := rows.Scan(&r.At, &r.Model, &r.Success, &r.Prompt, &r.Completion, &r.CacheRead, &r.CacheWrite, &r.Billing); err != nil {
 			return nil, err
 		}
 		requests = append(requests, r)

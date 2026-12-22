@@ -147,6 +147,11 @@ func (s *Store) AccessKeyUsage(params AccessKeyUsageParams) (*canonical.Value, e
 		}
 		dimensions.SetKey(dimension, grouped)
 	}
+	if prices := s.billingIndex(); len(prices) > 0 {
+		if err := s.attachAccessBilling(prices, dimensions.Lookup("upstream_model_id"), since, &untilStr, params.AccessKeyID); err != nil {
+			return nil, err
+		}
+	}
 
 	return canonical.NewObjectOf(
 		canonical.ObjectPair{Key: "count_semantics", Value: canonical.NewString(CountSemantics)},

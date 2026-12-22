@@ -61,6 +61,14 @@ func collectCPAUsage(ctx context.Context, client cpaManagementClient, store *met
 
 // 仅解析归属、时间与计费所需的白名单字段；尤其不要保存 api_key、source 和 response_headers。
 type cpaUsageEvent struct {
+	ResponseServiceTier string `json:"response_service_tier"`
+	UpstreamServiceTier string `json:"upstream_service_tier"`
+	ImageDetails        struct {
+		Resolution string `json:"resolution"`
+		ImageSize  string `json:"image_size"`
+		Size       string `json:"size"`
+	} `json:"image_details"`
+
 	Execution  string          `json:"execution_id"`
 	AuthIndex  string          `json:"auth_index"`
 	Timestamp  time.Time       `json:"timestamp"`
@@ -98,6 +106,10 @@ type cpaUsageBreakdown struct {
 }
 
 type cpaUsageTokens struct {
+	ImageInput  *int64 `json:"image_input_tokens"`
+	ImageOutput *int64 `json:"image_output_tokens"`
+	ImageCached *int64 `json:"cached_image_tokens"`
+
 	Input     *int64 `json:"input_tokens"`
 	Output    *int64 `json:"output_tokens"`
 	Read      *int64 `json:"cache_read_tokens"`
@@ -127,6 +139,17 @@ func (e cpaUsageEvent) execution(instance string) (metrics.CPAExecution, bool) {
 	}
 	r.Success = !*e.Failed
 	r.ImageRequest, r.ImageCount = e.imageOutput(r.Model, r.Success)
+	// token_breakdown 负责总量，tokens 负责互相重叠的模态维度。即使用量总数缺失，
+	// 已知的生成张数也有效。绝不能把 completion_tokens 或 prompt_media 当成输出图片。
+	b := metrics.BillingDetails{Images: r.ImageCount,
+		ServiceTier: firstNonEmpty(e.ResponseServiceTier, e.UpstreamServiceTier),
+		Resolution:  firstNonEmpty(e.ImageDetails.Resolution, e.ImageDetails.ImageSize, e.ImageDetails.Size)}
+	if e.Tokens != nil {
+		b.ImageInput = e.Tokens.ImageInput
+		b.ImageOutput = e.Tokens.ImageOutput
+		b.ImageCached = e.Tokens.ImageCached
+	}
+	r.Billing = b.Clean()
 	return metrics.CPAExecution{Execution: quotaSeriesID(instance, id), Account: quotaSeriesID(instance, account), QuotaRequest: r}, true
 }
 

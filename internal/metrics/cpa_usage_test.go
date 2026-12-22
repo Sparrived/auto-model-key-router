@@ -10,6 +10,7 @@ func TestCPAImageAccountingUpgrade(t *testing.T) {
 	ctx := t.Context()
 	at := nowBeijing().Unix()
 	if _, err := s.writeDB.Exec(`ALTER TABLE cpa_usage DROP COLUMN image_count;
+		ALTER TABLE cpa_usage DROP COLUMN billing_details;
 		ALTER TABLE cpa_usage DROP COLUMN image_request;
 		INSERT INTO cpa_usage VALUES ('i','old','a',?,'gpt-image',1,0,27,0,0,0)`, at-4); err != nil {
 		t.Fatal(err)
@@ -18,12 +19,14 @@ func TestCPAImageAccountingUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	zero, two, three := int64(0), int64(2), int64(3)
+	input, output, cached := int64(5), int64(9), int64(1)
 	var batch []CPAExecution
 	for i, count := range []*int64{nil, &zero, &two, &three} {
 		batch = append(batch, CPAExecution{Account: "a", Execution: string(rune('a' + i)), QuotaRequest: QuotaRequest{
 			At: at - 3 + int64(i), Model: "gpt-image", Success: true, ImageRequest: true, ImageCount: count,
 		}})
 	}
+	batch[2].Billing = BillingDetails{ImageInput: &input, ImageOutput: &output, ImageCached: &cached, ServiceTier: "priority"}
 	if n, err := s.RecordCPAUsage(ctx, "i", append(batch, batch[2])); err != nil || n != 4 {
 		t.Fatalf("重复执行不应重复计数: %d, %v", n, err)
 	}
@@ -34,6 +37,9 @@ func TestCPAImageAccountingUpgrade(t *testing.T) {
 	if err != nil || len(rows) != 5 || rows[0].Prompt != 27 || rows[0].ImageRequest || rows[0].ImageCount != nil ||
 		!rows[1].ImageRequest || rows[1].ImageCount != nil || rows[2].ImageCount == nil || *rows[2].ImageCount != 0 {
 		t.Fatalf("旧记录、未知张数与明确零张应当可区分: %+v %v", rows, err)
+	}
+	if d := rows[3].Billing; rows[0].Billing != (BillingDetails{}) || d.ImageInput == nil || *d.ImageInput != 5 || d.ImageOutput == nil || *d.ImageOutput != 9 || d.ImageCached == nil || *d.ImageCached != 1 || d.Images == nil || *d.Images != 2 || d.ServiceTier != "priority" {
+		t.Fatal("CPA 新增计价维度未保留或旧记录被污染")
 	}
 	totals, err := s.CPAUsageTotals(ctx, "i", at-5, at)
 	groups := totals["a"]

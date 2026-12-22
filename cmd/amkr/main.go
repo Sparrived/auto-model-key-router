@@ -67,7 +67,7 @@ const shutdownTimeout = 10 * time.Second
 // checkUpdateTimeout 对应 main.py:88 的 `check_latest_version(timeout=10.0)`。
 const checkUpdateTimeout = 10 * time.Second
 
-// pricingTimeout 是取回 models.dev 价格目录的上限。
+// pricingTimeout 是取回任一价格目录的上限。
 //
 // 比版本检查宽松得多：目录有 4.7 MB，实测冷取 4~35 秒（后者是首次 TLS 握手叠加
 // 4.7 MB 下载的极端情况）。它只作用于**后台**刷新循环，不在任何请求路径上，因此放宽
@@ -562,14 +562,15 @@ func serveForeground(configPath string, loaded *config.RouterConfig) int {
 	// 权限。服务以 SYSTEM 计划任务运行时，助手同样是 SYSTEM，因此 `schtasks` 查得到、
 	// 也 Run 得起来——CLI 路径（普通用户）才受"Access is denied"限制。
 	shutdownRequested := make(chan struct{})
+	priceFetch := pricing.HTTPFetcher(&http.Client{Timeout: pricingTimeout})
 	options := server.Options{
 		ConfigPath:  configPath,
 		Config:      loaded,
 		Version:     version,
 		WebUIAssets: amkr.WebUIAssets,
-		// 价格目录（models.dev）走真实网络：只有在这里显式选择，测试才不会被联网
-		// 影响（见 server.Options.PricingFetch）。
-		PricingFetch: pricing.HTTPFetcher(&http.Client{Timeout: pricingTimeout}),
+		// 两个目录只在真实启动入口启用，独立复验，复用 HTTP 连接池。
+		PricingFetch: priceFetch,
+		LiteLLMFetch: priceFetch,
 		// 自更新：StopOld=false（本进程就是被替换的服务，自己退出即可，见 Perform 的
 		// 说明），并把自己关停的能力交给它。
 		SelfUpdate: func(executable string) (selfupdate.Result, error) {

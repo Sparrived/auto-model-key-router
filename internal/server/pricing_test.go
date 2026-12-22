@@ -15,7 +15,7 @@ import (
 
 // endpointCatalog 是一份足以让 /ui/pricing.json 有内容的目录。
 const endpointCatalog = `{
-  "p": {"models": {
+  "openai": {"models": {
     "gpt-4o": {"cost": {"input": 2.5, "output": 10, "cache_read": 1.25}},
     "cheap": {"cost": {"input": 0, "output": 0}}
   }}
@@ -33,6 +33,10 @@ func stubPricingFetch(t *testing.T, bodies ...string) (pricing.Fetcher, *int) {
 		body := bodies[0]
 		if calls-1 < len(bodies) {
 			body = bodies[calls-1]
+		}
+		// 模型分类/元数据用例的虚拟供应商不提供原厂价，另给一条独立原厂报价用于等待目录就绪。
+		if !strings.Contains(body, `"openai"`) {
+			body = strings.Replace(body, "{", `{"openai":{"models":{"gpt-stub":{"cost":{"input":1,"output":2}}}},`, 1)
 		}
 		return pricing.FetchResult{Body: []byte(body), ETag: `W/"stub"`}, nil
 	}, &calls

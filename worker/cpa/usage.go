@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"io"
+	"regexp"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -15,6 +16,10 @@ import (
 
 // 永不序列化 SDK Record：其中有 APIKey、响应头、客户端地址、凭据来源等敏感数据。
 type usageEvent struct {
+	Tokens              *imageTokens  `json:"tokens,omitempty"`
+	ResponseServiceTier string        `json:"response_service_tier,omitempty"`
+	ImageDetails        *imageDetails `json:"image_details,omitempty"`
+
 	Execution  string               `json:"execution_id"`
 	AuthIndex  string               `json:"auth_index"`
 	Model      string               `json:"model"`
@@ -22,6 +27,44 @@ type usageEvent struct {
 	Failed     bool                 `json:"failed"`
 	ImageCount *int64               `json:"image_count,omitempty"`
 	Breakdown  usage.TokenBreakdown `json:"token_breakdown"`
+}
+
+// 与外部 CPA 的 tokenStats 同名，主程序用同一条解码路径；只发 SDK 明确提供的分类。
+type imageTokens struct {
+	Input  *int64 `json:"image_input_tokens,omitempty"`
+	Cached *int64 `json:"cached_image_tokens,omitempty"`
+	Output *int64 `json:"image_output_tokens,omitempty"`
+}
+
+type imageDetails struct {
+	Resolution string `json:"resolution"`
+}
+
+var resolutionPattern = regexp.MustCompile(`^(?:[1-9][0-9]{1,4}p|[1-9][0-9]?(?:\.[0-9])?k|[1-9][0-9]{1,4}x[1-9][0-9]{1,4})$`)
+
+func (e *usageEvent) attachDetails(r usage.Record) {
+	d := r.Detail
+	if d.ImageInputTokens != nil || d.CachedImageTokens != nil || d.ImageOutputTokens != nil {
+		e.Tokens = &imageTokens{Input: usage.CloneInt64Ptr(d.ImageInputTokens), Cached: usage.CloneInt64Ptr(d.CachedImageTokens), Output: usage.CloneInt64Ptr(d.ImageOutputTokens)}
+	}
+	// RequestedImageDetails、EffectiveServiceTier 是请求期望，不能当作实际输出或实际档位。
+	if d.ImageDetails != nil {
+		for _, raw := range []string{d.ImageDetails.Resolution, d.ImageDetails.ImageSize, d.ImageDetails.Size} {
+			v := strings.ToLower(strings.TrimSpace(raw))
+			if resolutionPattern.MatchString(v) {
+				e.ImageDetails = &imageDetails{Resolution: v}
+				break
+			}
+		}
+	}
+	for _, raw := range []string{r.ResponseServiceTier, d.ResponseServiceTier, d.UpstreamServiceTier} {
+		switch v := strings.ToLower(strings.TrimSpace(raw)); v {
+		case "default", "standard", "priority", "flex", "batch", "fast", "scale":
+			e.ResponseServiceTier = v
+			return
+		}
+	}
+	// SDK v8.1.35 将 xAI 视频的请求时长和实际时长都放在 AudioSeconds，无法区分，故不透传。
 }
 
 // 未携带 event 的帧是心跳。序号检测管道丢帧，累计 dropped 检测回调缓冲区溢出。
@@ -64,8 +107,9 @@ func (s *usageStream) HandleUsage(_ context.Context, r usage.Record) {
 	}
 	e := &usageEvent{Execution: id, AuthIndex: account, Model: r.Model, Timestamp: end.UTC(), Failed: r.Failed,
 		Breakdown: usage.EnsureTokenBreakdownForProvider(r.Detail, r.Provider, r.ExecutorType).TokenBreakdown}
+	e.attachDetails(r)
 	// SDK 的普通工具记录也可能用调用次数填充 ImageCount；仅接受没有该歧义的成功输出。
-	// 不转发请求参数、媒体总数（可能是视频）、尺寸、提示词或原始工具记录。
+	// 不转发请求参数、媒体总数（可能是视频）、提示词或原始工具记录。
 	tools := r.Detail.ToolUsageDetails
 	if count := r.Detail.ImageCount; !r.Failed && usage.GenerateEnabled(r.Generate) && count != nil && *count >= 0 && (tools == nil || tools.ImageGenerationCalls == nil) {
 		e.ImageCount = usage.CloneInt64Ptr(count)

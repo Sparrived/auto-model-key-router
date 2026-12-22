@@ -36,7 +36,7 @@ import (
 //
 // # 统计口径
 //
-// 取数只有一次 SQL：GROUP BY「分组列 + 桶 + status_code」，再在 Go 侧折成每组的总量
+// 有报价时上游模型视图逐笔选档，其余视图使用 GROUP BY「分组列 + 桶 + status_code」，再在 Go 侧折成每组的总量
 // （stats）与每组每桶的格子（series）。status_code 进分组键是为了让 stats 带出
 // status_codes 分布而不必再扫一遍（与 rollup.go 同一个技巧）。
 //
@@ -297,9 +297,15 @@ func (s *Store) UsageBreakdown(params UsageBreakdownParams) (*canonical.Value, e
 	var buckets []seriesBucket
 	totals := map[breakdownKey]*UsageStats{}
 	cells := map[breakdownCell]*UsageStats{}
+	var bills charges
 	if found {
 		buckets = seriesBuckets(firstEpoch, bucketSeconds, now)
-		if err := s.usageBreakdownScan(spec, params.Dimensions, firstEpoch, bucketSeconds, now, totals, cells); err != nil {
+		if prices := s.billingIndex(); groupBy == UsageBreakdownGroupByUpstreamModel && len(prices) > 0 {
+			bills = charges{}
+			if err := s.scanPricedBreakdown(prices, params.Dimensions, firstEpoch, bucketSeconds, now, totals, cells, bills); err != nil {
+				return nil, err
+			}
+		} else if err := s.usageBreakdownScan(spec, params.Dimensions, firstEpoch, bucketSeconds, now, totals, cells); err != nil {
 			return nil, err
 		}
 	}
@@ -337,6 +343,7 @@ func (s *Store) UsageBreakdown(params UsageBreakdownParams) (*canonical.Value, e
 				return cells[breakdownCell{Key: key, Epoch: epoch}]
 			})},
 		))
+		bills.attach(groups.Arr[len(groups.Arr)-1], key, buckets)
 	}
 
 	other := canonical.NewNull()
@@ -344,11 +351,21 @@ func (s *Store) UsageBreakdown(params UsageBreakdownParams) (*canonical.Value, e
 		// 被截掉的组并成一份：总量逐组折叠（status_codes 逐码相加），格子逐桶折叠。
 		var otherTotal *UsageStats
 		otherCells := map[int64]*UsageStats{}
+		var restBills charges
+		if bills != nil {
+			restBills = charges{}
+		}
 		for _, key := range rest {
 			otherTotal = absorbStats(otherTotal, totals[key])
 			for _, bucket := range buckets {
 				if cell := cells[breakdownCell{Key: key, Epoch: bucket.Epoch}]; cell != nil {
 					otherCells[bucket.Epoch] = absorbStats(otherCells[bucket.Epoch], cell)
+					if bills != nil {
+						dst := breakdownCell{Epoch: bucket.Epoch}
+						c := restBills[dst]
+						c.Add(bills[breakdownCell{Key: key, Epoch: bucket.Epoch}])
+						restBills[dst] = c
+					}
 				}
 			}
 		}
@@ -359,6 +376,7 @@ func (s *Store) UsageBreakdown(params UsageBreakdownParams) (*canonical.Value, e
 				return otherCells[epoch]
 			})},
 		)
+		restBills.attach(other, breakdownKey{}, buckets)
 	}
 
 	bucketValues := canonical.NewArray()

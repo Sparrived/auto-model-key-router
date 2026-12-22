@@ -1015,7 +1015,7 @@ func (h *Handler) recordUpstreamResponse(
 	}
 	h.recordMetric(context, key, MetricRecord{
 		StatusCode:   &status,
-		Usage:        h.extract(payload),
+		Usage:        billingUsage(h.extract(payload), payload, path),
 		EmptyOutput:  !failed && statusCode >= 200 && statusCode < 300 && isChatPath(path) && normalEmptyJSON(path, payload),
 		Retried:      retried,
 		Failed:       failed,

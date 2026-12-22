@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS cpa_usage (
     instance TEXT NOT NULL, execution TEXT NOT NULL, account TEXT NOT NULL,
     at INTEGER NOT NULL, model TEXT NOT NULL, success INTEGER NOT NULL, incomplete INTEGER NOT NULL,
     prompt INTEGER NOT NULL, completion INTEGER NOT NULL, cache_read INTEGER NOT NULL, cache_write INTEGER NOT NULL,
-    image_request INTEGER NOT NULL DEFAULT 0, image_count INTEGER CHECK(image_count >= 0),
+    image_request INTEGER NOT NULL DEFAULT 0, image_count INTEGER CHECK(image_count >= 0), billing_details TEXT,
     PRIMARY KEY(instance, execution)
 );
 CREATE INDEX IF NOT EXISTS idx_cpa_usage_account ON cpa_usage(account, at);
@@ -32,6 +32,7 @@ func (s *Store) initCPAUsage() error {
 	for _, column := range []struct{ name, definition string }{
 		{"image_request", "INTEGER NOT NULL DEFAULT 0"},
 		{"image_count", "INTEGER CHECK(image_count >= 0)"},
+		{"billing_details", "TEXT"},
 	} {
 		var exists bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('cpa_usage') WHERE name=?)`, column.name).Scan(&exists); err != nil {
@@ -69,8 +70,8 @@ func (s *Store) RecordCPAUsage(ctx context.Context, instance string, batch []CPA
 		return 0, tx.Commit()
 	}
 	stmt, err := tx.PrepareContext(ctx, `INSERT INTO cpa_usage
-		(instance, execution, account, at, model, success, incomplete, prompt, completion, cache_read, cache_write, image_request, image_count)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance,execution) DO NOTHING`)
+		(instance, execution, account, at, model, success, incomplete, prompt, completion, cache_read, cache_write, image_request, image_count,billing_details)
+		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(instance,execution) DO NOTHING`)
 	if err != nil {
 		return 0, err
 	}
@@ -80,8 +81,16 @@ func (s *Store) RecordCPAUsage(ctx context.Context, instance string, batch []CPA
 		if e.At < cutoff {
 			continue
 		}
+		billing := e.Billing
+		if e.Success && e.ImageCount != nil {
+			billing.Images = e.ImageCount
+		}
+		if !e.Success {
+			billing.Images = nil
+			billing.VideoSeconds = nil
+		}
 		result, err := stmt.ExecContext(ctx, instance, e.Execution, e.Account, e.At, e.Model, e.Success, e.Incomplete,
-			e.Prompt, e.Completion, e.CacheRead, e.CacheWrite, e.ImageRequest, e.ImageCount)
+			e.Prompt, e.Completion, e.CacheRead, e.CacheWrite, e.ImageRequest, e.ImageCount, billing.stored())
 		if err != nil {
 			return 0, err
 		}
@@ -100,7 +109,7 @@ func (s *Store) RecordCPAUsage(ctx context.Context, instance string, batch []CPA
 // CPAUsage 读取 (start,end]，失败与缺失用量的记录也必须交给校准器。
 func (s *Store) CPAUsage(ctx context.Context, account string, start, end int64) ([]QuotaRequest, error) {
 	const limit = 10000
-	rows, err := s.readDB.QueryContext(ctx, `SELECT at,model,success,incomplete,prompt,completion,cache_read,cache_write,image_request,image_count
+	rows, err := s.readDB.QueryContext(ctx, `SELECT at,model,success,incomplete,prompt,completion,cache_read,cache_write,image_request,image_count,billing_details
 		FROM cpa_usage WHERE account=? AND at>? AND at<=? AND at>=? ORDER BY at,rowid LIMIT ?`, account, start, end, nowBeijing().Add(-cpaRetention).Unix(), limit+1)
 	if err != nil {
 		return nil, err
@@ -112,8 +121,11 @@ func (s *Store) CPAUsage(ctx context.Context, account string, start, end int64) 
 			return nil, errors.New("CPA 额度区间执行数超过 10000，无法完整估计")
 		}
 		var r QuotaRequest
-		if err := rows.Scan(&r.At, &r.Model, &r.Success, &r.Incomplete, &r.Prompt, &r.Completion, &r.CacheRead, &r.CacheWrite, &r.ImageRequest, &r.ImageCount); err != nil {
+		if err := rows.Scan(&r.At, &r.Model, &r.Success, &r.Incomplete, &r.Prompt, &r.Completion, &r.CacheRead, &r.CacheWrite, &r.ImageRequest, &r.ImageCount, &r.Billing); err != nil {
 			return nil, err
+		}
+		if r.Success && r.Billing.Images == nil {
+			r.Billing.Images = r.ImageCount
 		}
 		out = append(out, r)
 	}

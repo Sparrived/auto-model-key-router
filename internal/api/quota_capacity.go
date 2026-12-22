@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Sparrived/auto-model-key-router/internal/metrics"
+	"github.com/Sparrived/auto-model-key-router/internal/pricing"
 )
 
 // 单账号可按端点归集；开启队列后只用该账号连续覆盖的执行记录。
@@ -135,14 +136,15 @@ func (c *quotaCapacity) reliable() bool {
 }
 
 type capacityUsage struct {
-	Requests   int64  `json:"requests,omitempty"`
-	Incomplete bool   `json:"incomplete,omitempty"`
-	Failed     bool   `json:"failed,omitempty"`
-	Model      string `json:"upstream_model_id"`
-	Prompt     int64  `json:"prompt_tokens"`
-	Completion int64  `json:"completion_tokens"`
-	CacheRead  int64  `json:"cache_read_input_tokens"`
-	CacheWrite int64  `json:"cache_creation_input_tokens"`
+	Billing    *pricing.Charge `json:"billing,omitempty"`
+	Requests   int64           `json:"requests,omitempty"`
+	Incomplete bool            `json:"incomplete,omitempty"`
+	Failed     bool            `json:"failed,omitempty"`
+	Model      string          `json:"upstream_model_id"`
+	Prompt     int64           `json:"prompt_tokens"`
+	Completion int64           `json:"completion_tokens"`
+	CacheRead  int64           `json:"cache_read_input_tokens"`
+	CacheWrite int64           `json:"cache_creation_input_tokens"`
 }
 
 func estimateCapacity(ctx context.Context, store *metrics.Store, scope quotaScope, samples []metrics.QuotaSample) *quotaCapacity {
@@ -234,6 +236,7 @@ func estimateCapacity(ctx context.Context, store *metrics.Store, scope quotaScop
 		rows = rows[sort.Search(len(rows), func(j int) bool { return rows[j].At > first.At }):]
 		break
 	}
+	store.PriceRequests(rows)
 	c := calibrateCapacity(segment, rows, drop)
 	c.Samples, c.Span, c.RequiredDrop = len(segment), info.Span, minDrop
 	if c.Status == "insufficient" {
@@ -285,6 +288,12 @@ func calibrateCapacity(segment []metrics.QuotaSample, rows []metrics.QuotaReques
 		u.Completion += r.Completion
 		u.CacheRead += r.CacheRead
 		u.CacheWrite += r.CacheWrite
+		if r.Billed != nil {
+			if u.Billing == nil {
+				u.Billing = &pricing.Charge{}
+			}
+			u.Billing.Add(*r.Billed)
+		}
 		tokens += r.Prompt + r.Completion
 	}
 	if len(rows) < 3 {

@@ -397,6 +397,7 @@ func (h *Handler) pumpUpstream(
 	deliveredTerminal := false
 	forward := func(event []byte) error {
 		outcome.observe(event)
+		lifecycle.observeTier(outcome.payload)
 		lifecycle.SetUsage(mergeUsage(lifecycle.Usage(), protocol.ExtractUsage(outcome.payload)))
 		if outcome.failure != nil {
 			// 原生错误事件只透传一次；转换流则由下面按入站协议发安全错误。
@@ -468,6 +469,7 @@ func (h *Handler) pumpUpstream(
 	}
 	if err == nil && inspectJSON {
 		payload := parseJSONOrNil(jsonBody)
+		lifecycle.observeTier(payload)
 		lifecycle.SetUsage(mergeUsage(lifecycle.Usage(), protocol.ExtractUsage(payload)))
 		switch {
 		case jsonTooLarge:

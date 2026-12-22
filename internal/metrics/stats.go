@@ -580,7 +580,7 @@ func seriesPointLimitExceeded(hours float64, bucketSeconds int64) bool {
 // 与 key_stats 的 recent_requests 不同，这里的 success/retried 会经过 bool()
 // 转成真正的布尔（JSON true/false），而后者原样返回整数。别把两处合并。
 //
-// 末尾七列来自四条旁挂表（workspace / client_addr / user_agent / stream / api_format /
+// 另有按需返回的 billing_details。七个固定字段来自四条旁挂表（workspace / client_addr / user_agent / stream / api_format /
 // reasoning_effort / access_key_id，见 store.go 的 RequestHistory 与 schema.go）：没有
 // 归属的行全是 NULL，渲染成 JSON null 而不是空串或 false——「这次请求没有形态记录」与
 // 「这次请求是非流式的」是两件事，读端必须分得开。
@@ -603,6 +603,7 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		stream                                              sql.NullInt64
 		apiFormat, reasoningEffort                          sql.NullString
 		accessKeyID                                         sql.NullString
+		billing                                             sql.NullString
 	)
 	if err := row.Scan(
 		&id, &createdAt, &callerType, &modelID, &requestedModelID,
@@ -613,7 +614,7 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		&emptyOutput,
 		&workspace, &clientAddr, &userAgent,
 		&stream, &apiFormat, &reasoningEffort,
-		&accessKeyID,
+		&accessKeyID, &billing,
 	); err != nil {
 		return nil, err
 	}
@@ -661,6 +662,13 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		canonical.ObjectPair{Key: "access_key_id", Value: nullableString(accessKeyID)},
 	)
 	markEmptyOutput(item, success.Int64, emptyOutput)
+	if billing.Valid {
+		details, err := canonical.ParseString(billing.String)
+		if err != nil {
+			return nil, err
+		}
+		item.SetKey("billing_details", details)
+	}
 	return item, nil
 }
 

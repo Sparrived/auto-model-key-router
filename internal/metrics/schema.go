@@ -228,6 +228,13 @@ const insertRequestShapeSQL = `
         INSERT OR REPLACE INTO request_shape (request_id, stream, api_format, reasoning_effort) VALUES (?, ?, ?, ?)
         `
 
+// 保持原有 request_metrics 的列顺序与索引契约。无需计价维度的请求不产生旁挂行。
+const createRequestBillingSQL = `
+CREATE TABLE IF NOT EXISTS request_billing (request_id INTEGER PRIMARY KEY, billing_details TEXT NOT NULL);
+CREATE TRIGGER IF NOT EXISTS delete_request_billing AFTER DELETE ON request_metrics BEGIN
+    DELETE FROM request_billing WHERE request_id = OLD.id;
+END;`
+
 // 仅记录已明确正常结束的空输出。旧行及普通请求不写标记，不改主表，也不按 Token 数回填。
 const createEmptyOutputSQL = `
 CREATE TABLE IF NOT EXISTS request_empty_output (request_id INTEGER PRIMARY KEY);

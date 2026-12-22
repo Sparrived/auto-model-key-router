@@ -1,30 +1,14 @@
-// Package pricing 维护 models.dev 目录的两份派生索引，供 WebUI 使用：
-//
-//   - **价格**（Build / Payload）：成本估算的唯一数据源；
-//   - **模型类型**（ModelKinds）：文本 / 图像 / 视频 / 语音 / 嵌入 / 重排的分类证据。
-//
-// 两份索引刻意由**同一次取回**构建：它们读的是同一份 4.7 MB 文档、共享同一个保鲜期
-// 与同一套失败语义（取回失败一律保留旧数据，见 recordFailure）。若各自维护一份取回
-// 循环，目录会被下载两遍，而两条路径的失败时机不同还会让"价格是新的、类型是旧的"
-// 这种状态凭空出现。
-//
-// 指标库只记录 **token 用量**，从不记录金额——参照实现也是如此（metrics.py 的表结构
-// 里没有任何价格列）。成本因此是**派生读数**：token 用量 × 目录单价，现算不落库。
-// 目录更新后历史成本会跟着变，这是刻意的：单价是外部事实，不是本项目的记账结果。
-//
-// 目录来自 https://models.dev/api.json（约 4.7 MB、7800+ 模型、220+ 供应商）。
-// 上游把**同一个模型 id 在多家供应商下重复列出**且价格不同，因此这里按「小写模型
-// id」去重并挑一条，挑选口径见 selectCheapest。
-//
-// 目录只缓存在内存里：不落盘、不进配置、不进指标库，进程重启即重新拉取。
+// Package pricing 维护只读价格快照。LiteLLM 优先、models.dev 补缺，仅接受原厂分组。
+// 供应商过滤不影响 models.dev 的类型及元数据索引。各来源有独立 ETag 和失败退避。
 package pricing
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,7 +20,8 @@ import (
 
 const (
 	// SourceURL 是 models.dev 的完整目录。
-	SourceURL = "https://models.dev/api.json"
+	SourceURL  = "https://models.dev/api.json"
+	LiteLLMURL = "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
 	// DocumentVersion 是 /ui/pricing.json 的载荷版本。前端据此判断能否解析，
 	// 字段形状有破坏性变化时 +1。
 	DocumentVersion = 1
@@ -46,7 +31,7 @@ const (
 	// ETag，条件请求命中时回 304，因此到期后是一次廉价的复验而不是重新下载
 	// 4.7 MB。
 	DefaultTTL = 6 * time.Hour
-	// DefaultRetry 是取回失败后的重试间隔。失败时不丢弃已有目录（见 recordFailure），
+	// DefaultRetry 是取回失败后的重试间隔。失败时不丢弃已有目录，
 	// 这个间隔只用来避免每次读都重试。
 	DefaultRetry = 5 * time.Minute
 	// DefaultTimeout 是单次取回的整体超时。
@@ -66,10 +51,77 @@ const (
 // 缓存价用指针：缺失与「0 元」是两回事——缺失时计费要回退到输入价（否则缓存读会被
 // 算成免费，凭空压低成本），而真正的 0 表示上游明确免费。
 type Entry struct {
-	Input      float64
-	Output     float64
-	CacheRead  *float64
-	CacheWrite *float64
+	Input          float64            `json:"input"`
+	Output         float64            `json:"output"`
+	CacheRead      *float64           `json:"cache_read,omitempty"`
+	CacheWrite     *float64           `json:"cache_write,omitempty"`
+	Vendor         string             `json:"vendor"`
+	Source         string             `json:"source"`
+	SourceURL      string             `json:"source_url,omitempty"`
+	Tiers          []Tier             `json:"tiers,omitempty"`
+	ImageInput     *float64           `json:"image_input,omitempty"`
+	ImageCacheRead *float64           `json:"image_cache_read,omitempty"`
+	ImageOutput    *float64           `json:"image_output,omitempty"`
+	PerImage       *float64           `json:"per_image,omitempty"`
+	PerInputImage  *float64           `json:"per_input_image,omitempty"`
+	VideoSeconds   map[string]float64 `json:"video_seconds,omitempty"`
+	OffPeak        *Tier              `json:"off_peak,omitempty"`
+	Priority       *Tier              `json:"priority,omitempty"`
+	Batch          *Tier              `json:"batch,omitempty"`
+}
+
+// Tier 以一次请求的完整输入量选档。无阈值的服务档或时段价格不设置 Above。
+type Tier struct {
+	Above          int64        `json:"above,omitempty"`
+	Inclusive      bool         `json:"inclusive,omitempty"`
+	Input          float64      `json:"input"`
+	Output         float64      `json:"output"`
+	CacheRead      *float64     `json:"cache_read,omitempty"`
+	CacheWrite     *float64     `json:"cache_write,omitempty"`
+	ImageInput     *float64     `json:"image_input,omitempty"`
+	ImageCacheRead *float64     `json:"image_cache_read,omitempty"`
+	ImageOutput    *float64     `json:"image_output,omitempty"`
+	Tiers          []Tier       `json:"tiers,omitempty"`
+	Windows        []TimeWindow `json:"windows,omitempty"`
+}
+
+// TimeWindow 使用 UTC，星期一至日为 1..7，分钟区间左闭右开，午夜终点为 1440。
+type TimeWindow struct {
+	Weekdays    []int `json:"weekdays"`
+	StartMinute int   `json:"start_minute"`
+	EndMinute   int   `json:"end_minute"`
+}
+
+// Index 为只读价格快照，不能修改其映射、切片或指针指向的值。
+type Index map[string]Entry
+
+func (c *Catalog) Index() Index {
+	if c == nil {
+		return nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.snap == nil {
+		return nil
+	}
+	return c.snap.index
+}
+
+func (i Index) Lookup(id string) (Entry, bool) {
+	id = strings.ToLower(strings.TrimSpace(id))
+	id = strings.TrimPrefix(id, "cn:")
+	prefix, model, qualified := strings.Cut(id, "/")
+	if qualified {
+		id = model
+	}
+	entry, ok := i[id]
+	if !ok && (id == "deepseek-v4.1-flash" || id == "deepseek-v4.1-flash-1214") {
+		entry, ok = i["deepseek-flash"]
+	}
+	if !ok || qualified && (entry.Vendor == "" || vendorName(prefix) != entry.Vendor) {
+		return Entry{}, false
+	}
+	return entry, true
 }
 
 // FetchResult 是一次取回的结果。
@@ -123,9 +175,13 @@ func HTTPFetcher(client *http.Client) Fetcher {
 		if response.StatusCode < 200 || response.StatusCode >= 300 {
 			return FetchResult{}, &HTTPStatusError{StatusCode: response.StatusCode, URL: url}
 		}
-		body, err := io.ReadAll(response.Body)
+		const maxCatalogBytes = 32 << 20
+		body, err := io.ReadAll(io.LimitReader(response.Body, maxCatalogBytes+1))
 		if err != nil {
 			return FetchResult{}, err
+		}
+		if len(body) > maxCatalogBytes {
+			return FetchResult{}, errors.New("pricing: 目录超过 32 MiB")
 		}
 		return FetchResult{ETag: response.Header.Get("ETag"), Body: body}, nil
 	}
@@ -145,33 +201,28 @@ func (e *HTTPStatusError) Error() string {
 // Build 把 models.dev 的原始目录编译成价格索引，键是**小写模型 id**。
 //
 // 导出是为了让测试直接喂固定目录，不必联网。
-func Build(parsed *canonical.Value) map[string]Entry {
-	index := make(map[string]Entry)
+func Build(parsed *canonical.Value) Index {
+	index := make(Index)
 	if !parsed.IsObject() {
 		return index
 	}
-	// 顶层是 {供应商 id: {models: {模型 id: {...}}}}。按 canonical 的插入顺序遍历，
-	// 因此同分时保留上游先出现的那条，结果可复现。
 	for _, providerID := range parsed.Obj.Keys() {
-		provider, ok := parsed.Obj.Get(providerID)
-		if !ok {
-			continue
-		}
-		models, ok := provider.LookupOK("models")
-		if !ok || !models.IsObject() {
+		provider := parsed.Lookup(providerID)
+		models := provider.Lookup("models")
+		if !models.IsObject() || !matchesID(provider, providerID) {
 			continue
 		}
 		for _, modelID := range models.Obj.Keys() {
-			model, ok := models.Obj.Get(modelID)
+			model := models.Lookup(modelID)
+			key, vendor, ok := origin(providerID, modelID)
+			if !ok || !matchesID(model, modelID) {
+				continue
+			}
+			entry, ok := modelsDevRate(vendor, key, model)
 			if !ok {
 				continue
 			}
-			entry, ok := costOf(model)
-			if !ok {
-				continue
-			}
-			key := strings.ToLower(modelID)
-			if current, seen := index[key]; !seen || selectCheapest(entry, current) {
+			if _, seen := index[key]; !seen || vendor == providerID {
 				index[key] = entry
 			}
 		}
@@ -179,65 +230,23 @@ func Build(parsed *canonical.Value) map[string]Entry {
 	return index
 }
 
-// costOf 取一个模型的价格；没有可用的 input/output 时报告 false。
-//
-// cost 为 null、缺字段、字段不是数字（models.dev 里确有 null）时一律跳过：宁可不给
-// 报价，也不要拿 0 冒充。
-func costOf(model *canonical.Value) (Entry, bool) {
-	cost, ok := model.LookupOK("cost")
-	if !ok || !cost.IsObject() {
-		return Entry{}, false
-	}
-	input, ok := numberOf(cost, "input")
-	if !ok {
-		return Entry{}, false
-	}
-	output, ok := numberOf(cost, "output")
-	if !ok {
-		return Entry{}, false
-	}
-	entry := Entry{Input: input, Output: output}
-	if value, ok := numberOf(cost, "cache_read"); ok {
-		entry.CacheRead = &value
-	}
-	if value, ok := numberOf(cost, "cache_write"); ok {
-		entry.CacheWrite = &value
-	}
-	return entry, true
-}
-
-// numberOf 取一个数字字段。
-func numberOf(object *canonical.Value, key string) (float64, bool) {
-	value, ok := object.LookupOK(key)
-	if !ok || !value.IsNumber() {
-		return 0, false
-	}
-	return value.AsFloat()
-}
-
-// selectCheapest 报告 candidate 是否应当取代 current（用户确认的口径：歧义时取最便宜的）。
-//
-// **先排除"标 0 元"的挂名条目，再比价格。** 这不是优化，是正确性：models.dev 里有
-// 一批供应商把模型白挂在目录里（input/output 都是 0），天真的"取最小和"会让
-// claude-sonnet-4-6、qwen3-max、glm-4.6 等 465 个模型全部算成 $0，成本页会显示一张
-// 全零的假账。只有当**所有**供应商都报 0 时才承认它免费（多为 :free 变体、TTS 与
-// 图像模型，实测 303 个）。
-func selectCheapest(candidate, current Entry) bool {
-	candidatePriced := candidate.Input > 0 || candidate.Output > 0
-	currentPriced := current.Input > 0 || current.Output > 0
-	if candidatePriced != currentPriced {
-		return candidatePriced
-	}
-	return candidate.Input+candidate.Output < current.Input+current.Output
-}
-
 // snapshot 是一次成功取回后的只读状态。
 type snapshot struct {
-	index     map[string]Entry
+	index     Index
 	kinds     modelkind.Catalog
 	metadata  *MetadataSnapshot
 	updatedAt time.Time
 	payload   []byte
+}
+
+type catalogSource struct {
+	url       string
+	fetch     Fetcher
+	etag      string
+	index     Index
+	nextAt    time.Time
+	updatedAt time.Time
+	err       error
 }
 
 // Catalog 持有内存中的价格目录，并按需在后台刷新。
@@ -245,29 +254,29 @@ type snapshot struct {
 // 并发安全。刷新**永远不在请求路径上**：Payload 只读当前快照并（必要时）踢一个
 // 后台 goroutine，因此首个请求拿不到数据时得到的是"不可用"，而不是几十秒的等待。
 type Catalog struct {
-	fetch   Fetcher
-	ttl     time.Duration
-	retry   time.Duration
-	timeout time.Duration
-	now     func() time.Time
+	models, lite catalogSource
+	refreshMu    sync.Mutex
+	ttl          time.Duration
+	retry        time.Duration
+	timeout      time.Duration
+	now          func() time.Time
 
 	mu      sync.Mutex
 	snap    *snapshot
-	etag    string
 	nextAt  time.Time
 	loading bool
 }
 
-// New 构造目录。fetch 为 nil 时用真实的 HTTP 实现。
-//
-// **生产路径不会传 nil**（server.Options.PricingFetch 的 nil 表示完全不出网，见
-// internal/server/pricing.go）；这里的兜底只是为了让本包独立可用。
+// New 保留原有 models.dev 单源注入入口；nil 不发网络请求。
 func New(fetch Fetcher) *Catalog {
-	if fetch == nil {
-		fetch = HTTPFetcher(nil)
-	}
+	return NewDual(fetch, nil)
+}
+
+// NewDual 分别注入两份目录；同名模型只取 LiteLLM 的完整条目，不混拼不同来源的字段。
+func NewDual(models, lite Fetcher) *Catalog {
 	return &Catalog{
-		fetch:   fetch,
+		models:  catalogSource{url: SourceURL, fetch: models},
+		lite:    catalogSource{url: LiteLLMURL, fetch: lite},
 		ttl:     DefaultTTL,
 		retry:   DefaultRetry,
 		timeout: DefaultTimeout,
@@ -364,7 +373,7 @@ func (c *Catalog) refreshOnce(ctx context.Context) error {
 		c.loading = false
 		c.mu.Unlock()
 	}()
-	return c.Refresh(ctx)
+	return c.refresh(ctx, false)
 }
 
 // Refresh 同步取回并按需重建目录。测试直接调它；生产路径由 Payload 在后台调用。
@@ -372,148 +381,126 @@ func (c *Catalog) refreshOnce(ctx context.Context) error {
 // 任何失败都**不丢弃已有目录**：宁可让界面显示"X 分钟前的价格 + 更新失败"，也不要
 // 让成本读数悄悄变成 0 或消失。
 func (c *Catalog) Refresh(ctx context.Context) error {
-	c.mu.Lock()
-	etag := c.etag
-	hasSnapshot := c.snap != nil
-	c.mu.Unlock()
+	return c.refresh(ctx, true)
+}
 
-	result, err := c.fetch(SourceURL, etag, c.timeout)
-	if err != nil {
-		c.recordFailure(err)
+// 慢源不阻塞另一来源发布。只替换对应来源，不在已发布的只读映射上修改。
+func (c *Catalog) refresh(ctx context.Context, force bool) error {
+	c.refreshMu.Lock()
+	defer c.refreshMu.Unlock()
+	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if result.NotModified {
-		if !hasSnapshot {
-			// 只在有条件缓存时才会带 If-None-Match，走到这里说明上游行为异常。
-			err := errors.New("pricing: 收到 304 但本地没有目录")
-			c.recordFailure(err)
-			return err
+	type result struct {
+		source *catalogSource
+		data   FetchResult
+		err    error
+	}
+	sources := []*catalogSource{&c.models, &c.lite}
+	results := make(chan result, len(sources))
+	pending := 0
+	for _, src := range sources {
+		if src.fetch == nil || (!force && c.now().Before(src.nextAt)) {
+			continue
 		}
-		// 目录未变：只把保鲜期往后推，不重建载荷（updated_at 含义是"上次真正取到
-		// 新数据的时间"，不该被 304 刷新）。
+		pending++
+		go func() { data, err := src.fetch(src.url, src.etag, c.timeout); results <- result{src, data, err} }()
+	}
+	if c.models.fetch == nil && c.lite.fetch == nil {
+		return errors.New("pricing: 未配置价格来源")
+	}
+	if pending == 0 {
+		return nil
+	}
+	for range pending {
+		r := <-results
+		src := r.source
 		c.mu.Lock()
-		previous := c.snap
+		var next snapshot
+		if c.snap != nil {
+			next = *c.snap
+		}
 		c.mu.Unlock()
-		payload := render(previous.index, previous.updatedAt, "")
+		src.err = r.err
+		if src.err == nil {
+			src.err = src.accept(r.data, &next, c.now())
+		}
+		src.nextAt = c.now().Add(c.ttl)
+		if src.err != nil {
+			src.nextAt = c.now().Add(c.retry)
+		}
+		next.index = make(Index, len(c.models.index)+len(c.lite.index))
+		maps.Copy(next.index, c.models.index)
+		maps.Copy(next.index, c.lite.index)
+		next.updatedAt = c.models.updatedAt
+		if c.lite.updatedAt.After(next.updatedAt) {
+			next.updatedAt = c.lite.updatedAt
+		}
+		if len(next.index) > 0 {
+			source := SourceURL
+			if len(c.lite.index) > 0 {
+				source = LiteLLMURL
+			}
+			next.payload = render(next.index, source, next.updatedAt, errors.Join(c.models.err, c.lite.err))
+		}
 		c.mu.Lock()
-		c.nextAt = c.now().Add(c.ttl)
-		if c.snap == previous {
-			c.snap = &snapshot{
-				index: previous.index, kinds: previous.kinds, metadata: previous.metadata,
-				updatedAt: previous.updatedAt, payload: payload,
+		c.snap = &next
+		c.nextAt = src.nextAt
+		for _, s := range sources {
+			if s.fetch != nil && s.nextAt.Before(c.nextAt) {
+				c.nextAt = s.nextAt
 			}
 		}
 		c.mu.Unlock()
+	}
+	return errors.Join(c.models.err, c.lite.err)
+}
+
+func (s *catalogSource) accept(result FetchResult, next *snapshot, now time.Time) error {
+	if result.NotModified {
+		if s.index == nil {
+			return errors.New("pricing: 收到 304 但本地没有该来源目录")
+		}
 		return nil
 	}
-
 	parsed, err := canonical.Parse(result.Body)
 	if err != nil {
-		c.recordFailure(err)
 		return err
 	}
-	index := Build(parsed)
+	var index Index
+	if s.url == LiteLLMURL {
+		index = BuildLiteLLM(parsed)
+	} else {
+		index = Build(parsed)
+		// 即使原厂价格为空，也可保留首次获取的分类证据，失败不更换已有目录。
+		meta := buildMetadata(parsed)
+		if len(meta.entries) > 0 && (len(index) > 0 || next.metadata == nil) {
+			next.metadata = meta
+			next.kinds = modelkind.BuildCatalog(parsed)
+		}
+	}
 	if len(index) == 0 {
-		// 上游返回了结构不对的东西（例如 Cloudflare 的 SPA 兜底页）。当作失败，
-		// 保留旧目录。
-		err := errors.New("pricing: 目录里没有任何带价格的模型")
-		c.recordFailure(err)
-		return err
+		return errors.New("pricing: 目录里没有可用的原厂价格")
 	}
-
-	kinds := modelkind.BuildCatalog(parsed)
-	metadata := buildMetadata(parsed)
-	now := c.now()
-	payload := render(index, now, "")
-	c.mu.Lock()
-	c.etag = result.ETag
-	c.snap = &snapshot{
-		index:     index,
-		kinds:     kinds,
-		metadata:  metadata,
-		updatedAt: now,
-		payload:   payload,
-	}
-	c.nextAt = now.Add(c.ttl)
-	c.mu.Unlock()
+	s.index, s.etag, s.updatedAt = index, result.ETag, now
 	return nil
 }
 
-// recordFailure 安排下次重试，并把错误挂进载荷（保留旧价格）。
-func (c *Catalog) recordFailure(err error) {
-	now := c.now()
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	c.nextAt = now.Add(c.retry)
-	if c.snap == nil {
-		return
+// encoding/json 对 map 键排序，使同一份快照的 ETag 可复现。
+func render(index Index, source string, updatedAt time.Time, lastErr error) []byte {
+	var message *string
+	if lastErr != nil {
+		text := lastErr.Error()
+		message = &text
 	}
-	// 保留旧价格，只在载荷里挂上错误说明，让界面能表达"这是旧数据"。
-	c.snap = &snapshot{
-		index:     c.snap.index,
-		kinds:     c.snap.kinds,
-		metadata:  c.snap.metadata,
-		updatedAt: c.snap.updatedAt,
-		payload:   render(c.snap.index, c.snap.updatedAt, err.Error()),
-	}
-}
-
-// render 把索引序列化成 /ui/pricing.json 的载荷。
-//
-// 键按码点排序：目录有 3000+ 项，输出必须可复现（否则 ETag/调试对比都无意义）。
-func render(index map[string]Entry, updatedAt time.Time, lastErr string) []byte {
-	keys := make([]string, 0, len(index))
-	for key := range index {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-
-	models := canonical.NewObject()
-	for _, key := range keys {
-		entry := index[key]
-		pairs := []canonical.ObjectPair{
-			{Key: "input", Value: canonical.NewFloat(entry.Input)},
-			{Key: "output", Value: canonical.NewFloat(entry.Output)},
-		}
-		// 缓存价缺失时**不补 0**：前端据此回退到输入价。
-		if entry.CacheRead != nil {
-			pairs = append(pairs, canonical.ObjectPair{
-				Key: "cache_read", Value: canonical.NewFloat(*entry.CacheRead),
-			})
-		}
-		if entry.CacheWrite != nil {
-			pairs = append(pairs, canonical.ObjectPair{
-				Key: "cache_write", Value: canonical.NewFloat(*entry.CacheWrite),
-			})
-		}
-		models.SetKey(key, canonical.NewObjectOf(pairs...))
-	}
-
-	document := canonical.NewObjectOf(
-		canonical.ObjectPair{Key: "version", Value: canonical.NewIntValue(DocumentVersion)},
-		canonical.ObjectPair{Key: "source", Value: canonical.NewString(SourceURL)},
-		canonical.ObjectPair{Key: "updated_at", Value: timestampValue(updatedAt)},
-		// 非 null 表示这份价格是旧的（最近一次刷新失败），界面应当同时显示价格与告警。
-		canonical.ObjectPair{Key: "error", Value: errorValue(lastErr)},
-		canonical.ObjectPair{Key: "models", Value: models},
-	)
-	return []byte(canonical.DumpsOrdered(document))
-}
-
-// timestampValue 渲染 RFC3339（UTC）；零值渲染成 null。
-func timestampValue(at time.Time) *canonical.Value {
-	if at.IsZero() {
-		return canonical.NewNull()
-	}
-	return canonical.NewString(at.UTC().Format(time.RFC3339))
-}
-
-// errorValue 把空串渲染成 null。
-func errorValue(message string) *canonical.Value {
-	if message == "" {
-		return canonical.NewNull()
-	}
-	return canonical.NewString(message)
+	payload, _ := json.Marshal(struct {
+		Version   int     `json:"version"`
+		Source    string  `json:"source"`
+		UpdatedAt string  `json:"updated_at"`
+		Error     *string `json:"error"`
+		Models    Index   `json:"models"`
+	}{DocumentVersion, source, updatedAt.UTC().Format(time.RFC3339), message, index})
+	return payload
 }
 
 // Start 起一个后台循环按 TTL 定期刷新目录，并立刻做一次预热取回。
@@ -526,6 +513,9 @@ func errorValue(message string) *canonical.Value {
 //
 // 预热与复验都用 Refresh，因此失败不会清空已有目录；预热失败仅仅是首次请求回 503。
 func (c *Catalog) Start() (stop func()) {
+	if c.models.fetch == nil && c.lite.fetch == nil {
+		return func() {}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 
@@ -533,7 +523,7 @@ func (c *Catalog) Start() (stop func()) {
 		defer close(done)
 		// 预热：失败不致命，界面会显示"无定价"，下一轮 TTL 后再试。
 		_ = c.refreshOnce(ctx)
-		ticker := time.NewTicker(c.ttl)
+		ticker := time.NewTicker(min(c.retry, c.ttl))
 		defer ticker.Stop()
 		for {
 			select {

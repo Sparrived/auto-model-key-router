@@ -48,6 +48,7 @@ type streamLifecycle struct {
 	byteCount    int
 	firstTokenMS int64
 	usage        *canonical.Value
+	serviceTier  string
 	finishOnce   sync.Once
 	emptyOutput  bool // 转发协程在最终收尾前设置，写失败时不标成功静默。
 }
@@ -71,6 +72,18 @@ func (l *streamLifecycle) SetUsage(usage *canonical.Value) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.usage = usage
+}
+
+func (l *streamLifecycle) observeTier(payload *canonical.Value) {
+	tier := payload.Lookup("service_tier")
+	if !tier.IsString() {
+		tier = payload.Lookup("response").Lookup("service_tier")
+	}
+	if tier.IsString() {
+		l.mu.Lock()
+		l.serviceTier = tier.Str
+		l.mu.Unlock()
+	}
 }
 
 // Usage 返回已累积的 usage。
@@ -142,6 +155,10 @@ func (l *streamLifecycle) Finish(failed bool, responseBody io.Closer, neutralHea
 	l.finishOnce.Do(func() {
 		l.mu.Lock()
 		usage := l.usage
+		if l.serviceTier != "" && usage.IsObject() {
+			usage = usage.Clone()
+			usage.SetKey("billing_details", canonical.NewObjectOf(canonical.ObjectPair{Key: "service_tier", Value: canonical.NewString(l.serviceTier)}))
+		}
 		firstTokenMS := l.firstTokenMS
 		l.mu.Unlock()
 

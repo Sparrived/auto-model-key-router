@@ -3,10 +3,8 @@ package server
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"net/http"
 	"strconv"
-	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/pricing"
 )
@@ -29,11 +27,11 @@ const pricingPath = "/pricing.json"
 // 有 ETag 兜底，复验命中时只是一个 304，不会重复传 230 KB。
 const pricingCacheControl = "public, must-revalidate, max-age=0"
 
-// handlePricing 提供 models.dev 价格目录（供 WebUI 估算成本）。
+// handlePricing 提供原厂价格目录（供 WebUI 估算成本）。
 //
 // 三条语义：
 //
-//   - **不鉴权**。内容是 models.dev 的公开数据，没有任何本机凭据；WebUI 的静态资源
+//   - **不鉴权**。内容是公开的原厂价格数据，没有任何本机凭据；WebUI 的静态资源
 //     本身也是公开的，价格目录跟着它走才一致。
 //   - **目录不可用时回 503**，而不是 200 + 空目录。前端据此区分"还在取"与"确实没有
 //     定价"，从而显示"—"而不是把成本算成 $0。
@@ -78,14 +76,6 @@ func (a *App) handlePricing(w http.ResponseWriter, r *http.Request) {
 //
 // 这里刻意不给 nil 配真实的 HTTP 实现：构造 App 的测试有几十处，任何一处漏配都会让
 // 测试进程去打 models.dev。缺失目录时 /ui/pricing.json 回 503，前端显示"无定价"。
-func newPricingCatalog(fetch pricing.Fetcher) *pricing.Catalog {
-	if fetch == nil {
-		fetch = func(url, etag string, timeout time.Duration) (pricing.FetchResult, error) {
-			return pricing.FetchResult{}, errPricingDisabled
-		}
-	}
-	return pricing.New(fetch)
+func newPricingCatalog(models, lite pricing.Fetcher) *pricing.Catalog {
+	return pricing.NewDual(models, lite)
 }
-
-// errPricingDisabled 表示装配时没有注入价格目录的取回实现。
-var errPricingDisabled = errors.New("pricing: 未配置价格目录来源（Options.PricingFetch 为 nil）")

@@ -26,19 +26,27 @@ const catalogFixture = `{
       "null-cost": {"id": "null-cost", "cost": null}
     }
   },
-  "real-provider": {
-    "id": "real-provider",
+  "anthropic": {
+    "id": "anthropic",
     "models": {
-      "claude-sonnet-4-6": {"id": "claude-sonnet-4-6", "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75}},
+      "claude-sonnet-4-6": {"id": "claude-sonnet-4-6", "cost": {"input": 3, "output": 15, "cache_read": 0.3, "cache_write": 3.75}}
+    }
+  },
+  "openai": {
+    "id": "openai",
+    "models": {
+      "GPT-MiXeD-CaSe": {"cost": {"input": 1, "output": 2}},
+      "gpt-missing": {"cost": null},
+      "gpt-absent": {},
       "gpt-4o": {"id": "gpt-4o", "cost": {"input": 2.5, "output": 10}},
       "gpt-4o-mini": {"id": "gpt-4o-mini", "cost": {"input": 0.15, "output": 0.6}}
     }
   },
-  "expensive-provider": {
-    "id": "expensive-provider",
+  "azure": {
+    "id": "azure",
     "models": {
-      "claude-sonnet-4-6": {"id": "claude-sonnet-4-6", "cost": {"input": 3.75, "output": 18.75}},
-      "MiXeD-CaSe": {"id": "MiXeD-CaSe", "cost": {"input": 1, "output": 2}}
+      "gpt-4o": {"cost": {"input": 0.01, "output": 0.01}},
+      "gpt-unlisted": {"cost": {"input": 1, "output": 2}}
     }
   },
   "broken-provider": {"id": "broken-provider"},
@@ -79,12 +87,9 @@ func TestBuildSkipsZeroPriceListings(t *testing.T) {
 	}
 }
 
-// TestBuildAcceptsGenuinelyFreeModel 断言"所有供应商都报 0"时仍然承认它免费。
-//
-// 这是上一条的另一半：排除 0 元条目的依据是"存在有价条目"，而不是"0 元一律不要"。
-// 真实的 :free 变体与 TTS/图像模型就是全 0，把它们丢掉会让界面显示"无定价"。
+// 原厂明确给出的免费价格与缺价是两回事。
 func TestBuildAcceptsGenuinelyFreeModel(t *testing.T) {
-	parsed, err := canonical.ParseString(`{"p": {"models": {"gpt-4o": {"cost": {"input": 0, "output": 0}}}}}`)
+	parsed, err := canonical.ParseString(`{"openai": {"models": {"gpt-4o": {"cost": {"input": 0, "output": 0}}}}}`)
 	if err != nil {
 		t.Fatalf("解析失败: %v", err)
 	}
@@ -97,11 +102,13 @@ func TestBuildAcceptsGenuinelyFreeModel(t *testing.T) {
 	}
 }
 
-// TestBuildPicksCheapestAmongPriced 断言有价条目之间取最便宜的（用户确认的口径）。
-func TestBuildPicksCheapestAmongPriced(t *testing.T) {
+func TestBuildRejectsResellerPrices(t *testing.T) {
 	index := buildFixture(t)
-	if entry := index["gpt-4o"]; entry.Input != 2.5 || entry.Output != 10 {
-		t.Errorf("gpt-4o = %v/%v，期望 2.5/10（real 比 free 的 0 元条目更可信）",
+	if _, ok := index["gpt-unlisted"]; ok {
+		t.Fatal("原厂缺价时不能使用转售价格")
+	}
+	if entry := index["gpt-4o"]; entry.Input != 2.5 || entry.Output != 10 || entry.Vendor != "openai" {
+		t.Errorf("gpt-4o = %v/%v，期望 2.5/10（不能被转售低价覆盖）",
 			entry.Input, entry.Output)
 	}
 }
@@ -110,14 +117,14 @@ func TestBuildPicksCheapestAmongPriced(t *testing.T) {
 // 匹配必须大小写不敏感。
 func TestBuildLowercasesKeys(t *testing.T) {
 	index := buildFixture(t)
-	entry, ok := index["mixed-case"]
+	entry, ok := index["gpt-mixed-case"]
 	if !ok {
 		t.Fatal("索引键应当是小写 mixed-case")
 	}
 	if entry.Input != 1 || entry.Output != 2 {
 		t.Errorf("mixed-case = %v/%v，期望 1/2", entry.Input, entry.Output)
 	}
-	if _, exists := index["MiXeD-CaSe"]; exists {
+	if _, exists := index["GPT-MiXeD-CaSe"]; exists {
 		t.Error("索引里不应保留原始大小写的键")
 	}
 }
@@ -125,7 +132,7 @@ func TestBuildLowercasesKeys(t *testing.T) {
 // TestBuildSkipsMissingCost 断言缺 cost / cost 为 null 的模型被跳过而不是记成 0。
 func TestBuildSkipsMissingCost(t *testing.T) {
 	index := buildFixture(t)
-	for _, key := range []string{"no-cost", "null-cost"} {
+	for _, key := range []string{"gpt-missing", "gpt-absent"} {
 		if _, ok := index[key]; ok {
 			t.Errorf("%s 没有可用价格，不应进索引", key)
 		}
@@ -155,37 +162,6 @@ func TestBuildRejectsNonObject(t *testing.T) {
 	}
 	if index := Build(parsed); len(index) != 0 {
 		t.Errorf("非对象顶层应当得到空索引，实得 %d 项", len(index))
-	}
-}
-
-// TestSelectCheapestOrdering 直接钉住比对规则的每一档。
-func TestSelectCheapestOrdering(t *testing.T) {
-	zero := Entry{Input: 0, Output: 0}
-	cheap := Entry{Input: 1, Output: 2}
-	pricey := Entry{Input: 5, Output: 5}
-
-	cases := []struct {
-		name      string
-		candidate Entry
-		current   Entry
-		want      bool
-	}{
-		{"有价取代免费", cheap, zero, true},
-		{"免费不取代有价", zero, cheap, false},
-		{"低价取代高价", cheap, pricey, true},
-		{"高价不取代低价", pricey, cheap, false},
-		{"等价不取代", cheap, cheap, false},
-		{"零价之间取更小（都为 0 时同分）", zero, zero, false},
-		{"只有 output 有价也算有价", Entry{Input: 0, Output: 1}, zero, true},
-		{"只有 input 有价也算有价", Entry{Input: 1, Output: 0}, zero, true},
-	}
-	for _, testCase := range cases {
-		t.Run(testCase.name, func(t *testing.T) {
-			if got := selectCheapest(testCase.candidate, testCase.current); got != testCase.want {
-				t.Errorf("selectCheapest(%+v, %+v) = %v，期望 %v",
-					testCase.candidate, testCase.current, got, testCase.want)
-			}
-		})
 	}
 }
 
@@ -606,6 +582,7 @@ func TestPayloadTriggersBackgroundRefreshOnce(t *testing.T) {
 // kindFixture 是一份同时带价格与 modalities 的目录（价格是必需的：没有价格条目的
 // 目录会被 Refresh 判成取回失败）。
 const kindFixture = `{
+  "openai":{"models":{"gpt-4o":{"cost":{"input":1,"output":2}}}},
   "p": {"models": {
     "gpt-image-1": {"cost": {"input": 1, "output": 2}, "modalities": {"input": ["text"], "output": ["image"]}},
     "whisper-1": {"cost": {"input": 1, "output": 2}, "modalities": {"input": ["audio"], "output": ["text"]}}
@@ -739,7 +716,7 @@ func TestMetadataConsensusValidatesEachField(t *testing.T) {
 
 // TestMetadataSnapshotSurvivesRefreshFailure 钉住单次发布、冷启动及失败退化。
 func TestMetadataSnapshotSurvivesRefreshFailure(t *testing.T) {
-	const fixture = `{"p":{"models":{"sample":{"name":"Snapshot","cost":{"input":1,"output":2}}}}}`
+	const fixture = `{"openai":{"models":{"gpt-4o":{"cost":{"input":1,"output":2}}}},"p":{"models":{"sample":{"name":"Snapshot","cost":{"input":1,"output":2}}}}}`
 	fake := &fakeFetcher{result: []FetchResult{{Body: []byte(fixture)}, {NotModified: true}}, errs: []error{nil, nil, errors.New("offline")}}
 	catalog := newTestCatalog(fake.fetch)
 	// 防止冷启动检查额外触发后台 fetch，避免数据竞争。
@@ -770,8 +747,8 @@ func TestMetadataSnapshotSurvivesRefreshFailure(t *testing.T) {
 
 // TestMetadataSnapshotConcurrentRefresh 用阻塞假 fetcher 证明读取不等待网络并保持一致版本。
 func TestMetadataSnapshotConcurrentRefresh(t *testing.T) {
-	const oldBody = `{"p":{"models":{"sample":{"name":"Old","reasoning":false,"cost":{"input":1,"output":2}}}}}`
-	const newBody = `{"p":{"models":{"sample":{"name":"New","reasoning":true,"cost":{"input":1,"output":2}}}}}`
+	const oldBody = `{"openai":{"models":{"gpt-4o":{"cost":{"input":1,"output":2}}}},"p":{"models":{"sample":{"name":"Old","reasoning":false,"cost":{"input":1,"output":2}}}}}`
+	const newBody = `{"openai":{"models":{"gpt-4o":{"cost":{"input":1,"output":2}}}},"p":{"models":{"sample":{"name":"New","reasoning":true,"cost":{"input":1,"output":2}}}}}`
 	entered, release := make(chan struct{}), make(chan struct{})
 	var calls atomic.Int32
 	catalog := New(func(_ string, _ string, _ time.Duration) (FetchResult, error) {
@@ -787,6 +764,7 @@ func TestMetadataSnapshotConcurrentRefresh(t *testing.T) {
 	}
 	catalog.mu.Lock()
 	catalog.nextAt = time.Time{}
+	catalog.models.nextAt = time.Time{}
 	catalog.mu.Unlock()
 	old := catalog.Metadata()
 	select {

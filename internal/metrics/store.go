@@ -6,9 +6,11 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
+	"github.com/Sparrived/auto-model-key-router/internal/pricing"
 	// 纯 Go 的 SQLite 实现：不依赖 CGO，静态二进制在精简镜像里也能跑。
 	// 参照实现用 Python 标准库的 sqlite3（同样是嵌入的 C 库），这里换成
 	// modernc 版本；两者操作同一份文件格式，实测 schema、strftime 与整数除法
@@ -57,6 +59,7 @@ func SetNowForTest(now func() time.Time) (restore func()) {
 // SQLITE_BUSY 重试变成不可能发生，也让「写入顺序 == id 顺序」这一隐含假设成立
 // （request_history 的 before_id 分页依赖它）。
 type Store struct {
+	prices  atomic.Pointer[pricing.Catalog]
 	path    string
 	readDB  *sql.DB
 	writeDB *sql.DB
@@ -325,6 +328,9 @@ func (s *Store) initSchema() error {
 	if _, err := s.writeDB.Exec(createEmptyOutputSQL); err != nil {
 		return err
 	}
+	if _, err := s.writeDB.Exec(createRequestBillingSQL); err != nil {
+		return err
+	}
 	if err := s.initQuotaSamples(); err != nil {
 		return err
 	}
@@ -462,7 +468,13 @@ func (s *Store) recordSync(
 	}
 	hasQuota := params.QuotaEndpoint != "" || params.QuotaCredential != ""
 	emptyOutput := params.EmptyOutput && !failure
-	hasSideTables := emptyOutput || hasQuota || params.Workspace != "" || params.AccessKeyID != "" ||
+	billing := billingFromUsage(params.Usage)
+	if failure {
+		billing.Images = nil
+		billing.VideoSeconds = nil
+	}
+	storedBilling := billing.stored()
+	hasSideTables := storedBilling != nil || emptyOutput || hasQuota || params.Workspace != "" || params.AccessKeyID != "" ||
 		params.ClientAddr != "" || params.APIFormat != ""
 
 	now := nowBeijing()
@@ -518,6 +530,11 @@ func (s *Store) recordSync(
 	requestID, err := result.LastInsertId()
 	if err != nil {
 		return err
+	}
+	if storedBilling != nil {
+		if _, err := tx.Exec(`INSERT INTO request_billing (request_id,billing_details) VALUES (?,?)`, requestID, storedBilling); err != nil {
+			return err
+		}
 	}
 	if emptyOutput {
 		if _, err := tx.Exec(`INSERT INTO request_empty_output (request_id) VALUES (?)`, requestID); err != nil {
@@ -941,8 +958,9 @@ func (s *Store) requestHistorySync(params RequestHistoryParams, now time.Time) (
 		"                   EXISTS(SELECT 1 FROM request_empty_output WHERE request_id = request_metrics.id),\n" +
 		"                   w.workspace, s.client_addr, s.user_agent,\n" +
 		"                   sh.stream, sh.api_format, sh.reasoning_effort,\n" +
-		"                   ak.access_key_id\n" +
+		"                   ak.access_key_id, rb.billing_details\n" +
 		"            FROM request_metrics\n" +
+		"            LEFT JOIN request_billing rb ON rb.request_id = request_metrics.id\n" +
 		"            LEFT JOIN request_workspace w ON w.request_id = request_metrics.id\n" +
 		"            LEFT JOIN request_source s ON s.request_id = request_metrics.id\n" +
 		"            LEFT JOIN request_shape sh ON sh.request_id = request_metrics.id\n" +
@@ -954,6 +972,7 @@ func (s *Store) requestHistorySync(params RequestHistoryParams, now time.Time) (
 		return nil, err
 	}
 	items := make([]*canonical.Value, 0, params.Limit)
+	prices := s.billingIndex()
 	hasMore := false
 	count := int64(0)
 	for rows.Next() {
@@ -966,6 +985,7 @@ func (s *Store) requestHistorySync(params RequestHistoryParams, now time.Time) (
 			rows.Close()
 			return nil, err
 		}
+		attachRequestBilling(item, prices)
 		items = append(items, item)
 		count++
 	}

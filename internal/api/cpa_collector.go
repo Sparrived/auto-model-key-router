@@ -197,7 +197,7 @@ func sumCPAUsage(rows []metrics.QuotaRequest) *accountUsage {
 			u.Incomplete = true
 			u.MissingRequests += r.Count
 		}
-		u.Usage = append(u.Usage, capacityUsage{Model: r.Model, Prompt: r.Prompt, Completion: r.Completion, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite,
+		u.Usage = append(u.Usage, capacityUsage{Billing: r.Billed, Model: r.Model, Prompt: r.Prompt, Completion: r.Completion, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite,
 			Requests: r.Count, Incomplete: r.Incomplete, Failed: !r.Success})
 	}
 	return u
@@ -228,12 +228,7 @@ func (s *Server) accountStats(ctx context.Context, store *metrics.Store, inst *c
 	start := func(day int) int64 {
 		return time.Date(local.Year(), local.Month(), day, 0, 0, 0, 0, local.Location()).Unix() - 1
 	}
-	today, err := store.CPAUsageTotals(ctx, id, start(local.Day()), now.Unix())
-	if err != nil {
-		inst.UsageStatus = "error"
-		return state
-	}
-	month, err := store.CPAUsageTotals(ctx, id, start(1), now.Unix())
+	today, month, err := store.CPAUsagePeriods(ctx, id, start(1), start(local.Day()), now.Unix())
 	if err != nil {
 		inst.UsageStatus = "error"
 		return state

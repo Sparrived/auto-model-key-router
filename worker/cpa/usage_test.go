@@ -39,14 +39,30 @@ func TestSDKUsageCallback(t *testing.T) {
 	at := time.Now().UTC().Add(-2 * time.Second)
 	usage.PublishRecord(t.Context(), usage.Record{Provider: "codex", AuthIndex: "index", RequestID: "exec", Model: "model", RequestedAt: at, Latency: time.Second,
 		APIKey: "sensitive-key", AuthID: "sensitive-id", Source: "sensitive-source", ResponseHeaders: http.Header{"Authorization": {"sensitive-token"}},
+		ServiceTier: "sensitive-service", EffectiveServiceTier: "sensitive-tier", ResponseServiceTier: "priority",
 		Detail: usage.Detail{InputTokens: 42, CacheReadTokens: 12, OutputTokens: 8, ReasoningTokens: 2, TotalTokens: 50,
-			ImageCount: usage.Int64Ptr(2), RequestedImageDetails: &usage.ImageDetails{Size: "sensitive-size"}}})
+			ImageInputTokens: usage.Int64Ptr(15), CachedImageTokens: usage.Int64Ptr(8), ImageOutputTokens: usage.Int64Ptr(3),
+			ImageDetails: &usage.ImageDetails{Resolution: "720p", AspectRatio: "sensitive-aspect"},
+			ImageCount:   usage.Int64Ptr(2), RequestedImageDetails: &usage.ImageDetails{Size: "sensitive-size"}}})
 	f := read()
 	if f.Event == nil || f.Event.ImageCount == nil || *f.Event.ImageCount != 2 {
 		t.Fatal("实际输出张数未通过 SDK 回调传入")
 	}
+	d := f.Event.Tokens
+	if d == nil || d.Input == nil || *d.Input != 15 || d.Cached == nil || *d.Cached != 8 || d.Output == nil || *d.Output != 3 || f.Event.ImageDetails == nil || f.Event.ImageDetails.Resolution != "720p" || f.Event.ResponseServiceTier != "priority" {
+		t.Fatal("响应实际计量未正确传入")
+	}
 	if first.Session == "" || first.Event != nil || f.Session != first.Session || f.Seq != first.Seq+1 || f.Event == nil || f.Event.Execution != "exec" || f.Event.AuthIndex != "index" || !f.Event.Timestamp.Equal(at.Add(time.Second)) || f.Event.Breakdown.Input.CacheReadTokens != 12 || f.Event.Breakdown.TotalTokens != 50 {
 		t.Fatal("执行归属、时序或缓存分类错误")
+	}
+}
+
+func TestBillingDoesNotGuess(t *testing.T) {
+	r := usage.Record{ServiceTier: "priority", EffectiveServiceTier: "priority", Detail: usage.Detail{OutputTokens: 60, RequestedImageDetails: &usage.ImageDetails{Resolution: "1080p"}, MediaCounts: &usage.MediaCounts{AudioSeconds: usage.Float64Ptr(8), PromptMedia: usage.Int64Ptr(2)}}}
+	var e usageEvent
+	e.attachDetails(r)
+	if e.Tokens != nil || e.ResponseServiceTier != "" || e.ImageDetails != nil {
+		t.Fatal("不能将请求期望、媒体总数或文本补全用量当作已知图片或视频输出")
 	}
 }
 
