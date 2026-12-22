@@ -127,6 +127,57 @@ func TestWorkerLifecycle(t *testing.T) {
 	}
 }
 
+func TestWorkerCrashRecoveryAndManualStop(t *testing.T) {
+	m, s := setup(t)
+	if err := m.Start(t.Context(), s); err != nil {
+		t.Fatal(err)
+	}
+	if !m.Probe(t.Context(), s.ID) {
+		t.Fatal("回环身份探测失败")
+	}
+	kill := func() {
+		m.mu.Lock()
+		p := m.instances[s.ID]
+		proc := p.process
+		m.mu.Unlock()
+		if err := proc.Kill(); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case <-p.done:
+		case <-time.After(5 * time.Second):
+			t.Fatal("子进程未回收")
+		}
+		if st := m.Status(s.ID); st.State != "restarting" {
+			t.Fatalf("未进入恢复等待: %+v", st)
+		}
+	}
+	kill()
+	deadline := time.Now().Add(8 * time.Second)
+	for m.Status(s.ID).State != "running" && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if !m.Probe(t.Context(), s.ID) || len(m.Events(s.ID)) < 5 {
+		t.Fatal("进程未恢复或缺少事件")
+	}
+	kill()
+	if err := m.Stop(t.Context(), s.ID); err != nil || m.Status(s.ID).State != "stopped" {
+		t.Fatal("未取消自动重启")
+	}
+}
+
+func TestUsageStreamIsolation(t *testing.T) {
+	var frames []string
+	s := usageStream{prefix: []byte("AMKR_USAGE proof "), receive: func(p []byte) { frames = append(frames, string(p)) }}
+	s.Write([]byte("untrusted\nAMKR_USAGE wrong secret\nAMKR_USAGE proof "))
+	s.Write(make([]byte, 20000))
+	s.Write([]byte("\nAMKR_US"))
+	s.Write([]byte("AGE proof {}\n"))
+	if len(frames) != 1 || frames[0] != "{}" {
+		t.Fatal("输出帧未按启动身份隔离")
+	}
+}
+
 func TestStartRejectsInvalidTargets(t *testing.T) {
 	m, s := setup(t)
 	for _, id := range []string{"../x", "NUL", "aux", "lpt1", "com2", "a.b", ""} {

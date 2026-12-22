@@ -3,10 +3,7 @@ package cpaworker
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -41,6 +38,10 @@ type instance struct {
 	process *os.Process
 	stdin   *os.File
 	done    chan struct{}
+	proof   string
+	ready   time.Time
+	retries int
+	retry   *time.Timer
 }
 
 type Manager struct {
@@ -48,6 +49,8 @@ type Manager struct {
 	mu           sync.Mutex
 	closed       bool
 	instances    map[string]*instance
+	usage        func(string, []byte)
+	events       map[string][]Event
 }
 
 func New(binary, root string) *Manager {
@@ -132,6 +135,10 @@ func (m *Manager) Status(id string) Status {
 
 // Start 的上下文仅约束就绪等待；成功后由 Stop 或 Close 管理进程寿命。
 func (m *Manager) Start(ctx context.Context, spec Spec) error {
+	return m.start(ctx, spec, nil)
+}
+
+func (m *Manager) start(ctx context.Context, spec Spec, previous *instance) error {
 	if !ValidID(spec.ID) || spec.Port < 1 || spec.Port > 65535 || strings.TrimSpace(spec.APIKey) == "" || strings.TrimSpace(spec.ManagementKey) == "" || strings.ContainsAny(spec.ManagementKey, "\r\n") {
 		return errors.New("CPA Worker 参数无效")
 	}
@@ -148,7 +155,7 @@ func (m *Manager) Start(ctx context.Context, spec Spec) error {
 		return errors.New("CPA Worker 引导参数过长")
 	}
 	address := "127.0.0.1:" + strconv.Itoa(spec.Port)
-	p, err := m.launch(ctx, spec, address, append(line, '\n'))
+	p, err := m.launch(ctx, spec, address, append(line, '\n'), proofKey, previous)
 	if err != nil {
 		return err
 	}
@@ -156,7 +163,7 @@ func (m *Manager) Start(ctx context.Context, spec Spec) error {
 	defer cancel()
 	client := http.Client{
 		Timeout:       time.Second,
-		Transport:     &http.Transport{DisableKeepAlives: true},
+		Transport:     &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) { return verifiedDial(ctx, addr, proofKey) }},
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	tick := time.NewTicker(150 * time.Millisecond)
@@ -178,25 +185,14 @@ func (m *Manager) Start(ctx context.Context, spec Spec) error {
 				return errors.New("CPA Worker 启动中止")
 			}
 			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+address+"/v8/management/credentials", nil)
-			// 预占端口与子进程 bind 之间存在间隙。先验证本次管道的接收方，再发送管理密钥。
-			challenge := rand.Text()
-			req.Header.Set("X-AMKR-Challenge", challenge)
-			proof, err := client.Do(req)
-			if err != nil {
-				continue
-			}
-			proof.Body.Close()
-			mac := hmac.New(sha256.New, []byte(proofKey))
-			mac.Write([]byte(challenge))
-			if proof.StatusCode != 204 || !hmac.Equal([]byte(proof.Header.Get("X-AMKR-Proof")), []byte(hex.EncodeToString(mac.Sum(nil)))) {
+			req.Header.Set("Authorization", "Bearer "+spec.ManagementKey)
+			resp, err := client.Do(req)
+			if errors.Is(err, errIdentity) {
 				const reason = "CPA Worker 启动身份验证失败"
 				m.stop(p, reason)
 				<-p.done
 				return errors.New(reason)
 			}
-			req.Header.Del("X-AMKR-Challenge")
-			req.Header.Set("Authorization", "Bearer "+spec.ManagementKey)
-			resp, err := client.Do(req)
 			if err != nil {
 				continue
 			}
@@ -214,6 +210,8 @@ func (m *Manager) Start(ctx context.Context, spec Spec) error {
 			m.mu.Lock()
 			if p.status.State == "starting" && ctx.Err() == nil && !m.closed {
 				p.status.State = "running"
+				p.ready = time.Now()
+				m.record(spec.ID, "管理面就绪")
 				m.mu.Unlock()
 				return nil
 			}
@@ -222,23 +220,31 @@ func (m *Manager) Start(ctx context.Context, spec Spec) error {
 	}
 }
 
-func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []byte) (*instance, error) {
+func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []byte, proof string, previous *instance) (*instance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, errors.New("CPA Worker 管理器已关闭")
 	}
+	if previous != nil && (m.instances[spec.ID] != previous || previous.status.State != "restarting") {
+		return nil, errors.New("自动重启已取消")
+	}
 	for id, p := range m.instances {
-		if p.process != nil && (id == spec.ID || p.port == spec.Port) {
+		if p != previous && (p.process != nil || p.status.State == "restarting") && (id == spec.ID || p.port == spec.Port) {
 			return nil, errors.New("CPA Worker 实例或端口已占用")
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p := &instance{port: spec.Port, done: make(chan struct{})}
+	p := &instance{port: spec.Port, done: make(chan struct{}), proof: proof}
+	if previous != nil {
+		p.retries = previous.retries + 1
+	}
+	m.record(spec.ID, "开始启动")
 	m.instances[spec.ID] = p
 	fail := func(reason string) (*instance, error) {
+		m.record(spec.ID, reason)
 		p.status = Status{State: "failed", Error: reason}
 		close(p.done)
 		return nil, errors.New(reason)
@@ -262,6 +268,10 @@ func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []
 	defer reader.Close()
 	cmd := exec.Command(m.binary)
 	cmd.Dir, cmd.Env, cmd.Stdin = dir, workerEnv(dir), reader
+	handler := m.usage
+	if handler != nil {
+		cmd.Stdout = &usageStream{prefix: []byte("AMKR_USAGE " + proof + " "), receive: func(data []byte) { handler(spec.ID, data) }}
+	}
 	if ctx.Err() != nil {
 		writer.Close()
 		return fail("CPA Worker 启动已取消")
@@ -281,8 +291,12 @@ func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []
 	p.status = Status{State: "starting", PID: cmd.Process.Pid}
 	go func() {
 		_ = cmd.Wait()
+		if handler != nil {
+			handler(spec.ID, nil)
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
+		crashed := p.status.State == "running" && !m.closed
 		if p.status.State != "stopping" {
 			p.status.Error = "CPA Worker 意外退出"
 		}
@@ -291,8 +305,16 @@ func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []
 			p.status.State = "failed"
 		}
 		p.status.PID = 0
+		if p.status.Error != "" {
+			m.record(spec.ID, p.status.Error)
+		} else {
+			m.record(spec.ID, "进程已停止")
+		}
 		writer.Close()
 		p.process, p.stdin = nil, nil
+		if crashed {
+			m.scheduleRestart(spec, p)
+		}
 		close(p.done)
 	}()
 	return p, nil
@@ -302,6 +324,15 @@ func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []
 func (m *Manager) stop(p *instance, reason string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopLocked(p, reason)
+}
+
+func (m *Manager) stopLocked(p *instance, reason string) {
+	if p.status.State == "restarting" {
+		p.retry.Stop()
+		p.status = Status{State: "stopped"}
+		return
+	}
 	if p.process == nil || p.status.State == "stopping" {
 		return
 	}
@@ -319,11 +350,14 @@ func (m *Manager) stop(p *instance, reason string) {
 func (m *Manager) Stop(ctx context.Context, id string) error {
 	m.mu.Lock()
 	p := m.instances[id]
+	if p != nil {
+		m.stopLocked(p, "")
+		m.record(id, "已请求停止")
+	}
 	m.mu.Unlock()
 	if p == nil {
 		return nil
 	}
-	m.stop(p, "")
 	select {
 	case <-p.done:
 		return nil
