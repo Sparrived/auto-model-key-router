@@ -111,3 +111,29 @@ jobs:
       - name: Go 测试（go test）
         # 行为用例：配置解析与校验、canonical 序列化、key 选择、代理改写、指标读写等。
         run: go test ./...
+
+  worker:
+    name: Worker 独立测试（PR）
+    # 独立于根模块，仅在新 PR 上验证 worker/cpa 自身的依赖、vet、测试与构建。
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: worker/cpa/go.mod
+          cache: false
+
+      - name: Worker 校验、测试与构建
+        run: |
+          set -euo pipefail
+          cd worker/cpa
+          go mod verify
+          go vet ./...
+          go test ./...
+          GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -mod=readonly -trimpath -o /tmp/amkr-cpa-worker .

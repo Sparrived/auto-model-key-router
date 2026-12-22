@@ -1,0 +1,379 @@
+name: CPA SDK Update
+
+# CLIProxyAPI SDK（worker/cpa）升级与独立 Worker 发布流水线。
+on:
+  schedule:
+    # 每小时第 17 分巡检上游最新稳定版。
+    - cron: "17 * * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 仅本地模拟升级并编译，不推送、不建 PR、不发布
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: cpa-update
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REPO: router-for-me/CLIProxyAPI
+  WORKER_DIR: worker/cpa
+  SDK_MODULE: github.com/router-for-me/CLIProxyAPI/v8
+
+jobs:
+  # ---- 只读：比对版本，决定动作；同时产出一个编译/测试用的候选 sha ----
+  plan:
+    name: 版本判定（只读）
+    # 仅官方仓库 master 运行。
+    if: github.repository == 'Sparrived/auto-model-key-router' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      kind: ${{ steps.classify.outputs.kind }}
+      action: ${{ steps.dedupe.outputs.action || steps.classify.outputs.action }}
+      current: ${{ steps.classify.outputs.current }}
+      candidate: ${{ steps.classify.outputs.candidate }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - run: python3 -B -m unittest discover -s .github/scripts
+      - name: 取上游最新稳定版
+        id: upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 只认正式稳定版；若 latest 指向 draft/prerelease 直接拒绝。
+          raw="$(gh api "repos/${UPSTREAM_REPO}/releases/latest")"
+          tag="$(jq -r '.tag_name // empty' <<<"$raw")"
+          pre="$(jq -r '.prerelease // false' <<<"$raw")"
+          draft="$(jq -r '.draft // false' <<<"$raw")"
+          if [[ -z "$tag" || "$pre" != "false" || "$draft" != "false" ]]; then
+            echo "上游 latest 不是正式稳定版：tag=$tag prerelease=$pre draft=$draft" >&2
+            exit 1
+          fi
+          echo "candidate_tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: 精确提取当前版本并判定
+        id: classify
+        env:
+          CANDIDATE: ${{ steps.upstream.outputs.candidate_tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # 当前版本只从 worker/cpa/go.mod 中精确匹配 SDK 模块行，排除 indirect。
+          module="${SDK_MODULE}"
+          version="$(awk -v m="$module" '
+            $0 ~ "^[[:space:]]*"m"[[:space:]]+" {
+              if ($0 ~ /\/\/[[:space:]]*indirect/) next
+              print $2; exit
+            }' "${WORKER_DIR}/go.mod")"
+          if [[ -z "$version" ]]; then
+            echo "在 ${WORKER_DIR}/go.mod 中找不到 ${module} 的直接依赖版本" >&2
+            exit 1
+          fi
+          # python 脚本只输出 KEY=VALUE（action/kind/current/candidate），可安全追加。
+          outputs="$(python3 -I .github/scripts/cpa_semver.py classify --current "$version" --candidate "$CANDIDATE")"
+          printf '%s\n' "$outputs" >> "$GITHUB_OUTPUT"
+
+      - name: 同版本分支 PR 去重（含已关闭）
+        id: dedupe
+        if: steps.classify.outputs.action == 'pr'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ steps.classify.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          branch="cpa-update/v${CANDIDATE#v}"
+          existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=all&head=${GITHUB_REPOSITORY_OWNER}:${branch}&per_page=100" --jq '.[].number')"
+          if [[ -n "$existing" ]]; then
+            echo "分支 ${branch} 已有 PR #$(head -n1 <<<"$existing")（含已关闭），跳过升级" >&2
+            echo "action=noop" >> "$GITHUB_OUTPUT"
+          else
+            echo "action=pr" >> "$GITHUB_OUTPUT"
+          fi
+
+
+  # ---- 准备升级：更新 worker 依赖；dry_run 只上传两个依赖文件 ----
+  prepare:
+    name: 准备升级 PR
+    needs: [plan]
+    if: needs.plan.outputs.action == 'pr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      pr_number: ${{ steps.pr.outputs.pr_number }}
+      commit_sha: ${{ steps.pr.outputs.commit_sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: true
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: worker/cpa/go.mod
+          cache: false
+
+      - name: 更新 SDK 依赖
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          python3 -I .github/scripts/cpa_semver.py strict --version "$CANDIDATE" >/dev/null
+          ( cd "${WORKER_DIR}" && go get "${SDK_MODULE}@v${CANDIDATE}" && go mod tidy )
+          got="$(python3 -I .github/scripts/cpa_semver.py current --gomod "${WORKER_DIR}/go.mod" --module "${SDK_MODULE}")"
+          if [[ "$got" != "v$CANDIDATE" ]]; then
+            echo "依赖版本校验失败：期望 ${CANDIDATE}，实际 ${got}" >&2
+            exit 1
+          fi
+
+      - name: 上传 dry-run 依赖文件
+        if: inputs.dry_run == true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpa-mod-dry-run
+          path: |
+            worker/cpa/go.mod
+            worker/cpa/go.sum
+          retention-days: 1
+
+      - name: 提交并创建 PR
+        id: pr
+        if: inputs.dry_run != true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          CURRENT: ${{ needs.plan.outputs.current }}
+          KIND: ${{ needs.plan.outputs.kind }}
+        run: |
+          set -euo pipefail
+          branch="cpa-update/v${CANDIDATE}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$branch"
+          git add -- worker/cpa/go.mod worker/cpa/go.sum
+          if git diff --cached --quiet; then
+            echo "依赖文件无变化，停止创建 PR" >&2
+            exit 1
+          fi
+          git commit -m "chore(cpa): 升级 CLIProxyAPI SDK 至 v${CANDIDATE}"
+          sha="$(git rev-parse HEAD)"
+          git push origin "HEAD:refs/heads/${branch}"
+          url="$(gh pr create --repo "${GITHUB_REPOSITORY}" --base master --head "$branch" \
+            --title "chore(cpa): 升级 CLIProxyAPI SDK 至 v${CANDIDATE}" \
+            --body "https://github.com/${UPSTREAM_REPO}/releases/tag/v${CANDIDATE} （当前 ${CURRENT}，${KIND} 升级）。仅 patch 在验证通过后自动合并并发布独立 Worker。验证记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+          echo "pr_number=${url##*/}" >> "$GITHUB_OUTPUT"
+          echo "commit_sha=${sha}" >> "$GITHUB_OUTPUT"
+
+  # ---- 只读验证：checkout 精确提交，跑根模块与 worker 构建/测试 ----
+  verify:
+    name: 构建与测试验证（只读）
+    needs: [plan, prepare]
+    if: needs.plan.outputs.action == 'pr'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha || github.sha }}
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: 下载 dry-run 依赖文件
+        if: inputs.dry_run == true
+        uses: actions/download-artifact@v4
+        with:
+          name: cpa-mod-dry-run
+          path: ${{ runner.temp }}/cpa-mod
+
+      - name: 覆盖 worker 依赖文件（dry-run）
+        if: inputs.dry_run == true
+        run: |
+          set -euo pipefail
+          mod="$(find "${{ runner.temp }}/cpa-mod" -name go.mod -type f -print -quit)"
+          sum="$(dirname "$mod")/go.sum"
+          [[ -n "$mod" && -f "$sum" ]]
+          cp "$mod" "${WORKER_DIR}/go.mod"
+          cp "$sum" "${WORKER_DIR}/go.sum"
+
+      - name: 根模块 vet 与测试
+        run: |
+          set -euo pipefail
+          go vet ./...
+          go test ./...
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: worker/cpa/go.mod
+          cache: false
+      - name: Worker 校验、测试与 linux/amd64 构建
+        env:
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          ( cd "${WORKER_DIR}" && go mod verify && go vet -mod=readonly ./... && go test -mod=readonly ./... )
+          mkdir -p dist
+          ( cd "${WORKER_DIR}" && GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -mod=readonly -trimpath \
+              -o "../../dist/amkr-cpa-worker_v1_${CANDIDATE}_linux_amd64" . )
+          sdk_dir="$(cd "${WORKER_DIR}" && go list -m -f '{{.Dir}}' "${SDK_MODULE}")"
+          cp "${sdk_dir}/LICENSE" dist/CLIProxyAPI-LICENSE.txt
+          ( cd dist && sha256sum amkr-cpa-worker_* CLIProxyAPI-LICENSE.txt > checksums.txt && cat checksums.txt )
+
+      - name: 上传构建产物
+        if: inputs.dry_run != true
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpa-worker-dist
+          path: dist/
+          retention-days: 3
+
+  # ---- 合并并发布：仅 patch、非 dry_run、验证通过 ----
+  merge:
+    name: 合并 PR 并发布独立 Worker
+    needs: [plan, prepare, verify]
+    if: >-
+      needs.plan.outputs.action == 'pr' &&
+      needs.plan.outputs.kind == 'patch' &&
+      inputs.dry_run != true &&
+      needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      actions: read
+      contents: write
+      pull-requests: write
+    steps:
+      - name: 校验主分支与 PR 状态并 squash 合并
+        id: guard
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.prepare.outputs.pr_number }}
+          EXPECTED_HEAD: ${{ needs.prepare.outputs.commit_sha }}
+        run: |
+          set -euo pipefail
+          master="$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/master" --jq '.object.sha')"
+          if [[ "$master" != "${GITHUB_SHA}" ]]; then
+            echo "master 已前进：master=${master} github.sha=${GITHUB_SHA}，放弃合并" >&2
+            exit 1
+          fi
+          pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR}")"
+          base="$(jq -r '.base.ref' <<<"$pr_json")"
+          draft="$(jq -r '.draft' <<<"$pr_json")"
+          head="$(jq -r '.head.sha' <<<"$pr_json")"
+          if [[ "$base" != "master" || "$draft" != "false" || "$head" != "$EXPECTED_HEAD" ]]; then
+            echo "PR 状态不符：base=${base} draft=${draft} head=${head} expected=${EXPECTED_HEAD}" >&2
+            exit 1
+          fi
+          merge_json="$(gh api --method PUT "repos/${GITHUB_REPOSITORY}/pulls/${PR}/merge" \
+            -f merge_method=squash -f sha="$head")"
+          merged="$(jq -r '.merged' <<<"$merge_json")"
+          merge_sha="$(jq -r '.sha // empty' <<<"$merge_json")"
+          if [[ "$merged" != "true" || -z "$merge_sha" ]]; then
+            echo "squash 合并失败：${merge_json}" >&2
+            exit 1
+          fi
+          echo "merge_sha=${merge_sha}" >> "$GITHUB_OUTPUT"
+
+      - name: 下载构建产物
+        uses: actions/download-artifact@v4
+        with:
+          name: cpa-worker-dist
+          path: dist
+
+      - name: 发布独立 Worker Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          MERGE_SHA: ${{ steps.guard.outputs.merge_sha }}
+        run: |
+          set -euo pipefail
+          tag="cpa-worker-v${CANDIDATE}"
+          gh release create "$tag" dist/* --repo "${GITHUB_REPOSITORY}" \
+            --target "$MERGE_SHA" --latest=false \
+            --title "CPA Worker v${CANDIDATE}" \
+            --notes "CLIProxyAPI SDK v${CANDIDATE} 对应的独立 Worker（linux/amd64）。"
+
+  # ---- 验证失败：在 PR 上留评论，不合并 ----
+  failed:
+    name: 验证失败通知 PR
+    needs: [prepare, verify]
+    if: failure() && inputs.dry_run != true && needs.prepare.outputs.pr_number != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: 评论 PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ needs.prepare.outputs.pr_number }}
+        run: |
+          set -euo pipefail
+          gh pr comment "$PR" --repo "${GITHUB_REPOSITORY}" \
+            --body "verify 构建/测试失败，未自动合并。运行记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+
+  # ---- major：仅开去重 issue，不升级代码 ----
+  major_issue:
+    name: major 版本通知（去重 issue）
+    needs: [plan]
+    if: needs.plan.outputs.action == 'issue' && inputs.dry_run != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      issues: write
+      contents: read
+    steps:
+      - name: 创建/复用 major 升级 issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE: ${{ needs.plan.outputs.candidate }}
+          CURRENT: ${{ needs.plan.outputs.current }}
+        run: |
+          set -euo pipefail
+          title="chore(cpa): CLIProxyAPI SDK 出现 major ${CANDIDATE}（当前 ${CURRENT}）"
+          # 含人工关闭在内的所有状态都参与去重。
+          existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/issues?state=all&per_page=100" | jq -r --arg title "$title" '.[] | select(.pull_request == null and .title == $title) | .number')"
+          if [[ -n "$existing" ]]; then
+            echo "已存在 major issue #$(head -n1 <<<"$existing")，跳过" >&2
+            exit 0
+          fi
+          gh api --method POST "repos/${GITHUB_REPOSITORY}/issues" \
+            -f title="$title" \
+            -f body="上游 CLIProxyAPI 发布 major 版本 \`${CANDIDATE}\`（当前 \`${CURRENT}\`）。major 升级涉及模块路径与不兼容变更，不会自动开 PR；请人工评估迁移方案。" >/dev/null
+
+  # ---- 无变化 / 降级：显式留痕，不执行任何写入 ----
+  noop:
+    name: 无升级（留痕）
+    needs: [plan]
+    if: needs.plan.outputs.action == 'noop' || needs.plan.outputs.action == 'downgrade'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: 记录结果
+        run: |
+          echo "action=${{ needs.plan.outputs.action }} current=${{ needs.plan.outputs.current }} candidate=${{ needs.plan.outputs.candidate }}：无需升级。"
