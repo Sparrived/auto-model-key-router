@@ -11,6 +11,7 @@ import {
   estimateCost,
   formatCost,
   formatPrice,
+  isPartial,
   lookupPrice,
   type CostParts,
   type PriceEntry,
@@ -26,6 +27,8 @@ export interface CostModelRow {
   stats: MetricStats;
   parts: CostParts | null;
   cost: number | null;
+  partial: boolean;
+  group: BreakdownGroup;
 }
 
 export interface CostSummary {
@@ -44,6 +47,7 @@ export interface CostSummary {
   dayCount: number;
   pricedRequestCount: number;
   requestCount: number;
+  partial: boolean;
 }
 
 function count(value: unknown): number {
@@ -82,18 +86,23 @@ export function buildCostSummary(
   totalTokens: number,
   hours: number | null,
 ): CostSummary {
-  const rows: CostModelRow[] = (data?.groups ?? []).map((group: BreakdownGroup) => {
+  const groups = data?.other ? [...data.groups, data.other] : data?.groups ?? [];
+  const rows: CostModelRow[] = groups.map((group) => {
     const key = group.key;
-    const providerId = typeof key === "string" ? null : key.provider_id ?? null;
-    const model = typeof key === "string" ? key : key.upstream_model_id ?? "";
+    const providerId = typeof key === "string" ? null : key?.provider_id ?? null;
+    const model = group === data?.other ? "" : typeof key === "string" ? key : key?.upstream_model_id ?? "";
     const entry = lookupPrice(index, model);
-    const parts = entry ? costParts(entry, group.stats) : null;
+    const parts = group.stats.billing || count(group.stats.prompt_tokens) + count(group.stats.completion_tokens) > 0
+      ? costParts(entry, group.stats) : null;
+    const label = group === data?.other ? "其余模型" : model || "未归属";
     return {
-      id: `${providerId ?? ""}/${model || "__unattributed__"}`,
+      id: group === data?.other ? "__other__" : `${providerId ?? ""}/${model || "__unattributed__"}`,
       providerId,
-      upstreamModel: model || "未归属",
-      displayName: model || "未归属",
+      upstreamModel: label,
+      displayName: label,
       entry,
+      group,
+      partial: isPartial(group.stats.billing),
       stats: group.stats,
       parts,
       cost: parts ? partsTotal(parts) : null,
@@ -108,21 +117,15 @@ export function buildCostSummary(
     return b.cost - a.cost;
   });
 
-  const pricedRows = rows.filter((row) => row.entry !== null && row.parts !== null);
-  const unpricedRows = rows.filter((row) => row.entry === null || row.parts === null);
+  const pricedRows = rows.filter((row) => row.parts !== null);
+  const unpricedRows = rows.filter((row) => row.parts === null);
   const parts = sumParts(pricedRows);
-  const splitTokens = data
-    ? [...data.groups, ...(data.other ? [data.other] : [])]
-      .reduce((sum, group) => sum + count(group.stats.total_tokens), 0)
-    : 0;
+  const splitTokens = groups.reduce((sum, group) => sum + count(group.stats.total_tokens), 0);
   // 拆分接口的 total_groups 已包含 other；优先用它，覆盖率才与排行表同一分母。
   const allTokens = splitTokens > 0 ? splitTokens : totalTokens;
-  const pricedTokens = pricedRows.reduce((sum, row) => sum + count(row.stats.total_tokens), 0);
-  const pricedRequests = pricedRows.reduce((sum, row) => sum + count(row.stats.requests), 0);
-  const requestCount = data
-    ? [...data.groups, ...(data.other ? [data.other] : [])]
-      .reduce((sum, group) => sum + count(group.stats.requests), 0)
-    : 0;
+  const pricedTokens = pricedRows.reduce((sum, row) => sum + count(row.stats.billing?.priced_tokens ?? row.stats.total_tokens), 0);
+  const pricedRequests = pricedRows.reduce((sum, row) => sum + count(row.stats.billing?.priced_requests ?? row.stats.requests), 0);
+  const requestCount = groups.reduce((sum, group) => sum + count(group.stats.requests), 0);
   const windowHours = hours ?? spanHours(data);
   return {
     rows,
@@ -134,23 +137,28 @@ export function buildCostSummary(
     allTokens,
     pricedRequests,
     coverage: allTokens > 0 ? Math.min(1, pricedTokens / allTokens) : null,
-    modelCount: data?.total_groups || rows.length,
+    modelCount: rows.length,
     pricedModelCount: pricedRows.length,
-    unpricedTokens: unpricedRows.reduce((sum, row) => sum + count(row.stats.total_tokens), 0),
+    unpricedTokens: Math.max(0, allTokens - pricedTokens),
+    partial: pricedRequests < requestCount || rows.some(row => row.partial || row.cost === null),
     dayCount: Math.max(1, Math.ceil((windowHours ?? 1) / 24)),
     pricedRequestCount: pricedRequests,
     requestCount,
   };
 }
 
-// costSeriesForGroup 直接拿原始 group 的逐桶 token 序列算成本；row 上只保留 stats，
-// 不复制一份序列（同一份数据存两遍最容易漂移）。
+// 后端按桶返回的金额已逐请求选档；缺桶不得用整个窗口价格或聚合用量补齐。
 export function costSeriesForGroup(
   group: BreakdownGroup,
   entry: PriceEntry | null,
   buckets: BreakdownBucket[],
 ): Array<number | null> {
-  if (!entry) return buckets.map(() => null);
+  if (group.series.billing || group.stats.billing) {
+    return buckets.map((_, i) => {
+      const billing = group.series.billing?.[i];
+      return billing ? estimateCost(null, { billing }) : null;
+    });
+  }
   return buckets.map((_, index) => {
     const usage = {
       prompt_tokens: group.series.prompt_tokens[index] ?? 0,
@@ -160,7 +168,7 @@ export function costSeriesForGroup(
       cache_read_input_tokens: 0,
       cache_creation_input_tokens: 0,
     };
-    return estimateCost(entry, usage) ?? 0;
+    return usage.prompt_tokens + usage.completion_tokens > 0 ? estimateCost(entry, usage) : null;
   });
 }
 

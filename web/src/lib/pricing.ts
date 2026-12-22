@@ -1,8 +1,8 @@
-// 成本估算：把「本地 token 用量」和「models.dev 单价」相乘。
+// 服务端逐请求计价后再聚合；旧接口无计价结果时，只在已有读数足够时兼容估算。
 //
 // 三条必须说清楚的语义，否则读数会被误读：
 //
-//   1. **这是估算，不是账单。** 单价来自 models.dev 的公开目录，与上游实际计费可能
+//   1. **这是估算，不是账单。** 单价来自公开原厂分组目录，与上游实际计费可能
 //      有出入（区域价、合约价、阶梯价、促销）。金额只能用来比较量级与相对开销。
 //   2. **金额不落库。** 指标库只存 token 用量（与参照实现一致），成本是现算的派生
 //      读数。目录更新后，历史请求的成本会跟着变——单价是外部事实，不是本项目的记账
@@ -10,27 +10,32 @@
 //   3. **拿不到单价时返回 null，不是 0。** 界面必须显示 "—"，因为 0 会被读成
 //      "这次请求免费"，那是最坏的误导。
 //
-// 匹配口径（用户确认）：按 upstream_model 名称**大小写不敏感**地匹配 models.dev 的
-// 模型 id；目录里同一 id 有多家供应商时，服务端已经按"排除 0 元挂名条目后取最便宜"
-// 收敛成一条，前端不再做二次比价。
-
 import { readJSON, writeJSON } from "./storage";
+import type { Billing, PricingModelEntry } from "./types";
 
 // 单价单位是 **USD / 100 万 token**（与 models.dev 一致）。
 const PER_TOKENS = 1e6;
 
-// DATE_SUFFIX 匹配模型名的日期后缀（gpt-4o-mini-2024-07-18 / claude-3-5-haiku-20241022）。
-//
-// 用户常用带日期的上游名，而目录里往往只有不带日期的那条；反过来也有。实测本地常见
-// 名字里 exact 命中 24/28，去掉日期后缀再补 2 个——本仓库自己的
-// router-config.example.json 用的就是 gpt-4o-mini-2024-07-18，所以这条回退有真实依据。
-const DATE_SUFFIX = /-(\d{4}-\d{2}-\d{2}|\d{8})$/;
-
-export interface PriceEntry {
+interface Rate {
   input: number;
   output: number;
   cacheRead: number | null;
   cacheWrite: number | null;
+}
+
+export interface PriceEntry extends Rate {
+  vendor?: string;
+  source?: string;
+  sourceUrl?: string;
+  tiers?: Array<Rate & { above: number; inclusive: boolean }>;
+  complex?: boolean;
+  imageOutput?: number | null;
+  imageInput?: number | null;
+  imageCacheRead?: number | null;
+  perImage?: number | null;
+  perInputImage?: number | null;
+  offPeak?: boolean;
+  videoSeconds?: Record<string, number>;
 }
 
 export interface PriceIndex {
@@ -49,11 +54,15 @@ export interface PriceDocument {
 }
 
 export interface UsageLike {
+  billing?: Billing;
+  billing_details?: { service_tier?: string };
   prompt_tokens?: number | string | null;
   completion_tokens?: number | string | null;
   cached_tokens?: number | string | null;
   cache_read_input_tokens?: number | string | null;
   cache_creation_input_tokens?: number | string | null;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
 }
 
 export interface CostParts {
@@ -65,7 +74,7 @@ export interface CostParts {
 
 // normalizeCatalog 把服务端载荷转成便于检索的索引；形状不对时返回 null。
 //
-// 返回 null 会让所有成本读数变成 "—"，这正是"宁可没有也不要错"的取向。
+// 不影响服务端已给出的逐请求金额；无目录时只停用单价展示与本地兼容计算。
 export function normalizeCatalog(document: unknown): PriceIndex | null {
   if (!document || typeof document !== "object") return null;
   const doc = document as PriceDocument;
@@ -75,13 +84,27 @@ export function normalizeCatalog(document: unknown): PriceIndex | null {
   const index = new Map<string, PriceEntry>();
   for (const [id, raw] of Object.entries(models)) {
     if (!raw || typeof raw !== "object") continue;
-    const entry = raw as Record<string, unknown>;
+    const entry = raw as PricingModelEntry;
     const input = finite(entry.input);
     const output = finite(entry.output);
     if (input === null || output === null) continue;
-    index.set(String(id).toLowerCase(), {
+    const tiers = Array.isArray(entry.tiers) ? entry.tiers.flatMap((tier) => {
+      if (finite(tier?.above) == null || finite(tier.input) == null || finite(tier.output) == null) return [];
+      return [{ above: tier.above, inclusive: tier.inclusive === true, input: tier.input, output: tier.output,
+        cacheRead: finite(tier.cache_read), cacheWrite: finite(tier.cache_write) }];
+    }) : [];
+    index.set(id.trim().toLowerCase(), {
       input,
       output,
+      vendor: typeof entry.vendor === "string" ? entry.vendor : undefined,
+      source: typeof entry.source === "string" ? entry.source : undefined,
+      sourceUrl: typeof entry.source_url === "string" ? entry.source_url : undefined,
+      tiers,
+      complex: !!(entry.off_peak || entry.video_seconds || (entry.tiers != null && entry.tiers.length !== tiers.length)
+        || [entry.image_input, entry.image_output, entry.image_cache_read, entry.per_image, entry.per_input_image].some(v => v != null)),
+      imageOutput: finite(entry.image_output), imageInput: finite(entry.image_input), imageCacheRead: finite(entry.image_cache_read),
+      perImage: finite(entry.per_image), perInputImage: finite(entry.per_input_image), offPeak: !!entry.off_peak,
+      videoSeconds: entry.video_seconds,
       // 缓存价缺失时保持 null：计费要回退到输入价，而不是当成 0（免费）。
       cacheRead: finite(entry.cache_read),
       cacheWrite: finite(entry.cache_write),
@@ -100,39 +123,62 @@ export function normalizeCatalog(document: unknown): PriceIndex | null {
 
 // finite 把数字字段收敛成 number 或 null（NaN / Infinity / 字符串都算缺失）。
 function finite(value: unknown): number | null {
-  if (value === null || value === undefined) return null;
-  const n = Number(value);
-  return Number.isFinite(n) ? n : null;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : null;
 }
 
 // lookupPrice 按模型名找单价。
 //
-// 依次尝试：原名、去供应商前缀（vendor/model -> model）、去日期后缀、两者都去。
-// 先命中者胜——顺序固定，因此同一份目录上的结果可复现。
+// 限定厂商后按完整名称匹配，不猜日期、版本和近似型号；地区前缀及别名与后端一致。
 export function lookupPrice(index: PriceIndex | null | undefined, modelId: string | null | undefined): PriceEntry | null {
   if (!index || !index.models || !modelId) return null;
-  const key = String(modelId).trim().toLowerCase();
+  const key = String(modelId).trim().toLowerCase().replace(/^cn:/, "");
   if (!key) return null;
 
-  for (const candidate of candidates(key)) {
-    const entry = index.models.get(candidate);
-    if (entry) return entry;
+  const slash = key.indexOf("/");
+  const tail = key.slice(slash + 1);
+  const entry = index.models.get(tail) ?? (/^deepseek-v4\.1-flash(?:-1214)?$/.test(tail) ? index.models.get("deepseek-flash") : null);
+  if (slash >= 0) {
+    const prefix = key.slice(0, slash);
+    const vendor = vendorPrefixes.get(prefix) ?? prefix;
+    if (!entry?.vendor || entry.vendor.toLowerCase() !== vendor) return null;
   }
-  return null;
+  return entry ?? null;
 }
 
-// candidates 给出按优先级排序的候选键。
-function candidates(key: string): string[] {
-  const list = [key];
-  const slash = key.lastIndexOf("/");
-  const tail = slash >= 0 ? key.slice(slash + 1) : "";
-  if (tail) list.push(tail);
-  // 先收集再整体去日期，避免边遍历边追加导致顺序不稳。
-  for (const base of [...list]) {
-    const stripped = base.replace(DATE_SUFFIX, "");
-    if (stripped && stripped !== base) list.push(stripped);
-  }
-  return list;
+const vendorPrefixes = new Map([["gemini", "google"], ["moonshot", "moonshotai"], ["dashscope", "alibaba"], ["qwen_ai_platform", "alibaba"]]);
+
+function tierFor(entry: PriceEntry, prompt: number) {
+  return entry.tiers?.reduce<NonNullable<PriceEntry["tiers"]>[number] | undefined>((chosen, tier) => {
+    const reached = prompt > tier.above || (tier.inclusive && prompt === tier.above);
+    return reached && tier.above > (chosen?.above ?? 0) ? tier : chosen;
+  }, undefined);
+}
+
+export function priceSource(entry: PriceEntry) {
+  return [entry.vendor, entry.source].filter(Boolean).join(" · ") || "旧版目录";
+}
+
+export function rateDescription(entry: PriceEntry, prompt?: number): string {
+  const tier = prompt == null ? undefined : tierFor(entry, prompt);
+  const rate = tier ?? entry;
+  const imageInput = entry.perInputImage == null ? "" : `图片输入 ${formatPrice(entry.perInputImage)} / 张 · `;
+  if (entry.perImage != null) return `${imageInput}输出 ${formatPrice(entry.perImage)} / 张`;
+  if (entry.videoSeconds) return imageInput + Object.entries(entry.videoSeconds).map(([size, price]) => `${size} ${formatPrice(price)} / 秒`).join(" · ");
+  const text = entry.imageOutput != null
+    ? `文本输入 ${formatPrice(entry.input)} / 缓存 ${formatPrice(entry.cacheRead)} / 图片输入 ${formatPrice(entry.imageInput)} / 图片缓存 ${formatPrice(entry.imageCacheRead)} / 图片输出 ${formatPrice(entry.imageOutput)}`
+    : `输入 ${formatPrice(rate.input)} / 输出 ${formatPrice(rate.output)} / 缓存读 ${formatPrice(rate.cacheRead)} / 写 ${formatPrice(rate.cacheWrite)}`;
+  const limits = entry.tiers?.map(t => `${t.inclusive ? "≥" : ">"}${t.above.toLocaleString("en-US")}`).join("、");
+  return `标准参考价${tier ? "（长上下文）" : ""} · ${text} USD / 1M Token${limits ? ` · 长上下文阈值 ${limits}` : ""}${entry.offPeak ? " · 分时模型，低峰费率另计" : ""}`;
+}
+
+export function isPartial(billing?: Billing | null): boolean {
+  return !!billing && (billing.partial || billing.priced_requests < billing.requests);
+}
+
+function billedParts(b: Billing): CostParts | null {
+  if ([b.input, b.output, b.cache_read, b.cache_write].some(v => finite(v) == null)) return null;
+  if (!(b.priced_requests > 0) && !(b.input + b.output + b.cache_read + b.cache_write > 0)) return null;
+  return { input: b.input, output: b.output, cacheRead: b.cache_read, cacheWrite: b.cache_write };
 }
 
 // estimateCost 计算一次用量的金额（USD）；没有单价时返回 null。
@@ -151,8 +197,8 @@ function candidates(key: string): string[] {
 //
 // 缓存读的取法：优先 cache_read_input_tokens，为 0 时退回 cached_tokens
 // （OpenAI 走 prompt_tokens_details.cached_tokens，此时前者是 0）。
-export function estimateCost(entry: PriceEntry | null | undefined, usage: UsageLike | null | undefined): number | null {
-  const parts = costParts(entry, usage);
+export function estimateCost(entry: PriceEntry | null | undefined, usage: UsageLike | null | undefined, single = false): number | null {
+  const parts = costParts(entry, usage, single);
   if (!parts) return null;
   return parts.input + parts.cacheRead + parts.cacheWrite + parts.output;
 }
@@ -164,30 +210,35 @@ export function estimateCost(entry: PriceEntry | null | undefined, usage: UsageL
 // 因此这里只算一次，合计与分解都基于它。
 //
 // 没有单价或没有用量时返回 null（调用方据此显示 "—"，而不是 $0）。
-export function costParts(entry: PriceEntry | null | undefined, usage: UsageLike | null | undefined): CostParts | null {
-  if (!entry || !usage) return null;
+export function costParts(entry: PriceEntry | null | undefined, usage: UsageLike | null | undefined, single = false): CostParts | null {
+  if (!usage) return null;
+  if (usage.billing !== undefined) return usage.billing ? billedParts(usage.billing) : null;
+  // 无明细时无法拆分分时、媒体和服务层级；绝不将一整组 Token 套进单次请求档位。
+  if (!entry || entry.complex || (!single && entry.tiers?.length)) return null;
+  if (!["", "default", "standard"].includes(usage.billing_details?.service_tier ?? "")) return null;
 
   const prompt = count(usage.prompt_tokens);
   const completion = count(usage.completion_tokens);
-  const cacheReadField = count(usage.cache_read_input_tokens);
+  const cacheReadField = count(usage.cache_read_input_tokens ?? usage.cache_read_tokens);
   const cacheRead = cacheReadField > 0 ? cacheReadField : count(usage.cached_tokens);
-  const cacheWrite = count(usage.cache_creation_input_tokens);
+  const cacheWrite = count(usage.cache_creation_input_tokens ?? usage.cache_write_tokens);
 
   // 缓存写与缓存读不重叠（前者是写入、后者是命中），但都要从 prompt 里扣掉，
   // 剩下的才按输入价计。负数兜到 0：上游字段偶尔自相矛盾，宁可少算也不要出现负成本。
   let fresh = prompt - cacheRead - cacheWrite;
   if (fresh < 0) fresh = 0;
 
-  const inputPrice = entry.input;
+  const rate = tierFor(entry, prompt) ?? entry;
+  const inputPrice = rate.input;
   // 缺缓存价时回退到输入价（此时"缓存"与"普通输入"同价，不会凭空变便宜）。
-  const readPrice = entry.cacheRead === null ? inputPrice : entry.cacheRead;
-  const writePrice = entry.cacheWrite === null ? inputPrice : entry.cacheWrite;
+  const readPrice = rate.cacheRead ?? inputPrice;
+  const writePrice = rate.cacheWrite ?? inputPrice;
 
   return {
     input: (fresh * inputPrice) / PER_TOKENS,
     cacheRead: (cacheRead * readPrice) / PER_TOKENS,
     cacheWrite: (cacheWrite * writePrice) / PER_TOKENS,
-    output: (completion * entry.output) / PER_TOKENS,
+    output: (completion * rate.output) / PER_TOKENS,
   };
 }
 
@@ -201,23 +252,19 @@ function count(value: number | string | null | undefined): number {
 // requestCost 计算一条 /metrics/requests 明细的成本。
 //
 // 用 upstream_model_id 匹配：model_id 是**本地路由名**（用户自取，如 "gpt-4o"），
-// upstream_model_id 才是真正发给上游的模型名，也是唯一能和 models.dev 对上的字段。
+// upstream_model_id 才是真正发给上游的模型名，不能用本地路由名补价。
 export function requestCost(index: PriceIndex | null | undefined, item: { upstream_model_id?: string | null; model_id?: string | null } & UsageLike | null | undefined): number | null {
-  if (!item) return null;
+  if (!item || (!item.billing && count(item.prompt_tokens) + count(item.completion_tokens) <= 0)) return null;
   const entry = lookupPrice(index, item.upstream_model_id);
-  if (!entry) return null;
-  return estimateCost(entry, item);
+  return estimateCost(entry, item, true);
 }
 
 // aggregateCost 计算一组聚合 stats 的成本（/metrics 的 models / upstream_models 等）。
 //
-// 聚合计费有个无法回避的偏差：同一模型下混用了多个上游模型时，只有一份合计 token，
-// 因此按**第一条能匹配到的**单价计价。这里明确按传入的键（upstream_model_id）取值，
-// 调用方应当传上游维度的统计。
+// 仅在聚合键为上游模型且价格固定时，才能用合计用量兼容旧版响应。
 export function aggregateCost(index: PriceIndex | null | undefined, modelId: string | null | undefined, stats: UsageLike | null | undefined): number | null {
-  if (!stats) return null;
+  if (!stats || (!stats.billing && count(stats.prompt_tokens) + count(stats.completion_tokens) <= 0)) return null;
   const entry = lookupPrice(index, modelId);
-  if (!entry) return null;
   return estimateCost(entry, stats);
 }
 
@@ -232,18 +279,26 @@ export function sumCost(
   index: PriceIndex | null | undefined,
   entries: Record<string, UsageLike> | null | undefined,
   keyOf: (key: string) => string = (key) => key,
-): { total: number; priced: number; total_count: number } {
+): { total: number; priced: number; total_count: number; partial: boolean } {
   let total = 0;
   let priced = 0;
   let totalCount = 0;
+  let partial = false;
   for (const [key, stats] of Object.entries(entries || {})) {
     totalCount += 1;
     const cost = aggregateCost(index, keyOf(key), stats);
+    partial ||= isPartial(stats.billing);
     if (cost === null) continue;
     priced += 1;
     total += cost;
   }
-  return { total, priced, total_count: totalCount };
+  return { total, priced, total_count: totalCount, partial: partial || priced < totalCount };
+}
+
+export function formatEstimate(value: number | null | undefined, partial = false): string {
+  if (value == null || !Number.isFinite(value) || value < 0 || (partial && value === 0)) return "—";
+  if (!partial) return formatCost(value);
+  return `≥ ${value < 0.0001 ? formatCostExact(value) : formatCost(value)}`;
 }
 
 // formatCost 把美元金额渲染成适合界面的短串。
@@ -299,7 +354,7 @@ function trimNumber(n: number): string {
 //
 // 服务端已经有缓存与 ETag，这里再存一份是为了**首个渲染**：网络慢或服务刚重启时，
 // 界面能先显示上次的价格而不是一片 "—"。目录约 230 KB，localStorage 装得下。
-const CACHE_KEY = "amkr.pricing";
+const CACHE_KEY = "amkr.pricing.origin";
 
 // state 是模块级状态：目录在多个页面间共享，只加载一次。
 const state: {
@@ -347,7 +402,7 @@ export function pricingStatus(): {
 // 失败**不抛异常**：成本是附加读数，拿不到目录时界面显示 "—" 即可，不该让整个页面
 // 报错。失败会保留上一次成功的索引（若内存或 localStorage 里有）。
 export async function loadPricing(fetcher: () => Promise<unknown>): Promise<PriceIndex | null> {
-  if (state.index) return state.index;
+  if (state.index && state.loadedAt && Date.now() - state.loadedAt < 5 * 60_000) return state.index;
   if (state.loading) {
     return new Promise<PriceIndex | null>((resolve) => state.waiters.push(resolve));
   }
@@ -359,7 +414,8 @@ export async function loadPricing(fetcher: () => Promise<unknown>): Promise<Pric
       state.index = index;
       state.loadedAt = Date.now();
       state.error = null;
-      persist(index);
+      // 原文保留来源和分档，避免恢复时把复杂价格变成普通基础价。
+      writeJSON(CACHE_KEY, payload);
     } else {
       state.error = "价格目录为空或格式不符";
     }
@@ -384,22 +440,6 @@ function restore(): PriceIndex | null {
   const index = normalizeCatalog(parsed);
   if (index) index.error = "显示的是本地缓存的旧价格";
   return index;
-}
-
-// persist 把索引写进 localStorage（配额不足等失败一律忽略）。
-function persist(index: PriceIndex): void {
-  const models: Record<string, unknown> = {};
-  for (const [key, entry] of index.models) {
-    models[key] = {
-      input: entry.input,
-      output: entry.output,
-      ...(entry.cacheRead === null ? {} : { cache_read: entry.cacheRead }),
-      ...(entry.cacheWrite === null ? {} : { cache_write: entry.cacheWrite }),
-    };
-  }
-  writeJSON(CACHE_KEY, {
-    version: 1, updated_at: index.updatedAt, error: index.error, models,
-  });
 }
 
 // __setIndexForTest 让探针注入固定目录，不碰网络也不碰 localStorage。

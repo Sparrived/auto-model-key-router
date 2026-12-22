@@ -365,8 +365,8 @@ export const api = {
     return request(`/ui/usage-breakdown.json?${params}`);
   },
 
-  // 价格目录（models.dev）：由服务端缓存并定期刷新，挂在 WebUI 前缀下。
-  // **不鉴权**——内容是 models.dev 的公开数据，静态资源本身也是公开的。
+  // 公开原厂报价目录：由服务端缓存并定期刷新，挂在 WebUI 前缀下。
+  // **不鉴权**——内容是公开数据，静态资源本身也是公开的。
   // 服务端还没取到目录时回 503，由 webui/pricing.js 吞掉并降级成"无定价"。
   pricing: (): Promise<PricingResponse> => request("/ui/pricing.json", { auth: false }),
 

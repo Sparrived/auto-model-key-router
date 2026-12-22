@@ -10,6 +10,8 @@ import { ConfirmProvider } from "@/components/ui/ConfirmProvider";
 import { SecretProvider } from "@/components/ui/SecretDialog";
 import { formatDateTime } from "@/lib/format";
 import { currentIndex } from "@/lib/pricing";
+import { summarizeUsage } from "./usage-panel";
+import { windowCost } from "./quota-forecast";
 import { queryKeys } from "@/lib/query-keys";
 import AccountsPage from "./index";
 import SubscriptionsPage from "../subscriptions";
@@ -183,6 +185,17 @@ afterEach(() => {
 });
 
 describe("账号资源与订阅管理", () => {
+  it("账号按已知金额计下限，但部分计价不能反推订阅价值", () => {
+    const billing = { input: 1, output: 2, cache_read: 0, cache_write: 0, requests: 2, priced_requests: 1, priced_tokens: 12, partial: true };
+    const row = { upstream_model_id: "sunburst", prompt_tokens: 15, completion_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, billing };
+    const usage = [row];
+    const summary = summarizeUsage([{ usage, requests: 2, failed: 0 }], null);
+    expect(summary.display).toBe("≥ $3.00");
+    expect(summary.priced).toBe(1);
+    expect(windowCost(null, { status: "estimated", drop: 0.2, usage })).toBeNull();
+    expect(windowCost(null, { status: "estimated", drop: 0.2, usage: [{ ...row, billing: { ...billing, partial: false, priced_requests: 2 } }] })).toBe(15);
+  });
+
   it("三种来源共用筛选，普通 Key 只提交启停与版本，不取管理清单，且支持列表/卡片视图切换", async () => {
     const user = userEvent.setup();
     const calls = installFetch({
@@ -630,7 +643,7 @@ describe("账号资源与订阅管理", () => {
     const cached = currentIndex() != null;
     const data = structuredClone(report);
     const usage = [
-      { upstream_model_id: "vendor/a", prompt_tokens: 1_000_000, cache_read_input_tokens: 500_000, cache_creation_input_tokens: 250_000, completion_tokens: 0 },
+      { upstream_model_id: "a", prompt_tokens: 1_000_000, cache_read_input_tokens: 500_000, cache_creation_input_tokens: 250_000, completion_tokens: 0 },
       { upstream_model_id: "b", prompt_tokens: 0, completion_tokens: 1_000_000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
     ];
     const capacity = { status: "estimated", requests: 30, drop: 0.2, total_tokens: 10_000_000, remaining_tokens: 5_000_000, usage };

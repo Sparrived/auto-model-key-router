@@ -7,7 +7,7 @@ import {
   rangeSpec,
 } from "@/lib/chart-math";
 import { errorText, formatCompact, formatCount, formatDateTime, formatDuration } from "@/lib/format";
-import { formatCost, formatCostExact, normalizeCatalog, sumCost, type PriceIndex } from "@/lib/pricing";
+import { formatCost, formatEstimate, lookupPrice, normalizeCatalog, priceSource, sumCost, type PriceIndex } from "@/lib/pricing";
 import type { MetricStats } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
 import { Banner } from "@/components/ui/Banner";
@@ -209,12 +209,14 @@ export function GuestPage() {
   const range = rangeLabel(selection, usage);
   const name = key ? (usage?.access_key_name || "访问密钥") : "访问密钥看板";
   const grouped = usage?.dimensions?.upstream_model_id;
-  const cost = grouped && prices ? sumCost(prices, grouped) : null;
-  const costRows = grouped && prices
+  const cost = grouped && (prices || Object.values(grouped).some(stats => stats.billing)) ? sumCost(prices, grouped) : null;
+  const costRows = grouped && cost
     ? Object.entries(grouped)
       .map(([model, modelStats]) => {
         const amount = sumCost(prices, { [model]: modelStats });
-        return { name: model, value: amount.total, priced: amount.priced > 0 };
+        const price = lookupPrice(prices, model);
+        return { name: model, value: amount.total, priced: amount.priced > 0, partial: amount.partial,
+          source: price ? priceSource(price) : "服务端逐请求估算" };
       })
       .filter((row) => row.priced)
       .sort((left, right) => right.value - left.value)
@@ -331,7 +333,7 @@ export function GuestPage() {
                       embedded
                       className="pt-8"
                       ariaLabel="花费估算"
-                      items={costRows.slice(0, 8).map((row) => ({ id: row.name, label: row.name, value: row.value }))}
+                      items={costRows.slice(0, 8).map((row) => ({ id: row.name, label: `${row.name} · ${row.source}${row.partial ? " · 已知部分" : ""}`, value: row.value }))}
                       colorScope="guest:upstream_model_id"
                       format={(value) => formatCost(value)}
                       emptyText="窗口内没有能匹配到单价的请求。"
@@ -340,18 +342,18 @@ export function GuestPage() {
                   <div className="border-t border-rule px-4 py-3">
                     <div className="flex items-center justify-between gap-3 text-body">
                       <span>合计（估算）</span>
-                      <strong title={formatCostExact(cost.total)}>{formatCost(cost.total)}</strong>
+                      <strong>{formatEstimate(cost.total, cost.partial)}</strong>
                     </div>
                     <p className="mt-1 text-meta text-ink-3">
                       {cost.priced < cost.total_count
                         ? `${cost.total_count} 个上游模型里有 ${cost.priced} 个匹配到单价，其余未计入。`
                         : ""}
-                      金额是与 models.dev 公开单价的估算，不是账单。
+                      按原厂分组公开单价逐请求估算，长上下文按单次输入量选档；≥ 仅计已知部分，非账单。
                     </p>
                   </div>
                 </>
               ) : (
-                <Empty title="窗口内没有能匹配到单价的请求。" description="价格按上游模型名匹配 models.dev 目录；匹配不上时该条不计入金额。" />
+                <Empty title="窗口内没有能匹配到单价的请求。" description="未匹配到原厂价格，或缺少分档、媒体等计价所需信息。" />
               )}
             </Panel>
 

@@ -26,7 +26,7 @@ import type {
 import { aggregateCells, errorReasons, healthBand, healthScore, rowLabel, type StatusCell } from "@/lib/status-math";
 import { formatCompactNumber, formatDurationValue, formatPercentValue, pickBucketSeconds, type FlowLink } from "@/lib/chart-math";
 import { formatClockSeconds, formatCompact, formatCount, formatDateTime, formatDuration } from "@/lib/format";
-import { aggregateCost, formatCost, formatPrice, loadPricing, lookupPrice, requestCost, type PriceIndex } from "@/lib/pricing";
+import { aggregateCost, formatEstimate, isPartial, loadPricing, lookupPrice, priceSource, rateDescription, requestCost, type PriceIndex } from "@/lib/pricing";
 import { cn } from "@/lib/cn";
 import { Badge } from "@/components/ui/Badge";
 import { Banner } from "@/components/ui/Banner";
@@ -93,14 +93,9 @@ function durationText(value: unknown): string {
   return formatDuration(Number(value));
 }
 
-function costText(index: PriceIndex | null, value: number | null): string {
-  if (!index || value === null || !Number.isFinite(value) || value <= 0) return "—";
-  return formatCost(value);
-}
-
 function breakdownKeyName(key: BreakdownGroup["key"]): string {
   if (typeof key === "string") return key;
-  return key.upstream_model_id || key.model_id || key.requested_model_id || key.key_name || "—";
+  return key?.upstream_model_id || "";
 }
 
 function failureCodesFromRequests(items: RequestItem[]): Record<string, number> {
@@ -150,11 +145,12 @@ function sourceText(item: RequestItem): string {
 }
 
 function requestCostTitle(item: RequestItem, index: PriceIndex | null): string {
-  if (!index) return "价格目录尚未就绪";
+  if (!index) return item.billing ? "按服务端逐请求金额展示，单价目录尚未就绪" : "价格目录尚未就绪";
   if (!item.upstream_model_id) return "该请求没有 upstream_model 归因，无法匹配价格";
   const price = lookupPrice(index, item.upstream_model_id);
-  if (!price) return `${item.upstream_model_id} 未在 models.dev 目录中匹配到价格`;
-  return `${item.upstream_model_id} · 输入 ${formatPrice(price.input)} / 输出 ${formatPrice(price.output)} USD per 1M token`;
+  if (!price) return `${item.upstream_model_id} 未匹配到原厂价格`;
+  return [item.upstream_model_id, priceSource(price), rateDescription(price, item.prompt_tokens), price.sourceUrl,
+    isPartial(item.billing) ? "用量或价格信息不足，金额仅含已知部分" : ""].filter(Boolean).join("\n");
 }
 
 function callerLabel(item: RequestItem): string {
@@ -235,9 +231,8 @@ function tokenTitle(item: RequestItem): string {
 }
 
 function requestCostText(index: PriceIndex | null, item: RequestItem): string {
-  if (!index) return "—";
   const cost = requestCost(index, item);
-  return costText(index, cost);
+  return formatEstimate(cost, isPartial(item.billing));
 }
 
 function RequestRow({
@@ -421,7 +416,10 @@ function RequestDetailSheet({
           <DetailField label="合计" value={formatCount(item.total_tokens)} />
           <DetailField label="生成速度" value={speed ? `${speed.tps.toFixed(1)} tok/s（生成阶段 ${formatDuration(speed.spanMS)}）` : "—"} />
           <DetailField label="估算成本" value={requestCostText(pricingIndex, item)} />
-          {price ? <DetailField label="单价" value={`输入 ${formatPrice(price.input)} / 输出 ${formatPrice(price.output)} USD / 1M token`} /> : null}
+          {price && <DetailField label="单价" value={rateDescription(price, item.prompt_tokens)} />}
+          {item.billing_details?.service_tier && <DetailField label="服务档位" value={item.billing_details.service_tier} />}
+          {price && <DetailField label="价格来源" value={[priceSource(price), price.sourceUrl].filter(Boolean).join(" · ")} />}
+          {isPartial(item.billing) && <DetailField label="计价范围" value="用量或单价不全，仅计已知部分" />}
         </DetailSection>
 
         <DetailSection title="结果">
@@ -668,19 +666,19 @@ function OverviewPage() {
   }, [keyUsageQuery.data]);
 
   const cost = useMemo(() => {
-    const groups = costQuery.data?.groups ?? [];
-    if (!pricingIndex || !groups.length) {
-      return { total: null as number | null, priced: 0, totalCount: groups.length };
-    }
+    const data = costQuery.data;
+    const groups = data?.other ? [...data.groups, data.other] : data?.groups ?? [];
     let totalCost = 0;
     let priced = 0;
+    let partial = false;
     for (const group of groups) {
       const value = aggregateCost(pricingIndex, breakdownKeyName(group.key), group.stats);
+      partial ||= value === null || isPartial(group.stats.billing);
       if (value === null) continue;
       priced += 1;
       totalCost += value;
     }
-    return { total: totalCost > 0 ? totalCost : null, priced, totalCount: groups.length };
+    return { total: priced ? totalCost : null, priced, totalCount: groups.length, partial };
   }, [costQuery.data, pricingIndex]);
 
   const buckets: TimeBucket[] = useMemo(
@@ -778,12 +776,12 @@ function OverviewPage() {
         />
         <MetricCell
           label="估算成本"
-          value={cost.total === null ? "—" : formatCost(cost.total)}
+          value={formatEstimate(cost.total, cost.partial)}
           hint={
-            !pricingIndex
+            !pricingIndex && !cost.priced
               ? "价格目录尚未就绪"
               : cost.totalCount
-                ? `${cost.priced}/${cost.totalCount} 个上游模型有定价`
+                ? `${cost.priced}/${cost.totalCount} 组有金额${cost.partial ? " · 仅计已知部分" : ""}`
                 : "窗口内没有上游模型用量"
           }
         />

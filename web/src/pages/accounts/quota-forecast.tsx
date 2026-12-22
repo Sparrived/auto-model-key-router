@@ -2,7 +2,7 @@
 
 import { useQuery } from "@tanstack/react-query";
 import { api } from "@/lib/api";
-import { estimateCost, loadPricing, lookupPrice, type PriceIndex } from "@/lib/pricing";
+import { estimateCost, isPartial, loadPricing, lookupPrice, type PriceIndex } from "@/lib/pricing";
 import { queryKeys } from "@/lib/query-keys";
 import type { CPAQuotaWindow, QuotaCapacity } from "@/lib/types";
 import { isImageWindow } from "./shared";
@@ -26,11 +26,11 @@ export function staleForecast(window: CPAQuotaWindow, now: number, offset = 0) {
 
 // usage 是观测段内实际用量；漏算任一模型，反推整窗时会放大低估误差。
 function usageCost(index: PriceIndex | null | undefined, usage: QuotaCapacity["usage"]) {
-  if (!index || !usage?.length) return null;
+  if (!usage?.length) return null;
   let cost = 0;
   for (const row of usage) {
     const amount = estimateCost(lookupPrice(index, row.upstream_model_id), row);
-    if (amount == null) return null;
+    if (amount == null || isPartial(row.billing)) return null;
     cost += amount;
   }
   return cost;

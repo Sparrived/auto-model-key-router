@@ -66,7 +66,7 @@ When working with Large Language Models (LLMs) across various projects and devel
   - Track real-time RPM, TPM, success rates, latency percentiles, and Time-To-First-Token (TTFT).
   - Sankey traffic flow visualization (Workspace → Requested Model → Real Model → Provider → Upstream Key → Upstream Model).
   - Status monitoring page: a health heatmap matrix by provider / upstream model / upstream key (last 12 hours, 15-minute cells; colored by success rate, TTFT and cache hit rate), with error-reason breakdown and per-model details.
-  - Dynamic token cost estimation in USD powered by [models.dev](https://models.dev).
+  - Per-request USD estimates based on first-party listings in [LiteLLM](https://github.com/BerriAI/litellm) and [models.dev](https://models.dev).
 - 🔌 **One-Click Client Integrations**: Automatic configuration generation and rollback for Claude Code, Codex, and Pi Agent.
 
 ---
@@ -501,7 +501,7 @@ AMKR uses a JSON configuration file (with automatic backward-compatible schema m
 - **Safe Panel Embedding**:
   - Always use the dedicated **Panel Key** (`amkr_ws_...`) for embedding into internal portals; panel keys restrict operations strictly to the designated workspace.
 - **Cost Estimation Privacy**:
-  - Queries to `https://models.dev/api.json` strictly fetch public pricing data. AMKR **never transmits** local configurations, keys, prompts, or metrics to external services. If offline, costs display as `—` while routing continues normally.
+  - Catalog downloads from `raw.githubusercontent.com/BerriAI/litellm` and `models.dev/api.json` do not send local configurations, keys, prompts or usage. On an offline cold start costs display as `—` while routing continues normally.
 
 ---
 

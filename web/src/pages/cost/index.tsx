@@ -92,6 +92,7 @@ export default function CostPage() {
     [index, breakdownData, totals?.total_tokens, rangeQuery.hours],
   );
   const status = pricingStatus();
+  const hasBilling = summary.rows.some(row => row.stats.billing) || filteredQuery.data?.requests?.items.some(item => item.billing);
   const windowLabel = rangeLabel(filters.state.range);
   const loading = breakdownQuery.isPending || filteredQuery.isPending;
   const tokenOnlyLoading = filteredQuery.isPending;
@@ -125,11 +126,11 @@ export default function CostPage() {
 
       {pricingQuery.isPending ? (
         <Panel title="价格目录" busy>
-          <p className="text-meta text-ink-3">正在读取 models.dev 价格目录…</p>
+          <p className="text-meta text-ink-3">正在读取原厂价格目录…</p>
         </Panel>
       ) : null}
 
-      {!pricingQuery.isPending && !index ? (
+      {!pricingQuery.isPending && !index && !hasBilling ? (
         <TokenOnlyFallback
           totals={totals}
           loading={tokenOnlyLoading}
@@ -139,7 +140,7 @@ export default function CostPage() {
         />
       ) : null}
 
-      {index ? (
+      {index || hasBilling ? (
         <>
           {breakdownQuery.error || filteredQuery.error ? (
             <Banner tone="critical" title="部分成本读数读取失败">
@@ -187,8 +188,8 @@ export default function CostPage() {
           />
 
           <PriceFooter
-            source={index.source}
-            updatedAt={index.updatedAt}
+            source={index?.source ?? null}
+            updatedAt={index?.updatedAt ?? null}
             stale={status.stale}
           />
         </>
@@ -217,7 +218,7 @@ function TokenOnlyFallback({
   return (
     <Panel
       title="价格目录暂不可用"
-      description="成本需要 models.dev 的单价；目录就绪前只显示 Token 读数，不显示任何金额。"
+      description="当前没有逐请求金额或可用单价，仅显示 Token 读数。"
       busy={loading}
       actions={(
         <Button size="sm" variant="secondary" loading={retrying} onClick={onRetry}>
@@ -256,13 +257,13 @@ function PriceFooter({
     <footer className="rounded-panel border border-rule bg-sunken px-4 py-3 text-meta text-ink-3">
       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
         <strong className="font-medium text-ink-2">估算不是账单</strong>
-        <span>价格来源 {source || "models.dev"}</span>
+        <span>价格来源 {source || "服务端逐请求估算"}</span>
         <span>目录更新时间 {updatedAt ? formatDateTime(updatedAt) : "未提供"}</span>
         {stale ? <span className="text-warn-ink">目录可能已过期</span> : null}
       </div>
       <p className="mt-1">
-        单价来自 models.dev 的公开目录，与上游实际计费可能有出入；金额只用于比较量级与相对开销。
-        拆分序列没有缓存写字段，缓存写按 0 计。
+        按 LiteLLM / models.dev 收录的原厂分组报价估算。排行列显示标准价，长上下文按单次输入量选档，悬停来源查看阈值。
+        ≥ 表示仅含已知金额；缺少分档或媒体用量依据时不按整组 Token 推算。
       </p>
     </footer>
   );

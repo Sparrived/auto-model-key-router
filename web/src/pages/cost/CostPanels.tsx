@@ -1,13 +1,13 @@
 // 成本页的四块内容：趋势、构成、排行、最近请求。
 //
-// 所有金额都只是「估算」：单价来自 models.dev 的公开目录，金额不落库。这里刻意
+// 所有金额都只是「估算」：按原厂分组目录和请求用量计算，金额不落库。这里刻意
 // 不提供任何「账单」措辞，也不把无单价的结果补成 $0。
 
-import { useMemo, type ReactNode } from "react";
+import type { ReactNode } from "react";
 import { ArrowRight } from "lucide-react";
 import type { RequestItem, UsageBreakdownResponse } from "@/lib/types";
 import type { PriceIndex } from "@/lib/pricing";
-import { formatCost, requestCost } from "@/lib/pricing";
+import { formatCost, formatEstimate, isPartial, priceSource, rateDescription, requestCost } from "@/lib/pricing";
 import { formatCompactNumber, formatPercentValue } from "@/lib/chart-math";
 import { formatCount, formatDateTime } from "@/lib/format";
 import { useSeriesColors } from "@/lib/series-colors";
@@ -28,10 +28,6 @@ import {
   type CostSummary,
 } from "./cost-model";
 
-function groupId(provider: string | null, model: string): string {
-  return `${provider ?? ""}/${model || "__unattributed__"}`;
-}
-
 export function CostTrendPanel({
   data,
   summary,
@@ -45,35 +41,22 @@ export function CostTrendPanel({
   error: ReactNode;
   windowLabel: string;
 }) {
-  const rowsById = useMemo(
-    () => new Map(summary.rows.map((row) => [row.id, row])),
-    [summary.rows],
-  );
-  const pricedGroups = useMemo(() => (data?.groups ?? []).map((group) => {
-    const key = group.key;
-    const provider = typeof key === "string" ? null : key.provider_id ?? null;
-    const model = typeof key === "string" ? key : key.upstream_model_id ?? "";
-    const row = rowsById.get(groupId(provider, model));
-    return { group, provider, model, row };
-  }).filter((item) => Boolean(item.row?.entry)), [data, rowsById]);
-
-  const colorKeys = pricedGroups.map((item) => groupId(item.provider, item.model));
+  const colorKeys = summary.pricedRows.map(row => row.id);
   const colorOf = useSeriesColors("upstream_model", colorKeys);
   const modelCounts = new Map<string, number>();
-  for (const item of pricedGroups) modelCounts.set(item.model, (modelCounts.get(item.model) ?? 0) + 1);
+  for (const row of summary.pricedRows) modelCounts.set(row.upstreamModel, (modelCounts.get(row.upstreamModel) ?? 0) + 1);
   const buckets = (data?.buckets ?? []).map((bucket) => ({
     startedAt: bucket.started_at,
     complete: bucket.complete,
   }));
-  const series = pricedGroups.map((item) => {
-    const row = item.row as CostModelRow;
+  const series = summary.pricedRows.map((row) => {
     return {
-      id: groupId(item.provider, item.model),
-      label: (modelCounts.get(item.model) ?? 0) > 1
-        ? `${item.model}（${item.provider ?? "未归属"}）`
-        : item.model,
-      color: colorOf(groupId(item.provider, item.model)),
-      values: data ? costSeriesForGroup(item.group, row.entry, data.buckets) : [],
+      id: row.id,
+      label: (modelCounts.get(row.upstreamModel) ?? 0) > 1
+        ? `${row.upstreamModel}（${row.providerId ?? "未归属"}）`
+        : row.upstreamModel,
+      color: colorOf(row.id),
+      values: data ? costSeriesForGroup(row.group, row.entry, data.buckets) : [],
     };
   });
 
@@ -84,21 +67,21 @@ export function CostTrendPanel({
   return (
     <Panel
       title="成本趋势"
-      description={`按上游模型堆叠，只画有单价的模型；窗口 ${windowLabel}。`}
+      description={`按上游模型堆叠，只画已知金额；窗口 ${windowLabel}。`}
       busy={busy}
       toolbar={(
         <Badge tone="neutral">
-          {summary.pricedRows.length} 个已计价模型
+          {summary.pricedRows.length} 个有金额的分组
         </Badge>
       )}
       footer={(
         <div className="space-y-1 text-meta text-ink-3">
           <p>
             {summary.unpricedRows.length
-              ? `未计价模型：${unpricedNames}（共 ${formatCompactNumber(summary.unpricedTokens)} Token）`
-              : "全部上游模型都有定价。"}
+              ? `未计价分组：${unpricedNames}`
+              : summary.partial ? "部分请求计价不完整。" : "未发现未计价分组。"}
           </p>
-          <p>拆分序列没有缓存写字段，缓存写按 0 计；金额为估算，不是账单。</p>
+          <p>未完整计价 {formatCompactNumber(summary.unpricedTokens)} Token。趋势按可计价金额绘制，不代表完整账单。</p>
         </div>
       )}
     >
@@ -138,7 +121,7 @@ export function CostCompositionPanel({
       title="成本构成"
       description="四项成本相加就是窗口的估算总额。"
       busy={busy}
-      footer="缓存写按 0 计；输入是扣除缓存读、缓存写后的新鲜输入。"
+      footer="输入已扣除缓存读写。只统计已知金额，媒体费用计入对应的输入或输出。"
     >
       <ShareBar
         items={items}
@@ -193,7 +176,12 @@ export function CostRankingPanel({
           <span className="block truncate font-mono text-[12px] text-ink" title={row.upstreamModel}>
             {row.upstreamModel}
           </span>
-          {row.entry === null ? <span className="block text-[11px] text-warn-ink">未计价</span> : null}
+          {row.entry && <span className="block truncate text-[11px] text-ink-3" title={[rateDescription(row.entry), row.entry.sourceUrl].filter(Boolean).join("\n")}>
+            {priceSource(row.entry)}{row.entry.tiers?.length ? " · 分档" : ""}
+          </span>}
+          {(row.cost == null || row.partial) && <span className="block text-[11px] text-warn-ink">
+            {row.cost != null ? "仅计已知部分" : row.entry ? "计价依据不足" : "未计价"}
+          </span>}
           {row.providerId ? (
             <Button
               size="sm"
@@ -224,19 +212,19 @@ export function CostRankingPanel({
     },
     {
       key: "input",
-      header: "输入 $/1M",
+      header: "标准输入 $/1M",
       align: "right",
-      cell: (row) => <span className="tabular-nums">{price(row.entry?.input)}</span>,
+      cell: (row) => <span className="tabular-nums">{price(row.entry?.perImage != null || row.entry?.videoSeconds ? null : row.entry?.input)}</span>,
       sortValue: (row) => row.entry?.input ?? null,
       width: 92,
       tabular: true,
     },
     {
       key: "output",
-      header: "输出 $/1M",
+      header: "标准输出 $/1M",
       align: "right",
-      cell: (row) => <span className="tabular-nums">{price(row.entry?.output)}</span>,
-      sortValue: (row) => row.entry?.output ?? null,
+      cell: (row) => <span className="tabular-nums">{price(row.entry?.perImage != null || row.entry?.videoSeconds ? null : row.entry?.imageOutput ?? row.entry?.output)}</span>,
+      sortValue: (row) => row.entry?.imageOutput ?? row.entry?.output ?? null,
       width: 92,
       tabular: true,
     },
@@ -245,7 +233,7 @@ export function CostRankingPanel({
       header: "缓存读 $/1M",
       align: "right",
       cell: (row) => (
-        <span className="tabular-nums">{price(row.entry ? (row.entry.cacheRead ?? row.entry.input) : null)}</span>
+        <span className="tabular-nums">{price(row.entry?.perImage != null || row.entry?.videoSeconds ? null : row.entry?.cacheRead ?? row.entry?.input)}</span>
       ),
       sortValue: (row) => (row.entry ? row.entry.cacheRead ?? row.entry.input : null),
       width: 104,
@@ -264,7 +252,7 @@ export function CostRankingPanel({
       key: "cost",
       header: "成本",
       align: "right",
-      cell: (row) => <span className="tabular-nums">{money(row.cost)}</span>,
+      cell: (row) => <span className="tabular-nums">{formatEstimate(row.cost, row.partial)}</span>,
       sortValue: (row) => row.cost,
       width: 86,
       tabular: true,
@@ -283,7 +271,7 @@ export function CostRankingPanel({
               />
             </span>
             <span className="w-9 shrink-0 text-right text-[11px] tabular-nums text-ink-3">
-              {summary.totalCost > 0 ? formatPercentValue(share) : "—"}
+              {summary.totalCost > 0 && row.cost != null ? formatPercentValue(share) : "—"}
             </span>
           </span>
         );
@@ -365,7 +353,7 @@ export function RecentCostsPanel({
                 </time>
                 <div className="col-span-1 flex shrink-0 items-center justify-end gap-3 text-right text-[12px] sm:hidden">
                   <span className="tabular-nums text-ink-3">{formatCount(Number(item.total_tokens) || 0)} Token</span>
-                  <span className="min-w-[56px] font-medium tabular-nums text-ink">{money(cost)}</span>
+                  <span className="min-w-[56px] font-medium tabular-nums text-ink">{formatEstimate(cost, isPartial(item.billing))}</span>
                 </div>
                 <div className="col-span-2 flex min-w-0 flex-col gap-0.5 text-[12px] sm:col-span-1 sm:flex-1 sm:flex-row sm:items-center sm:gap-1.5">
                   <span className="truncate font-mono text-ink-2" title={route}>{route}</span>
@@ -374,7 +362,7 @@ export function RecentCostsPanel({
                 </div>
                 <div className="hidden shrink-0 items-center gap-3 text-right text-[12px] sm:flex">
                   <span className="tabular-nums text-ink-3">{formatCount(Number(item.total_tokens) || 0)} Token</span>
-                  <span className="min-w-[64px] font-medium tabular-nums text-ink">{money(cost)}</span>
+                  <span className="min-w-[64px] font-medium tabular-nums text-ink">{formatEstimate(cost, isPartial(item.billing))}</span>
                 </div>
               </li>
             );

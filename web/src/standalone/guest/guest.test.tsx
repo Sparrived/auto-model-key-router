@@ -90,6 +90,13 @@ afterEach(() => {
 });
 
 describe("GuestPage 凭据边界", () => {
+  it("无浏览器目录时保留服务端已知金额下限", async () => {
+    localStorage.setItem("amkr.guestAccessKey", "guest-secret");
+    const billing = { input: 1, output: 2, cache_read: 0, cache_write: 0, priced_requests: 1, requests: 3, priced_tokens: 30, partial: true };
+    usagePayload = { ...USAGE, dimensions: { upstream_model_id: { astra: { requests: 3, billing } } } };
+    renderGuest();
+    expect(await screen.findByText("≥ $3.00")).toBeVisible();
+  });
   it("只用 guestAccessKey 发 GET，页面只显示掩码尾号", async () => {
     localStorage.setItem("amkr.apiKey", "admin-secret");
     localStorage.setItem("amkr.guestAccessKey", "guest-secret");

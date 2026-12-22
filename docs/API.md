@@ -114,7 +114,7 @@ x-api-key: your-local-api-key
 | `POST` | `/api/probes/{probe_id}/cancel` | 仅本地 | 取消探测 |
 | `POST` | `/api/config/export`、`/api/config/import` | 仅本地 | 导出或导入可迁移配置 |
 | `GET` | `/ui/` | 无 | 内置 WebUI（需 `webui_enabled`，未启用或资产缺失时返回 `404`） |
-| `GET` | `/ui/pricing.json` | 无 | models.dev 价格目录快照，用于 WebUI 估算成本（需 `webui_enabled`） |
+| `GET` | `/ui/pricing.json` | 无 | 原厂分组价格目录快照，用于 WebUI 估算成本（需 `webui_enabled`） |
 | `GET` | `/ui/model-kinds.json` | 无 | 逐个模型回答「它是什么类型」（文本/图像/视频/语音/嵌入/重排），供 WebUI 把服务模型卡片分组（需 `webui_enabled`） |
 | `GET` | `/ui/workspace-usage.json` | 仅本地 | 按工作空间拆分的用量读数与请求流向，供 WebUI 的「工作空间」页（需 `webui_enabled`） |
 | `GET` | `/ui/access-key-usage.json` | 访问密钥 | 只回**这把**访问密钥自己的用量、按模型/供应商/上游模型的拆分与最近调用，供访客看板 `/ui/guest.html`（需 `webui_enabled`） |
@@ -1755,7 +1755,7 @@ CPA 侧的口径与边界：
   `remaining_tokens`；`provisional` 表示小降幅初估，`retained` 表示沿用 `estimated_at` 的整窗 Token，不返回估价明细。
   新估计按 `upstream_model_id` 汇总实测 `usage[]`。其中 `prompt_tokens` 已含
   `cache_read_input_tokens` 和 `cache_creation_input_tokens`，另有 `completion_tokens`。
-  前端按价格目录分项计价再除以 `drop`，缺任一模型价不报金额。请求归属摘要随请求指标事务写入、
+  按逐次请求计价的完整合计除以 `drop`，缺任一模型价或只有部分金额时不外推。请求归属摘要随请求指标事务写入、
   随主记录删除；旧快照没有归属证据，不参与容量估算。快照和接口不返回原始凭据。
 - **`instances[].usage_status`**：`disabled`（本地关闭）、`warming`（等待首次采集）、`off`（上游关闭）、
   `unsupported`（接口或字段不支持）、`active`（近期出队成功）、`error`（失败或中断）。账号可带
@@ -2206,7 +2206,7 @@ http://127.0.0.1:8000/ui/
 | `dimensions` | 三个拆分维度，键名是**原始列名**，与 `/ui/workspace-usage.json` 的 `layers` 同一约定 |
 | `recent_requests` | 最近调用明细，默认 50 条、上限 200 条 |
 
-关于 `upstream_model_id`：成本估算必须按这一维分组。`model_id` 是调用方自取的**本地路由名**（可能叫 `gpt-4o` 而实际打到 `gpt-4o-2024-07-18`），它是唯一能与 models.dev 价格目录对上的字段。
+关于 `upstream_model_id`：成本估算以真实上游模型为准。`model_id` 是调用方自取的**本地路由名**，不用于补价。
 
 **明文 key 在任何响应里都不出现**：新建与轮换是仅有的两个例外。这把 key 的持有者本来就知道自己的凭据，服务端没有理由再回显一次——看板会被投屏、截图、随手转发。
 
@@ -2540,9 +2540,9 @@ http://127.0.0.1:8000/ui/
 
 ### `GET /ui/pricing.json`
 
-返回 models.dev 价格目录的服务端缓存快照，供 WebUI 估算成本。**不需要鉴权**：内容是 models.dev 的公开数据，与 `/ui/` 下的静态资产同级。
+返回 LiteLLM 与 models.dev 公开目录派生的价格快照。**不需要鉴权**，不包含本地模型配置和用量信息。
 
-价格目录由服务进程在启动时取回一次、此后每 6 小时复验一次（条件请求，命中时是 `304`，不重复传 230 KB）。它**只驻内存、不落盘**；取回失败不会清空已有目录，而是在载荷的 `error` 字段里说明，让界面显示"旧价格 + 告警"。
+服务启动时取回、每 6 小时复验。两个来源独立使用 ETag 和内存快照，任一刷新失败时保留该来源旧数据及另一来源可用数据，并在 `error` 中提示。
 
 | 参数 | 说明 |
 | --- | --- |
@@ -2566,14 +2566,16 @@ http://127.0.0.1:8000/ui/
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `version` | 整数 | 载荷版本，字段形状有破坏性变化时递增 |
-| `source` | 字符串 | 价格来源，固定为 models.dev 的 `api.json` |
+| `source` | 字符串 | 主来源 URL，逐模型的实际来源见 `models[id].source` |
 | `updated_at` | 字符串 \| null | 目录取回时间（RFC3339 UTC）；从未成功取回时为 `null` |
 | `error` | 字符串 \| null | 最近一次刷新失败的原因；非 `null` 表示当前价格是旧的 |
 | `models` | 对象 | 小写模型 id → 单价，单位是 **USD / 100 万 token** |
 
 `models` 里的条目只保证有 `input` 与 `output`；`cache_read` / `cache_write` **缺失即不存在**（不会补 `0`），客户端应回退到 `input` 价而不是当成免费。
 
-同一模型 id 在 models.dev 上可能被多家供应商列出，服务端已按"排除 `input`/`output` 全为 `0` 的挂名条目后取最便宜"收敛成一条。这一步不能省：实测有数百个模型被部分供应商标成全 `0`，不做排除会让成本页显示一张全零的假账。
+每条包含 `vendor`、`source`（`litellm` 或 `models.dev`）、`source_url`，只采信原厂分组及对应家族，LiteLLM 优先，不跨厂商择低。`tiers[].above` 是整次输入门槛，`inclusive` 表示包含边界值；`batch`、`priority`、`off_peak` 为可选档位。`image_input`、`image_cache_read`、`image_output` 按百万图片 Token，`per_image` 和 `per_input_image` 按张，`video_seconds` 为分辨率到每秒单价的映射。媒体专属价格不能用基础 `output: 0` 代替。
+
+请求明细、上游模型分组 `stats`、访客上游模型统计以及账号/额度用量行可附带 `billing`；`series.billing` 逐桶对齐，空桶为 `null`。`input`、`output`、`cache_read`、`cache_write` 是美元金额，不是单价；`requests` 为总次数，`priced_requests`、`priced_tokens` 仅计完整计价部分。`partial` 为真时，正金额仅代表已知部分；没有已知金额不等于免费。只在有证据时保留请求明细 `billing_details`，不依赖提示词或请求期望输出量。
 
 状态码：
 
@@ -2635,7 +2637,7 @@ http://127.0.0.1:8000/ui/
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `version` | 整数 | 载荷版本，字段形状有破坏性变化时递增 |
-| `source` | 字符串 | 证据来源，与 `/ui/pricing.json` 是同一份 models.dev `api.json` |
+| `source` | 字符串 | 类型证据来自 models.dev 的 `api.json`，不依赖 LiteLLM |
 | `catalog_available` | 布尔 | 服务端是否已持有 models.dev 目录；为 `false` 时结论只来自名字规则 |
 | `models` | 对象 | **请求里的原始模型名** → 判定。键带前缀/日期后缀也照原样回，去前缀与去日期是服务端内部的匹配手段 |
 
@@ -2677,9 +2679,9 @@ http://127.0.0.1:8000/ui/
 
 不能直接用 `uncached_prompt_tokens` 乘 `input`：对 Anthropic，`prompt_tokens = input_tokens + cache_read + cache_creation`，而 `uncached_prompt_tokens` 等于 `input + cache_creation`，拿它乘输入价会把缓存写计费两次——一次按输入价、一次按 `cache_write`。
 
-匹配按 `upstream_model` 名称（大小写不敏感），依次尝试：原名 → 去掉 `vendor/` 前缀 → 去掉 `-YYYY-MM-DD` / `-YYYYMMDD` 日期后缀。匹配不到时成本显示 `—`，**不显示 `$0`**；有部分条目未匹配时，界面会明确标出"x/y 项有定价"，避免局部金额被读成完整账单。
+按上游模型匹配，支持已知区域和对应原厂前缀。未知型号显示 `—`，不回退本地任务名或相近版本。
 
-> 当前实现使用目录里的**基础单价**，忽略 models.dev 的阶梯定价（`cost.tiers`，如超长上下文加价，约 460 个模型带此字段）；也不做汇率换算，金额固定是 USD。
+> 金额以 USD 表示；逐次按含缓存的完整输入选档后再累加，不能将多次请求的 Token 总和作为一次长上下文输入。
 
 ### `GET /api/logs`
 

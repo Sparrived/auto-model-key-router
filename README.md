@@ -66,7 +66,7 @@
   - 实时监控 RPM、TPM、成功率、P95/平均延迟、流式首字耗时（TTFT）。
   - 全链路请求桑基流向图（工作空间 → 请求模型 → 真实模型 → 供应商 → 上游 Key → 上游模型）。
   - 状态监控页：按供应商 / 上游模型 / 上游 Key 铺开的健康色块矩阵（固定最近 12 小时、每格 15 分钟，成功率 / 首字延迟 / 缓存率三口径着色），配错误原因归因与模型明细。
-  - 基于 [models.dev](https://models.dev) 公开单价自动核算 Token 开销（USD）。
+  - 按 [LiteLLM](https://github.com/BerriAI/litellm) 与 [models.dev](https://models.dev) 中的原厂分组报价逐次估算 API 等效价值（USD）。
 - 🔌 **一键客户端集成**：在 WebUI 中一键将本地 Claude Code、Codex、Pi Agent 接驳至 AMKR，支持无损自动回退。
 
 ---
@@ -504,7 +504,7 @@ AMKR 提供强大的命令行工具集，可在无桌面终端或脚本环境中
 - **第三方后台嵌入安全**：
   - 嵌入工作空间控制台必须使用专用 **面板 Key (`amkr_ws_...`)**，该 Key 仅允许查看和修改对应空间的任务与统计，杜绝越权访问 `/v1/*` 推理或全局配置。
 - **单价估算隐私保证**：
-  - AMKR 定期访问 `https://models.dev/api.json` 仅用于拉取模型公开单价以计算 Token 预估开销，**绝不上传**任何本地配置、Key、请求内容或用量统计。离线部署时若无法连接，费用将显示为 `—`，所有核心路由与代理功能均不受影响。
+  - AMKR 定期从 `raw.githubusercontent.com/BerriAI/litellm` 和 `models.dev/api.json` 拉取公开目录，此过程**不上传**本地配置、Key、请求内容或用量统计。离线冷启动没有报价时费用显示为 `—`，路由与代理不依赖目录。
 
 ---
 

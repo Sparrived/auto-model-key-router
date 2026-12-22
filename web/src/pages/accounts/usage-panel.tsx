@@ -5,7 +5,7 @@ import { memo } from "react";
 import { Image as ImageIcon, AlertTriangle } from "lucide-react";
 import { cn } from "@/lib/cn";
 import { formatCompact, formatCount, formatPercent } from "@/lib/format";
-import { estimateCost, formatCost, formatCostExact, lookupPrice, type PriceIndex } from "@/lib/pricing";
+import { estimateCost, formatCost, formatEstimate, isPartial, lookupPrice, type PriceIndex } from "@/lib/pricing";
 import type { CPAAccount, CPAAccountInstance, CPAQuotaWindow, CPAUsage } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -40,6 +40,7 @@ export interface UsageSummaryResult {
   pricedFailed: number;
   missing: number;
   incomplete: boolean;
+  partialBilling: boolean;
 }
 
 // 实测金额只合计有单价和用量的行；失败但有用量的请求也会计费。不能用聚合行数代替请求数。
@@ -60,6 +61,7 @@ export function summarizeUsage(records: CPAUsage[], prices?: PriceIndex | null):
   let missing = 0;
   let counted = true;
   let incomplete = false;
+  let partialBilling = false;
 
   for (const record of records) {
     requests += record.requests;
@@ -72,37 +74,36 @@ export function summarizeUsage(records: CPAUsage[], prices?: PriceIndex | null):
     let seen = 0;
     let missingRows = 0;
     for (const row of record.usage ?? []) {
-      const count = row.requests ?? 0;
+      const count = row.billing?.requests ?? row.requests ?? 0;
       seen += count;
       prompt += row.prompt_tokens;
       completion += row.completion_tokens;
       cacheRead += row.cache_read_input_tokens;
       cacheWrite += row.cache_creation_input_tokens;
-      if (row.incomplete || row.prompt_tokens + row.completion_tokens <= 0) {
+      if (!row.billing && (row.incomplete || row.prompt_tokens + row.completion_tokens <= 0)) {
         incomplete = true;
         missingRows += count;
         continue;
       }
-      const cost = estimateCost(lookupPrice(prices, row.upstream_model_id), row);
+      const entry = lookupPrice(prices, row.upstream_model_id);
+      const cost = estimateCost(entry, row);
       if (cost == null) {
-        if (prices) unpriced.add(row.upstream_model_id || "未知模型");
+        if (prices && !entry) unpriced.add(row.upstream_model_id || "未知模型");
+        else partialBilling = true;
         continue;
       }
+      partialBilling ||= isPartial(row.billing);
       amount = (amount ?? 0) + cost;
-      priced += count;
-      if (row.failed) pricedFailed += count;
+      const complete = row.billing?.priced_requests ?? count;
+      priced += complete;
+      if (row.failed) pricedFailed += complete;
     }
     if (seen !== record.requests) counted = false;
     missing += record.missing_requests ?? (record.usage?.length ? missingRows : record.requests);
     incomplete ||= !!record.incomplete || (record.requests > 0 && !record.usage?.length);
   }
   incomplete ||= missing > 0;
-  const partial = incomplete || unpriced.size > 0;
-  const display = amount == null
-    ? "—"
-    : partial
-      ? `≥ ${amount > 0 && amount < 0.0001 ? formatCostExact(amount) : formatCost(amount)}`
-      : formatCost(amount);
+  const display = formatEstimate(amount, incomplete || unpriced.size > 0 || partialBilling);
   const tokens = prompt + completion;
   const freshInput = Math.max(0, prompt - cacheRead - cacheWrite);
 
@@ -125,6 +126,7 @@ export function summarizeUsage(records: CPAUsage[], prices?: PriceIndex | null):
     pricedFailed,
     missing,
     incomplete,
+    partialBilling,
   };
 }
 
@@ -282,7 +284,7 @@ export const UsagePeriodCard = memo(function UsagePeriodCard({
         <div className="min-w-0">
           <div className="text-[11px] text-ink-3">等效 API</div>
           <div className="mt-0.5 font-mono text-[15px] font-semibold text-ink">{summary.display}</div>
-          {summary.counted && summary.requests > 0 && prices ? (
+          {summary.counted && summary.requests > 0 && (prices || summary.amount != null) ? (
             <div className="text-[11px] text-ink-3">
               已计价 {formatCount(summary.priced)}/{formatCount(summary.requests)}
               {summary.pricedFailed > 0 ? `（含失败 ${formatCount(summary.pricedFailed)}）` : ""}
@@ -309,8 +311,9 @@ export const UsagePeriodCard = memo(function UsagePeriodCard({
         </div>
       ) : null}
 
-      {(summary.unpriced.size > 0 || summary.incomplete) ? (
+      {(summary.unpriced.size > 0 || summary.incomplete || summary.partialBilling) ? (
         <div className="flex flex-wrap items-center gap-1.5 border-t border-rule pt-2 text-[11px]">
+          {summary.partialBilling && <span className="text-warn-ink">部分请求缺少完整计价依据（如图像分类用量），仅计已知部分</span>}
           {summary.unpriced.size > 0 ? (
             <span className="inline-flex items-center gap-1 rounded-chip bg-warn-bg px-1.5 py-0.5 text-warn-ink">
               <AlertTriangle aria-hidden className="size-3 shrink-0" />
@@ -428,7 +431,7 @@ export function UsagePanel({
 
       {(hasUsage || hasCapacity) ? (
         <p className="text-[11px] text-ink-3">
-          按北京时间统计已采集时段；等效金额按 API 单价目录估算（≥ 为已知部分，— 为无法计价），非官方账单。
+          按北京时间统计已采集时段；等效金额按原厂分组报价逐请求估算（≥ 为已知部分，— 为无法计价），非官方账单。
           {pool ? " 池剩余按全池去重统计，不含初估、沿用值与停用账号；5h 与 7d 窗口不可相加。" : ""}
           {prices.data?.error ? " 当前价格目录未更新，使用旧单价。" : ""}
         </p>

@@ -9,7 +9,20 @@ export interface WindowInfo {
   hours: number | null;
 }
 
+// 金额是逐请求选定价格档位后汇总的美元，不是单价或 Token。
+export interface Billing {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write: number;
+  priced_requests: number;
+  priced_tokens: number;
+  requests: number;
+  partial: boolean;
+}
+
 export interface MetricStats {
+  billing?: Billing;
   requests: number;
   successes?: number;
   failures?: number;
@@ -78,6 +91,7 @@ export interface SeriesResponse {
 }
 
 export interface RequestItem extends MetricStats {
+  billing_details?: { service_tier?: string };
   id: number;
   created_at: string;
   model_id?: string | null;
@@ -274,6 +288,19 @@ export interface PricingModelEntry {
   output: number;
   cache_read?: number | null;
   cache_write?: number | null;
+  vendor?: string;
+  source?: string;
+  source_url?: string;
+  tiers?: Array<PricingModelEntry & { above: number; inclusive?: boolean }>;
+  image_input?: number;
+  image_cache_read?: number;
+  image_output?: number;
+  per_image?: number;
+  per_input_image?: number;
+  video_seconds?: Record<string, number>;
+  off_peak?: PricingModelEntry;
+  priority?: PricingModelEntry;
+  batch?: PricingModelEntry;
 }
 
 export interface PricingResponse {
@@ -348,6 +375,7 @@ export type BreakdownKey =
     };
 
 export interface BreakdownSeries {
+  billing?: (Billing | null)[];
   requests: number[];
   successes: number[];
   failures: number[];
@@ -659,6 +687,7 @@ export interface QuotaCapacity {
   total_tokens?: number;
   remaining_tokens?: number;
   usage?: Array<{
+    billing?: Billing;
     upstream_model_id: string;
     prompt_tokens: number;
     completion_tokens: number;

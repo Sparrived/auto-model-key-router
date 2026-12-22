@@ -194,6 +194,20 @@ afterEach(() => {
 });
 
 describe("成本口径", () => {
+  it("逐请求金额和分桶优先于目录，部分模型、other 及缺价桶不重复估算", () => {
+    const data = structuredClone(BREAKDOWN);
+    const group = data.groups[0];
+    const billing = { input: 1, output: 2, cache_read: 3, cache_write: 4, priced_requests: 14, requests: 20, priced_tokens: 1_000_000, partial: true };
+    group.stats.billing = billing;
+    group.series.billing = [billing, null];
+    data.other = { ...group, stats: { ...group.stats, billing: { ...billing, output: 3 } } };
+    const summary = buildCostSummary(null, data, 0, 24);
+    expect(summary.totalCost).toBe(21);
+    expect(summary.pricedRequests).toBe(28);
+    expect(summary.pricedTokens).toBe(2_000_000);
+    expect(summary.partial).toBe(true);
+    expect(costSeriesForGroup(group, pricingIndex().models.get("gpt-4o-mini")!, BUCKETS)).toEqual([10, null]);
+  });
   it("总额等于四部分之和，覆盖率按 Token 计算，零成本显示破折号", () => {
     const summary = buildCostSummary(pricingIndex(), BREAKDOWN, 2_500_000, 24);
     expect(summary.totalCost).toBeCloseTo(0.735, 10);

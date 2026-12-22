@@ -1,7 +1,7 @@
 // 成本估算口径回归：从 legacy 的 webui_pricing_probe.mjs 搬过来。
 //
 // 这里钉住三件最容易出错的事：缓存 token 不能重复计费；拿不到单价必须回 null 而不是 0；
-// 匹配要大小写不敏感、能穿透日期后缀与供应商前缀。
+// 匹配要大小写不敏感，但不能用其他厂商或未知快照的价格。
 
 import { afterEach, describe, expect, it } from "vitest";
 import * as m from "./pricing";
@@ -12,7 +12,7 @@ const document = {
   updated_at: "2026-01-02T03:04:05Z",
   error: null,
   models: {
-    "gpt-4o": { input: 2.5, output: 10, cache_read: 1.25 },
+    "gpt-4o": { vendor: "openai", input: 2.5, output: 10, cache_read: 1.25 },
     "claude-sonnet-4-5": { input: 3, output: 15, cache_read: 0.3, cache_write: 3.75 },
     "no-cache-price": { input: 1, output: 2 },
     "bad-entry": { input: "x", output: 2 },
@@ -55,21 +55,44 @@ describe("单价匹配", () => {
     expect(m.lookupPrice(index, "GPT-4O")?.input).toBe(2.5);
     expect(m.lookupPrice(index, "  gpt-4o  ")?.input).toBe(2.5);
     expect(m.lookupPrice(index, "openai/gpt-4o")?.input).toBe(2.5);
+    expect(m.lookupPrice(index, "azure/gpt-4o")).toBeNull();
     expect(m.lookupPrice(index, "not-a-model")).toBeNull();
     expect(m.lookupPrice(index, "")).toBeNull();
     expect(m.lookupPrice(index, null)).toBeNull();
     expect(m.lookupPrice(null, "gpt-4o")).toBeNull();
   });
 
-  it("剥离日期后缀，但不误伤普通名字", () => {
-    expect(m.lookupPrice(dated, "gpt-4o-mini-2024-07-18")?.input).toBe(0.15);
-    expect(m.lookupPrice(dated, "gpt-4o-mini-20240718")?.input).toBe(0.15);
+  it("快照只按完整型号匹配，已核实的地区前缀和别名可归一", () => {
+    expect(m.lookupPrice(dated, "gpt-4o-mini-2024-07-18")).toBeNull();
+    expect(m.lookupPrice(dated, "gpt-4o-mini-20240718")).toBeNull();
+    const alias = m.normalizeCatalog({ models: { "deepseek-flash": { vendor: "deepseek", input: 0.3, output: 1.2 } } });
+    expect(m.lookupPrice(alias, "cn:deepseek-v4.1-flash-1214")?.input).toBe(0.3);
+    expect(m.lookupPrice(alias, "deepseek-v4.1-flash-1102")).toBeNull();
     expect(m.lookupPrice(datedOnly, "claude-3-7-sonnet-20250219")?.input).toBe(3);
     expect(m.lookupPrice(dated, "gpt-4o-mini-latest")).toBeNull();
   });
 });
 
 describe("成本公式", () => {
+  it("单次请求按输入选档，聚合不猜分档或媒体用量，明确缺价不回退", () => {
+    const idx = m.normalizeCatalog({ models: {
+      astra: { input: 8, output: 40, vendor: "openai", source: "litellm", tiers: [{ above: 272000, input: 16, output: 60 }, { above: 300000, input: 20, output: 70 }] },
+      grok: { input: 2, output: 6, tiers: [{ above: 200000, inclusive: true, input: 4, output: 12 }] },
+      sunburst: { input: 5, output: 0, image_output: 30 },
+    } });
+    const row = { upstream_model_id: "astra", prompt_tokens: 272000 };
+    expect(m.requestCost(idx, row)).toBeCloseTo(2.176);
+    expect(m.requestCost(idx, { ...row, prompt_tokens: 272001 })).toBeCloseTo(4.352016);
+    expect(m.requestCost(idx, { ...row, prompt_tokens: 400000 })).toBeCloseTo(8);
+    expect(m.requestCost(idx, { ...row, billing_details: { service_tier: "priority" } })).toBeNull();
+    expect(m.requestCost(idx, { upstream_model_id: "grok", prompt_tokens: 200000 })).toBeCloseTo(0.8);
+    expect(m.aggregateCost(idx, "astra", row)).toBeNull();
+    expect(m.requestCost(idx, { ...row, upstream_model_id: "sunburst" })).toBeNull();
+    const missing = { input: 0, output: 0, cache_read: 0, cache_write: 0, requests: 1, priced_requests: 0, priced_tokens: 0, partial: true };
+    expect(m.requestCost(idx, { ...row, billing: missing })).toBeNull();
+    expect(m.requestCost(null, { ...row, billing: { ...missing, output: 0.15 } })).toBeCloseTo(0.15);
+    expect(m.formatEstimate(0.15, true)).toBe("≥ $0.1500");
+  });
   const index = m.normalizeCatalog(document);
   const sonnet = index?.models.get("claude-sonnet-4-5");
   const gpt4o = index?.models.get("gpt-4o");
