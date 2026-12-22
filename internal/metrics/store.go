@@ -53,7 +53,7 @@ func SetNowForTest(now func() time.Time) (restore func()) {
 
 // Store 对应 metrics.py 的 MetricsStore。
 //
-// 写操作由 writeMu 串行化：SQLite 同一时刻只允许一个写事务，串行化把
+// 请求指标写操作由 writeMu 串行化：SQLite 同一时刻只允许一个写事务，串行化把
 // SQLITE_BUSY 重试变成不可能发生，也让「写入顺序 == id 顺序」这一隐含假设成立
 // （request_history 的 before_id 分页依赖它）。
 type Store struct {
@@ -70,6 +70,7 @@ type Store struct {
 	stmtInsertAccessKey *sql.Stmt
 	stmtInsertSource    *sql.Stmt
 	stmtInsertShape     *sql.Stmt
+	stmtInsertQuota     *sql.Stmt
 
 	startedAt time.Time
 	active    int
@@ -125,6 +126,9 @@ type RecordParams struct {
 	Stream          bool
 	APIFormat       string
 	ReasoningEffort string
+	// 仅接受代理端生成的端点和凭据指纹，不写入原始地址或密钥。
+	QuotaEndpoint   string
+	QuotaCredential string
 }
 
 // Open 打开（必要时创建）指标库，对应 MetricsStore.__init__。
@@ -227,6 +231,7 @@ func (s *Store) Close() error {
 		s.stmtInsertAccessKey,
 		s.stmtInsertSource,
 		s.stmtInsertShape,
+		s.stmtInsertQuota,
 	} {
 		if stmt != nil {
 			if err := stmt.Close(); err != nil && firstErr == nil {
@@ -239,6 +244,7 @@ func (s *Store) Close() error {
 	s.stmtInsertAccessKey = nil
 	s.stmtInsertSource = nil
 	s.stmtInsertShape = nil
+	s.stmtInsertQuota = nil
 	if s.writeDB != nil {
 		if err := s.writeDB.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -315,10 +321,22 @@ func (s *Store) initSchema() error {
 	if _, err := s.writeDB.Exec(createRequestShapeTableSQL); err != nil {
 		return err
 	}
+	if err := s.initQuotaSamples(); err != nil {
+		return err
+	}
+	if _, err := s.writeDB.Exec(createRequestQuotaSQL); err != nil {
+		return err
+	}
+	if _, err := s.writeDB.Exec(createCPAUsageSQL); err != nil {
+		return err
+	}
+	if err := s.initQuotaAnalysis(); err != nil {
+		return err
+	}
 	return s.prepareWriteStatements()
 }
 
-// prepareWriteStatements 预编译单次 Record 热路径用到的五条 INSERT 语句，避免每条请求
+// prepareWriteStatements 预编译单次 Record 热路径用到的 INSERT 语句，避免每条请求
 // 重复解析 SQL。必须在 initSchema 建表完成后、writeMu 锁内调用。
 func (s *Store) prepareWriteStatements() error {
 	specs := []struct {
@@ -330,6 +348,7 @@ func (s *Store) prepareWriteStatements() error {
 		{&s.stmtInsertAccessKey, insertAccessKeySQL},
 		{&s.stmtInsertSource, insertRequestSourceSQL},
 		{&s.stmtInsertShape, insertRequestShapeSQL},
+		{&s.stmtInsertQuota, insertRequestQuotaSQL},
 	}
 	for _, spec := range specs {
 		stmt, err := s.writeDB.Prepare(spec.query)
@@ -437,15 +456,17 @@ func (s *Store) recordSync(
 	if durationMS < 0 {
 		durationMS = 0
 	}
-	hasSideTables := params.Workspace != "" || params.AccessKeyID != "" ||
+	hasQuota := params.QuotaEndpoint != "" || params.QuotaCredential != ""
+	hasSideTables := hasQuota || params.Workspace != "" || params.AccessKeyID != "" ||
 		params.ClientAddr != "" || params.APIFormat != ""
 
+	now := nowBeijing()
 	metricArgs := []any{
 		// 必须走 formatISO：直接 .Format("2006-01-02T15:04:05") 会**丢掉微秒**，
 		// 而 Python 的 isoformat() 在有微秒时保留 6 位。丢微秒不只是精度问题：
 		// 同一秒内的多条记录会变成同一个 created_at 字符串，使字典序窗口边界
 		// （created_at <= now）把本该排除的记录算进来。
-		formatISO(nowBeijing()),
+		formatISO(now),
 		callerType,
 		params.ModelID,
 		requestModelID,
@@ -472,8 +493,8 @@ func (s *Store) recordSync(
 		return err
 	}
 
-	// 主表与四张旁挂表放进**同一个事务**提交：
-	//   1. 把最多 5 次 WAL 提交压成 1 次，显著降低高并发下的 writeMu 持有时间；
+	// 主表与旁挂表放进**同一个事务**提交：
+	//   1. 把多次 WAL 提交压成 1 次，显著降低高并发下的 writeMu 持有时间；
 	//   2. 保证主行与归属/来源/形态旁挂行原子落盘，异常退出不会留下半残记录。
 	tx, err := s.writeDB.Begin()
 	if err != nil {
@@ -523,6 +544,12 @@ func (s *Store) recordSync(
 		if _, err := tx.Stmt(s.stmtInsertShape).Exec(
 			requestID, stream, params.APIFormat,
 			nullableText(params.ReasoningEffort)); err != nil {
+			return err
+		}
+	}
+	if hasQuota {
+		if _, err := tx.Stmt(s.stmtInsertQuota).Exec(requestID, now.Unix(),
+			nullableText(params.QuotaEndpoint), nullableText(params.QuotaCredential)); err != nil {
 			return err
 		}
 	}

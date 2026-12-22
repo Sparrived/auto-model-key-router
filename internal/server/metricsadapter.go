@@ -75,6 +75,8 @@ func recordParams(record proxy.MetricRecord) metrics.RecordParams {
 		statusCode = &value
 	}
 	return metrics.RecordParams{
+		QuotaEndpoint:    record.QuotaEndpoint,
+		QuotaCredential:  record.QuotaCredential,
 		ModelID:          record.ModelID,
 		KeyName:          record.KeyName,
 		StatusCode:       statusCode,

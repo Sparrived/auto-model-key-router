@@ -197,6 +197,8 @@ type MetricsSink interface {
 // Workspace 是**有意增补**：参照实现没有工作空间概念。它不进入 request_metrics
 // 的列，而是单独落到 request_workspace 旁挂表（见 internal/metrics/schema.go）。
 type MetricRecord struct {
+	QuotaEndpoint, QuotaCredential string `json:"-"`
+
 	ModelID          string
 	KeyName          string
 	StatusCode       *int

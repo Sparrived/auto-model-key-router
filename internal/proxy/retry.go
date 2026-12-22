@@ -15,6 +15,7 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/formatting"
 	"github.com/Sparrived/auto-model-key-router/internal/keypool"
 	"github.com/Sparrived/auto-model-key-router/internal/proxysupport"
+	"github.com/Sparrived/auto-model-key-router/internal/quota"
 	"github.com/Sparrived/auto-model-key-router/internal/routetrace"
 	"github.com/Sparrived/auto-model-key-router/internal/runtime"
 )
@@ -1398,6 +1399,7 @@ func (h *Handler) recordMetric(context *RequestContext, key config.KeyConfig, re
 	if h.metrics == nil {
 		return
 	}
+	record.QuotaEndpoint, record.QuotaCredential = quota.UsageIDs(key.BaseURL, key.APIKey)
 	_ = h.metrics.Record(contextOf(context.Request), record)
 }
 
