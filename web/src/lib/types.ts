@@ -89,6 +89,8 @@ export interface RequestItem extends MetricStats {
   stream?: boolean;
   api_format?: string | null;
   success?: boolean;
+  /** 由网关确认协议正常结束且没有业务输出；旧记录缺失时不按 Token 数推断。 */
+  empty_output?: boolean;
   status_code?: number | null;
   access_key_id?: string | null;
   access_key_name?: string | null;
@@ -645,6 +647,13 @@ export interface CPAAccountActionResponse {
 
 export interface QuotaCapacity {
   status: "estimated" | "insufficient" | "ambiguous" | "incomplete" | "external";
+  provisional?: boolean;
+  retained?: boolean;
+  estimated_at?: string;
+  samples?: number;
+  span_seconds?: number;
+  required_drop?: number;
+  reason?: "coverage" | "reset" | "samples" | "span" | "drop" | "requests" | "mixed";
   requests?: number;
   drop?: number;
   total_tokens?: number;
@@ -678,6 +687,22 @@ export interface QuotaForecast {
 
 export interface CPAQuotaWindow {
   key?: string;
+  window_minutes?: number;
+  resource?: "image" | "text";
+  observed_at?: string;
+  image_quota?: {
+    requests: number;
+    images?: number;
+    unknown_requests?: number;
+    partial?: boolean;
+    total_images?: number;
+    remaining_images?: number;
+    per_image?: number;
+    historical_per_image?: number;
+    cycles?: number;
+    confidence?: "low" | "medium" | "high";
+    reason?: string;
+  };
   label?: string;
   window?: string;
   group?: string;
@@ -781,13 +806,23 @@ export interface QuotaFreezeReleaseResponse {
 }
 
 export interface CPAUsage {
+  image_requests?: number;
+  images?: number;
+  unknown_image_requests?: number;
   incomplete?: boolean;
+  missing_requests?: number;
   requests: number;
   failed: number;
-  usage: NonNullable<QuotaCapacity["usage"]>;
+  usage: Array<NonNullable<QuotaCapacity["usage"]>[number] & {
+    requests?: number;
+    incomplete?: boolean;
+    failed?: boolean;
+  }>;
 }
 
 export interface CPAAccount {
+  /** 分资源去重后的展示窗口，不替代 windows 的原始冻结读数。 */
+  display_windows?: CPAQuotaWindow[];
   usage_today?: CPAUsage;
   usage_month?: CPAUsage;
   /** 该账号是否有硬性耗尽的额度窗口。 */

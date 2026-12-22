@@ -215,6 +215,26 @@ describe("概览页", () => {
     await waitFor(() => expect(within(list).getAllByRole("button")).toHaveLength(4));
   });
 
+  it("空输出仅依据成功记录的显式标记，保留成功筛选与请求详情", async () => {
+    const base = { ...STREAM_ITEMS[0], completion_tokens: 4 };
+    installFetch({ streamItems: [
+      { ...base, id: 1, empty_output: true, retried: true },
+      { ...base, id: 2 },
+      { ...base, id: 3, success: false, empty_output: true },
+    ] });
+    const user = userEvent.setup();
+    renderPage();
+    const list = await screen.findByRole("list", { name: "实时请求流" });
+    expect(within(list).getByText("失败 · HTTP 200")).toBeVisible();
+    await user.click(screen.getByRole("radio", { name: "成功 2" }));
+    expect(within(list).getByText("成功 · HTTP 200")).toBeVisible();
+    expect(within(list).queryByText("失败 · HTTP 200")).toBeNull();
+    const label = "成功 · 空输出 · HTTP 200 · 已重试";
+    await user.click(within(list).getByText(label));
+    const dialog = await screen.findByRole("dialog", { name: "请求详情" });
+    expect(within(dialog).getByText(label)).toBeVisible();
+  });
+
   it("实时请求流按返回行计数，失败页签只留下失败行", async () => {
     installFetch();
     const user = userEvent.setup();

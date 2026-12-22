@@ -212,6 +212,12 @@ Responses 的预算耗尽或内容过滤导致的受控 `response.incomplete` �
 流式对话请求若收到显式 JSON 响应，会原样透传并检查错误/空输出，不混入 SSE；此兼容检查最多观察 1 MiB，
 超限会保守记为失败但不惩罚 Key，音频等非对话二进制透传不受影响。
 
+**正常空输出**不是异常空流。Chat Completions 有合法的空 `delta` / `message`，且所有已见选项均以
+`finish_reason: stop` 结束；Responses 有 `response.completed` 和空输出数组；Messages 有合法的助手消息开场、
+`end_turn` 或 `stop_sequence` 及 `message_stop`：这些情况正常收尾，不注入错误、不重放、不惩罚 Key。
+单独 `[DONE]`、只有心跳、没有正常结束证据、上游错误或转换丢失内容不算静默。非流式 Chat 缺失或空 `choices`
+仍按异常空壳处理。请求明细仅对确认成功的空输出追加 `empty_output: true`；保留实际用量，不按 Token 数推断或回填旧记录。
+
 ### 结构化决策端点：`model` 可省略
 
 `/v1/decide` 与 `/v1/classify`（Laya / Jev 等结构化决策模型）的规范调用**不带 `model`**：用哪个模型由上游按 Key 决定。这两个端点上：
@@ -1734,7 +1740,7 @@ CPA 侧的口径与边界：
   `sdk/cliproxy/auth/quota_signals.go`）；`quota` 是现场查询的归一化结果。同一账号
   两者都有时**后者覆盖前者**——它们算的是同一件事，而现场值更新，混起来会出现一半新一半旧的
   进度条。两条通道都不需要 AMKR 自己去请求上游。
-- **`remaining` 是剩余比例**（0..1），不是已用；`reset_at` 归一成 RFC3339。
+- **`remaining` 是剩余比例**（0..1），不是已用；`reset_at` 归一成 RFC3339。Codex 的 `window_minutes` 为上游明确给出的正时长，缺失时不凭位置猜测。非正占位不展示，明确耗尽或拒绝仍保留硬限额信号。
 - **`windows[].forecast` 可选**：CPA 账号、逐模型与直接订阅共用，仅用于展示。`status` 为
   `warming`（样本不足）、`stale`（过期）、`idle`（未见消耗）、`exhausted`（已耗尽）、
   `early`（预计提前耗尽）、`sustainable`（预计可撑到重置）或 `unknown`（无法判断）。
@@ -1744,15 +1750,23 @@ CPA 侧的口径与边界：
   指标库按窗口哈希和观测秒去重，存剩余比例、重置秒，写入时清理七天前快照。历史不可用时仍返回原读数。
 - **`forecast.capacity` 可选**：`status` 为 `estimated`（粗估）、`insufficient`（样本或重置依据不足）、
   `ambiguous`（归属不明）、`incomplete`（用量不完整或查询超限）、`external`（下降附近缺少对应请求）。
-  只有 `estimated` 返回 `requests`、`drop`（下降比例，0.2 即 20 个百分点）、`total_tokens`、
-  `remaining_tokens` 与按 `upstream_model_id` 汇总的实测 `usage[]`。其中 `prompt_tokens` 已含
+  `samples`、`span_seconds`、`requests`、`drop`、`required_drop` 表示观测数、跨度、请求数、下降比例和最低下降比例。
+  `reason` 说明缺口（`coverage/reset/samples/span/drop/requests/mixed`）。`estimated` 返回 `total_tokens`、
+  `remaining_tokens`；`provisional` 表示小降幅初估，`retained` 表示沿用 `estimated_at` 的整窗 Token，不返回估价明细。
+  新估计按 `upstream_model_id` 汇总实测 `usage[]`。其中 `prompt_tokens` 已含
   `cache_read_input_tokens` 和 `cache_creation_input_tokens`，另有 `completion_tokens`。
   前端按价格目录分项计价再除以 `drop`，缺任一模型价不报金额。请求归属摘要随请求指标事务写入、
   随主记录删除；旧快照没有归属证据，不参与容量估算。快照和接口不返回原始凭据。
 - **`instances[].usage_status`**：`disabled`（本地关闭）、`warming`（等待首次采集）、`off`（上游关闭）、
   `unsupported`（接口或字段不支持）、`active`（近期出队成功）、`error`（失败或中断）。账号可带
   `usage_today` / `usage_month`，按北京时间统计已采集的 `requests`（执行次数，含失败）、`failed`、
-  `usage[]`（与容量模型分类同形）及 `incomplete`（缺用量分类时不估金额）。时间按开始时间加 `latency_ms`。
+  `usage[]`、`incomplete` 和 `missing_requests`。每行 `requests` 表示执行数，`failed`、`incomplete` 分别标记失败与用量缺失。
+  用量完整且有单价的行独立计价；不完整时只展示已知下限。时间按开始时间加 `latency_ms`。
+- **生图数据**：`usage_today` / `usage_month` 可含 `image_requests`（执行次数）、`images`（确认的输出张数，缺失不等于 0）、
+  `unknown_image_requests`（未确认张数的次数）。账号 `display_windows[]` 将原始 `windows` 和可识别的 Codex 逐模型窗口按限额池与时长合并，
+  仅用于显示。`resource` 为 `text` 或 `image`，`observed_at` 是该窗观测时间。`image_quota` 的 `requests`、`images`、
+  `unknown_requests`、`partial` 表示本周期已采集情况；`total_images`、`remaining_images` 是估计张数，`per_image`、
+  `historical_per_image` 为每张消耗的额度比例，`cycles` 为已结束周期样本数，`confidence` 表示一致性，`reason` 解释不可估原因。
 - **`forecast.analysis` 可选**：`cycles` 为历史有效容量周期数，`typical_tokens` 为整窗容量中位数，
   `confidence` 为历史一致性（`low` / `medium` / `high`）。`backtests`、`mae` 为 30 分钟回测数和
   平均绝对误差，`utilization_cycles`、`utilization` 为利用率样本周期数与平均利用率；后两种比率用 0..1。

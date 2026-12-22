@@ -1,7 +1,7 @@
 // 账号是看板的展示单位；实例运维、凭据接入与账号池汇总归订阅管理。
 import { useRef, useState } from "react";
 import { navigate, useRoute, setParams } from "@/app/router";
-import { canUse, clampPercent, lowestRemaining, needsAttention, statusBadge, findAccountPolicy, PolicyBadge, useAccountReport } from "./shared";
+import { canUse, clampPercent, displayWindows, isImageWindow, lowestRemaining, needsAttention, statusBadge, findAccountPolicy, PolicyBadge, useAccountReport } from "./shared";
 import { ProviderKeyCard } from "./provider-key-card";
 import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
@@ -129,34 +129,41 @@ function resetInfoFor(
 }
 
 function QuotaSection({ account, now }: { account: CPAAccount; now: number }) {
-  const windows = account.windows ?? [];
+  const windows = displayWindows(account);
   const offset = Number(account.server_time_offset_ms) || 0;
-  const groups: Array<{ name: string; windows: CPAQuotaWindow[] }> = [];
+  const groups = new Map<string, CPAQuotaWindow[]>();
   for (const window of windows) {
-    const name = (window.group ?? "").trim();
-    const last = groups[groups.length - 1];
-    if (last && last.name === name) last.windows.push(window);
-    else groups.push({ name, windows: [window] });
+    const resource = isImageWindow(window) ? "生图额度" : window.resource === "text" ? "文本额度" : "";
+    const name = [resource, window.group?.trim()].filter(Boolean).join(" · ");
+    if (!groups.has(name)) groups.set(name, []);
+    groups.get(name)!.push(window);
   }
+  // display_windows 已选取每档最新快照。同档的逐模型副本不再另画趋势，也不按名称猜资源。
+  const byModel = Object.entries(account.model_quotas ?? {}).flatMap(([model, value]) => {
+    const unique = (value.windows ?? []).filter(w => !account.display_windows?.some(d =>
+      !!w.key && d.key === w.key && d.window_minutes === w.window_minutes && (d.group ?? "") === (w.group ?? "")
+      && (w.resource ? d.resource === w.resource : d.observed_at === w.observed_at && d.reset_at === w.reset_at && d.remaining === w.remaining)));
+    return unique.length ? [{ model, windows: unique }] : [];
+  });
   return (
     <div className="space-y-2">
       <div className="text-meta font-medium text-ink-2">剩余额度</div>
       {!windows.length ? (
         <p className="rounded-control bg-sunken px-2 py-1.5 text-meta text-ink-3">{quotaHint(account)}</p>
-      ) : groups.map((group, groupIndex) => {
-        const minimum = Math.min(...group.windows.map((window) => clampPercent(window.remaining)));
+      ) : Array.from(groups, ([name, entries]) => {
+        const minimum = Math.min(...entries.map((window) => clampPercent(window.remaining)));
         return (
-          <div key={`${group.name}-${groupIndex}`} className="space-y-1.5">
-            {group.name ? (
+          <div key={name} className="space-y-1.5">
+            {name ? (
               <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] text-ink-3">{group.name}</span>
+                <span className="text-meta font-medium text-ink-2">{name}</span>
                 <Badge tone={minimum <= 0.05 ? "critical" : minimum <= 0.2 ? "warn" : "good"}>
-                  {minimum <= 0.05 ? "额度耗尽" : minimum <= 0.2 ? `告警 ${Math.round(minimum * 100)}%` : `充裕 ${Math.round(minimum * 100)}%`}
+                  {minimum === 0 ? "额度耗尽" : minimum <= 0.2 ? `告警 ${Math.round(minimum * 100)}%` : `充裕 ${Math.round(minimum * 100)}%`}
                 </Badge>
               </div>
             ) : null}
-            <div className="grid gap-2 sm:grid-cols-2">
-              {group.windows.map((window, index) => {
+            <div className={entries.length > 1 ? "grid gap-2 sm:grid-cols-2" : "grid gap-2"}>
+              {entries.map((window, index) => {
                 const remaining = clampPercent(window.remaining);
                 const tone = quotaTone(remaining);
                 const label = window.label || window.window || "额度";
@@ -167,7 +174,7 @@ function QuotaSection({ account, now }: { account: CPAAccount; now: number }) {
                       label={`${label} 剩余额度`}
                       hint={countdown(window, offset, now) || (window.source === "passive" ? "CPA 采集" : "现场查询")}
                       tone={tone}
-                      ariaLabel={`${label} 剩余额度`}
+                      ariaLabel={[name, `${label} 剩余额度`].filter(Boolean).join(" · ")}
                       format={(value) => `${Math.floor(value * 100 + 1e-9)}%`}
                     />
                     <QuotaForecastRow window={window} now={now} offset={offset} />
@@ -190,15 +197,15 @@ function QuotaSection({ account, now }: { account: CPAAccount; now: number }) {
           ))}
         </div>
       ) : null}
-      {account.model_quotas && Object.keys(account.model_quotas).length ? (
+      {byModel.length ? (
         <details className="text-meta text-ink-3">
-          <summary className="cursor-pointer">逐模型额度 · {Object.keys(account.model_quotas).length} 个模型</summary>
+          <summary className="cursor-pointer">逐模型额度 · {byModel.length} 个模型</summary>
           <div className="mt-1 space-y-2">
-            {Object.entries(account.model_quotas).map(([model, value]) => (
+            {byModel.map(({ model, windows }) => (
               <div key={model}>
                 <div className="font-mono text-[11px]">{model}</div>
                 <div className="mt-1 grid gap-2 sm:grid-cols-2">
-                  {(value.windows ?? []).map((window, index) => {
+                  {windows.map((window, index) => {
                     const remaining = clampPercent(window.remaining);
                     return (
                       <div key={`${model}-${window.key ?? index}`} title={quotaTitle(window, 0, now)}>

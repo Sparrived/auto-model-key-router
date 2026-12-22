@@ -20,7 +20,7 @@ import { PoolUsage } from "../accounts/account-usage";
 import { CPARuntimeConfigSheet } from "../accounts/cpa-runtime-config";
 import { CreateWorker } from "../accounts/create-worker";
 import { QuotaFreezePolicySheet } from "../accounts/quota-freeze-policy";
-import { canUse, findAccountPolicy, lowestRemaining, needsAttention, PolicyBadge, statusBadge, useAccountReport } from "../accounts/shared";
+import { canUse, currentWindows, findAccountPolicy, isImageWindow, lowestRemaining, needsAttention, PolicyBadge, statusBadge, useAccountReport } from "../accounts/shared";
 import { WorkerComponent } from "../accounts/worker-component";
 import { WorkerControls } from "../accounts/worker-controls";
 import { WorkerCredentials } from "../accounts/worker-credentials";
@@ -39,7 +39,12 @@ function AccountSummary({ instance, accounts }: { instance: string; accounts: CP
         <tbody className="divide-y divide-rule">
           {accounts.map((a, index) => {
             const status = statusBadge(a);
-            const left = lowestRemaining(a);
+            const windows = currentWindows(a);
+            const pools = new Map<string, number>();
+            for (const w of windows) {
+              const name = isImageWindow(w) ? "生图" : w.resource === "text" ? "文本" : "";
+              if (w.remaining != null) pools.set(name, Math.min(pools.get(name) ?? 1, w.remaining));
+            }
             const title = a.label || a.name || a.email || "未命名账号";
             const params = new URLSearchParams({ instance });
             if (a.auth_index != null && a.auth_index !== "") params.set("account", String(a.auth_index));
@@ -54,14 +59,14 @@ function AccountSummary({ instance, accounts }: { instance: string; accounts: CP
                 <td className="px-4 py-2">{a.plan || a.tier_id || "—"}</td>
                 <td className="px-4 py-2"><div className="flex flex-wrap gap-1">
                   <Badge tone={status.tone}>{status.text}</Badge>
-                  {(a.quota_exhausted || left === 0) && <Badge tone="critical">额度用尽</Badge>}
+                  {(a.quota_exhausted || lowestRemaining({ windows: a.windows }) === 0) && <Badge tone="critical">额度用尽</Badge>}
                   {a.quota_below_floor && <Badge tone="warn">低于底限</Badge>}
                 </div></td>
                 <td className="px-4 py-2 tabular-nums">
-                  {left !== null && <span className={left <= 0.2 ? "text-warn-ink" : "text-ink"}>
-                    {(a.windows?.length ?? 0) > 1 ? "最低剩余" : "剩余"} {Math.floor(left * 100 + 1e-9)}%
-                  </span>}
-                  {summary ? <div>{summary}</div> : left === null && (a.quota_error ? "额度读取失败" : "—")}
+                  {Array.from(pools, ([name, left]) => <div key={name} className={left <= 0.2 ? "text-warn-ink" : "text-ink"}>
+                    {name}{windows.length > pools.size ? "最低剩余" : "剩余"} {Math.floor(left * 100 + 1e-9)}%
+                  </div>)}
+                  {summary ? <div>{summary}</div> : pools.size === 0 && (a.quota_error ? "额度读取失败" : "—")}
                 </td>
               </tr>
             );

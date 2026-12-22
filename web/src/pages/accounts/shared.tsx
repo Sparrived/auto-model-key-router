@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
-import { errorText, formatDateTime } from "@/lib/format";
+import { errorText, formatCount, formatDateTime } from "@/lib/format";
 import { queryKeys } from "@/lib/query-keys";
 import {
   freezeLookupKey,
@@ -36,13 +36,36 @@ export function clampPercent(value: unknown): number {
   return Math.max(0, Math.min(1, number));
 }
 
-export function lowestRemaining(account: { windows?: CPAQuotaWindow[] }): number | null {
-  const values = (account.windows ?? []).map((window) => clampPercent(window.remaining));
+export function displayWindows(account: { windows?: CPAQuotaWindow[]; display_windows?: CPAQuotaWindow[] }) {
+  return account.display_windows ?? account.windows ?? [];
+}
+
+export function isImageWindow(w: CPAQuotaWindow) {
+  return w.resource === "image" || !!w.image_quota;
+}
+
+// 历史图片快照可在明细中查阅，但过期后不能再作为当前最低额度或告警依据。
+export function currentWindows(account: { windows?: CPAQuotaWindow[]; display_windows?: CPAQuotaWindow[] }) {
+  const now = Date.now();
+  return displayWindows(account).filter(w => !isImageWindow(w) || (w.forecast?.status !== "stale"
+    && !!w.observed_at && Date.parse(w.observed_at) + 600_000 > now && (!w.reset_at || Date.parse(w.reset_at) > now)));
+}
+
+// 一次请求可能生成多张图片；缺少张数不能当作生成 0 张或 1 张。
+export function imageCounts(requests: number, images?: number, unknown = 0) {
+  const known = images == null ? "张数未知" : `已知 ${formatCount(images)} 张`;
+  const missing = unknown > 0 && images != null ? ` · ${formatCount(unknown)} 次张数未知` : "";
+  return `${formatCount(requests)} 次生图请求 · ${known}${missing}`;
+}
+
+export function lowestRemaining(account: { windows?: CPAQuotaWindow[]; display_windows?: CPAQuotaWindow[] }): number | null {
+  const values = currentWindows(account).map((window) => clampPercent(window.remaining));
   return values.length ? Math.min(...values) : null;
 }
 
 export function canUse(account: CPAAccount): boolean {
-  return !account.disabled && !account.unavailable && !account.quota_exhausted && lowestRemaining(account) !== 0;
+  // 一个独立资源池见底不代表其他池也不可用。账号可用性仍看原始状态。
+  return !account.disabled && !account.unavailable && !account.quota_exhausted && lowestRemaining({ windows: account.windows }) !== 0;
 }
 
 // 低额度账号在耗尽之前仍可用，两个筛选允许重叠。

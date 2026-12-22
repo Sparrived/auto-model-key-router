@@ -304,7 +304,120 @@ describe("账号资源页", () => {
     }));
   });
 
-  it("账号池分窗汇总且不重复计入，缺失用量不报金额，展示历史误差和利用率", async () => {
+  it("生图是最新请求时仍显示文本与生图两档，按各自周期计时；模型副本和图片不重复计入池", async () => {
+    const data = structuredClone(report);
+    const now = Date.now();
+    const observed_at = new Date(now - 60_000).toISOString();
+    const text = { key: "codex/primary", label: "5 小时", resource: "text", window_minutes: 300, remaining: 0.5, observed_at,
+      reset_at: new Date(now + 1_200_000).toISOString(), forecast: { status: "idle", capacity: { status: "estimated", remaining_tokens: 1_000_000 } } };
+    const image = { ...text, resource: "image", label: "24 小时", window_minutes: 1440, remaining: 0.7,
+      reset_at: new Date(now + 7_200_000).toISOString(), image_quota: { requests: 4, images: 6, partial: true, remaining_images: 35,
+        total_images: 50, per_image: 0.02, historical_per_image: 0.019, cycles: 3, confidence: "medium" } };
+    const usage = { requests: 5, failed: 0, usage: [], image_requests: 4, images: 6 };
+    Object.assign(data.instances[0].accounts[0], { windows: [image], display_windows: [text, image],
+      model_quotas: { first: { windows: [text] }, second: { windows: [image] } }, usage_today: usage,
+      usage_month: { ...usage, image_requests: 5, unknown_image_requests: 1 } });
+    Object.assign(data.instances[0].accounts[1], { display_windows: [{ ...image, window_minutes: 300 }],
+      usage_today: { ...usage, image_requests: 1, images: undefined, unknown_image_requests: 1 },
+      usage_month: { ...usage, image_requests: 1, images: 0 } });
+    installFetch({ report: data });
+    renderPage();
+    const card = within((await screen.findByText("codex-main.json")).closest("article")!);
+    expect(card.getAllByRole("meter")).toHaveLength(2);
+    expect(card.getByText("文本额度")).toBeVisible();
+    expect(card.getByText("生图额度")).toBeVisible();
+    expect(card.getByText("20 分钟后重置")).toBeVisible();
+    expect(card.getByText("2 小时 0 分钟后重置")).toBeVisible();
+    expect(card.getByText("本周期观测到 4 次生图请求 · 已知 6 张")).toBeVisible();
+    expect(card.getByText("仅覆盖本周期部分用量")).toBeVisible();
+    expect(card.getByText("预计剩余约 35 张")).toBeVisible();
+    expect(card.getAllByText(/预计剩余 1M Token/)).toHaveLength(1);
+    fireEvent.click(card.getByText("生图估算依据 · 可信度中"));
+    expect(card.getByText("每张约消耗 2 个百分点")).toBeVisible();
+    expect(card.getByText("历史每张约消耗 1.9 个百分点（3 个周期）")).toBeVisible();
+    const second = within(screen.getByText("claude-team.json").closest("article")!);
+    fireEvent.click(second.getByText("账号用量 · 今日 / 本月"));
+    expect(second.getByText("1 次生图请求 · 张数未知")).toBeVisible();
+    expect(second.getByText("1 次生图请求 · 已知 0 张")).toBeVisible();
+    cleanup();
+    renderPage(undefined, true);
+    fireEvent.click(await screen.findByText(/账号池用量与容量/));
+    expect(screen.getByText("5 次生图请求 · 已知 6 张 · 1 次张数未知")).toBeVisible();
+    expect(screen.getByText(/5 小时预计剩余 1M Token .*覆盖 1\/2 个账号/)).toBeVisible();
+  });
+
+  it("生图读数陈旧或周期已过时不展示张数预测，仍保留已观测的事实", async () => {
+    const data = structuredClone(report);
+    const now = Date.now();
+    const image = { resource: "image", label: "24 小时", remaining: 0.7, observed_at: new Date(now).toISOString(),
+      image_quota: { requests: 1, images: 2, total_images: 50, remaining_images: 35, per_image: 0.02 } };
+    Object.assign(data.instances[0].accounts[0], { display_windows: [
+      { ...image, observed_at: new Date(now - 660_000).toISOString() },
+      { ...image, reset_at: new Date(now - 60_000).toISOString() },
+    ] });
+    installFetch({ report: data });
+    renderPage();
+    expect(await screen.findAllByText("数据已过期，暂停预测")).toHaveLength(2);
+    expect(screen.getAllByText("上次观测：1 次生图请求 · 已知 2 张")).toHaveLength(2);
+    expect(screen.queryByText(/预计剩余约 35 张|生图估算依据/)).toBeNull();
+  });
+
+  it("账号与池按请求计价，保留失败请求的已知消耗，缺价与缺用量分开提示", async () => {
+    const data = structuredClone(report);
+    const row = { upstream_model_id: "a", prompt_tokens: 255, completion_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0, requests: 1 };
+    const missing = { ...row, prompt_tokens: 0, incomplete: true, failed: true };
+    const usage = [
+      { ...row, prompt_tokens: 1_000_000, requests: 185 },
+      { ...row, upstream_model_id: "b", completion_tokens: 1_000_000, prompt_tokens: 0, failed: true },
+      { ...row, upstream_model_id: "unpriced-image", requests: 2 }, missing,
+    ];
+    Object.assign(data.instances[0].accounts[0], {
+      usage_today: { requests: 189, failed: 2, usage, incomplete: true, missing_requests: 1 },
+      usage_month: { requests: 1, failed: 1, usage: [missing], incomplete: true, missing_requests: 1 },
+    });
+    Object.assign(data.instances[0].accounts[1], { usage_today: { requests: 1, failed: 0, usage: [row] } });
+    installFetch({ report: data });
+    renderPage();
+    const summaries = await screen.findAllByText("账号用量 · 今日 / 本月");
+    fireEvent.click(summaries[0]);
+    fireEvent.click(summaries[1]);
+    const first = within(summaries[0].parentElement!);
+    expect(await first.findByText(/等效 ≥ \$7\.00/)).toBeVisible();
+    expect(first.getByText("已计价 186 / 189 次（含失败 1 次）")).toBeVisible();
+    expect(first.getByText("缺少单价：unpriced-image")).toBeVisible();
+    expect(first.getAllByText(/用量缺失 1 次/)).toHaveLength(2);
+    expect(first.getByText("Token 未知 · 等效 —")).toBeVisible();
+    expect(within(summaries[1].parentElement!).getByText(/等效 \$0\.00051/)).toBeVisible();
+    cleanup();
+    renderPage(undefined, true);
+    fireEvent.click(await screen.findByText(/账号池用量与容量/));
+    expect(await screen.findByText("已计价 187 / 190 次（含失败 1 次）")).toBeVisible();
+    expect(screen.getByText(/等效 ≥ \$7\.00/)).toBeVisible();
+  });
+
+  it("初估和沿用值仅展示于账号，不计入池；不足时给出剩余门槛", async () => {
+    const data = structuredClone(report);
+    const cap = { status: "estimated", remaining_tokens: 500_000, total_tokens: 1_000_000 };
+    const window = { window_minutes: 300, remaining: 0.5, label: "5 小时" };
+    Object.assign(data.instances[0].accounts[0], { windows: [
+      { ...window, forecast: { status: "warming", capacity: { ...cap, provisional: true } } },
+      { ...window, window_minutes: 10080, label: "7 天", forecast: { status: "idle", capacity: { ...cap, retained: true, estimated_at: report.fetched_at } } },
+      { ...window, forecast: { status: "idle", capacity: { status: "insufficient", reason: "drop", drop: 0.01, required_drop: 0.03 } } },
+    ] });
+    Object.assign(data.instances[0].accounts[1], { windows: [{ ...window, label: "主窗口", forecast: { status: "idle", capacity: cap } }] });
+    installFetch({ report: data });
+    renderPage();
+    expect(await screen.findByText(/初估 · 低可信度/)).toBeVisible();
+    expect(screen.getByText(/沿用本周期/)).toHaveTextContent(formatDateTime(report.fetched_at));
+    expect(screen.getByText(/还需下降 2 个百分点/)).toBeVisible();
+    cleanup();
+    renderPage(undefined, true);
+    fireEvent.click(await screen.findByText(/账号池用量与容量/));
+    expect(screen.getByText(/5 小时预计剩余 .*覆盖 1\/2 个账号/)).toBeVisible();
+    expect(screen.queryByText(/7 天预计剩余/)).toBeNull();
+  });
+
+  it("账号池分窗汇总且不重复计入，旧版缺失标记保留已知金额，展示历史误差和利用率", async () => {
     const data = structuredClone(report);
     const pool = data.instances[0];
     const usage = [{ upstream_model_id: "a", prompt_tokens: 1_000_000, completion_tokens: 0, cache_read_input_tokens: 500_000, cache_creation_input_tokens: 250_000 }];
@@ -324,7 +437,7 @@ describe("账号资源页", () => {
     expect(details.getByText("7 天预计剩余 1M Token · 等效 $2.00 · 覆盖 1/2 个账号")).toBeVisible();
     expect(details.getByText("请求 7 次 · 失败 1 次")).toBeVisible();
     expect(details.getByText("2M Token · 等效 $4.00")).toBeVisible();
-    expect(details.getByText("1M Token · 等效 —")).toBeVisible();
+    expect(details.getByText("1M Token · 等效 ≥ $2.00")).toBeVisible();
     expect(details.getByText("缓存读 1M · 写 500K Token")).toBeVisible();
     cleanup();
     renderPage();

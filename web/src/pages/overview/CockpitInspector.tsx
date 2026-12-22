@@ -258,7 +258,7 @@ export function CockpitInspector({
   } else if (selection?.kind === "request" && selectedRequest) {
     eyebrow = "REQUEST DETAIL";
     title = `#${selectedRequest.id} · ${selectedRequest.model_id || "—"}`;
-    badgeLabel = `${selectedRequest.status_code ?? "—"}`;
+    badgeLabel = `${selectedRequest.status_code ?? "—"}${selectedRequest.success && selectedRequest.empty_output === true ? " · 成功 · 空输出" : ""}`;
     badgeTone = !selectedRequest.success ? "critical" : selectedRequest.retried ? "warn" : "good";
   }
 

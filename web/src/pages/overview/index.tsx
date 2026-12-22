@@ -196,7 +196,8 @@ function decodeSpeed(item: RequestItem): { tps: number; spanMS: number } | null 
 }
 
 function requestResultText(item: RequestItem): string {
-  return `${item.success ? "成功" : "失败"} · HTTP ${item.status_code ?? "无响应"}${item.retried ? " · 已重试" : ""}`;
+  const result = !item.success ? "失败" : item.empty_output === true ? "成功 · 空输出" : "成功";
+  return `${result} · HTTP ${item.status_code ?? "无响应"}${item.retried ? " · 已重试" : ""}`;
 }
 
 function sourceTitle(item: RequestItem): string {
@@ -254,11 +255,12 @@ function RequestRow({
 }) {
   const speed = decodeSpeed(item);
   const tone = !item.success ? "critical" : item.retried ? "warn" : "";
+  const result = requestResultText(item);
   return (
     <div
       role="button"
       tabIndex={0}
-      aria-label={`${requestResultText(item)}，${item.model_id || "未知模型"}，${formatDateTime(item.created_at)}`}
+      aria-label={`${result}，${item.model_id || "未知模型"}，${formatDateTime(item.created_at)}`}
       onClick={() => onOpen(item)}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -304,7 +306,7 @@ function RequestRow({
         ) : <div className="text-ink-3">无 Token 读数</div>}
       </div>
       <div className="min-w-0 self-center py-1.5">
-        <div className={cn("truncate text-[11px]", !item.success ? "text-critical-ink" : item.retried ? "text-warn-ink" : "text-ink-2")}>{requestResultText(item)}</div>
+        <div title={result} className={cn("truncate text-[11px]", !item.success ? "text-critical-ink" : item.retried ? "text-warn-ink" : "text-ink-2")}>{result}</div>
         <div className="mt-0.5 font-mono text-[11px] text-ink-3">{durationText(item.duration_ms)} · 首字 {durationText(item.first_token_ms)}</div>
       </div>
       <span className="self-center text-right font-mono text-[11px] tabular-nums text-ink-2" title={requestCostTitle(item, pricingIndex)}>
