@@ -297,6 +297,19 @@ jobs:
           fi
           echo "merge_sha=${merge_sha}" >> "$GITHUB_OUTPUT"
 
+      - name: 清理已合并的 CPA 临时分支（分支有新提交则保留）
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED: ${{ needs.prepare.outputs.commit_sha }}
+          BRANCH: cpa-update/v${{ needs.plan.outputs.candidate }}
+        run: |
+          set -euo pipefail
+          [[ "$EXPECTED" =~ ^[0-9a-f]{40}$ && "$BRANCH" =~ ^cpa-update/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          git init -q
+          gh auth setup-git
+          git push --force-with-lease="refs/heads/$BRANCH:$EXPECTED" "https://github.com/$GITHUB_REPOSITORY.git" ":refs/heads/$BRANCH"
+
       - name: 下载构建产物
         uses: actions/download-artifact@v4
         with:
