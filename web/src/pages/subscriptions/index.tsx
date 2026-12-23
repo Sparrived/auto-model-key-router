@@ -417,6 +417,10 @@ export default function SubscriptionsPage() {
                   添加 CPA 实例
                 </Button>
                 <Button variant="secondary" onClick={() => navigate("providers")}>前往供应商</Button>
+                <WorkerComponent trigger={({ open, loading }) => {
+                  openComponentRef.current = open;
+                  return <Button loading={loading} onClick={open}>CPA Worker 运行组件</Button>;
+                }} />
               </div>
             }
           />

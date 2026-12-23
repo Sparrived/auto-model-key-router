@@ -1112,6 +1112,54 @@ export interface UpdateStatusResponse {
   [key: string]: unknown;
 }
 
+export type UpdateChannel = "worker" | "host";
+export type UpdateAction = "check" | "install" | "clear" | "rollback";
+
+export interface UpdatePolicy {
+  mode: "off" | "check" | "patch";
+  interval_minutes: number;
+  window_start: string;
+  window_end: string;
+  timezone: string;
+  defer_until: string;
+  exclusive_worker?: boolean;
+  locked?: boolean;
+}
+
+export interface UpdateArtifact {
+  source: string;
+  tag: string;
+  asset: string;
+  asset_version: string;
+  sdk_version?: string;
+  protocol?: number;
+  os: string;
+  arch: string;
+  digest: string;
+}
+
+export interface UpdateAutomation {
+  policy: UpdatePolicy;
+  revision: number;
+  current: string;
+  host_version: string;
+  phase: string;
+  installed?: UpdateArtifact;
+  candidate?: UpdateArtifact;
+  latest?: string;
+  last_check?: string;
+  last_success?: string;
+  last_failure?: string;
+  next_check?: string;
+  reason?: string;
+  quarantined?: string;
+  rollback?: string;
+  installable: boolean;
+  can_rollback?: boolean;
+  disabled_reason?: string;
+  history?: { at: string; phase: string; message: string }[];
+}
+
 export interface ConfigExportResponse {
   config?: Record<string, unknown>;
   config_revision?: string;

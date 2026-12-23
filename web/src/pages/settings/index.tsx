@@ -35,6 +35,7 @@ import { Skeleton } from "@/components/ui/Skeleton";
 import { Switch } from "@/components/ui/Switch";
 import { Textarea } from "@/components/ui/Textarea";
 import { useSecretDialog } from "@/components/ui/SecretDialog";
+import { UpdateAutomationPanel } from "@/components/UpdateAutomationPanel";
 
 const SECTIONS = [
   { id: "runtime", label: "运行设置" },
@@ -821,7 +822,7 @@ export default function SettingsPage() {
           <section id="settings-update" className="scroll-mt-16">
             <Panel
               title="版本与更新"
-              description="检查 GitHub 上的新版本；自更新仅在服务端具备能力且确有更新时出现。"
+              description="主程序与 CPA Worker 各自检查、独立保存策略。Worker 更新位于订阅管理的运行组件中。"
               actions={tool?.update_available ? <Badge tone="warn">发现新版本</Badge> : tool ? <Badge tone="neutral">v{tool.version}</Badge> : null}
             >
               {toolQuery.error ? <Banner tone="critical">读取版本信息失败：{errorText(toolQuery.error)}</Banner> : null}
@@ -831,11 +832,19 @@ export default function SettingsPage() {
                 <div><div className="text-meta text-ink-3">WebUI 资产</div><div className="mt-1 text-body text-ink">{tool?.webui_available ? "已安装" : "未随包安装"}</div></div>
                 <div><div className="text-meta text-ink-3">WebUI 运行中</div><div className="mt-1 text-body text-ink">{tool?.webui_mounted ? "是" : "否"}</div></div>
               </div>
-              {updateStatusQuery.error ? <Banner tone="critical">读取更新状态失败：{errorText(updateStatusQuery.error)}</Banner> : null}
-              <div className="mt-4 flex flex-wrap items-center gap-2">
-                <Button size="sm" variant="secondary" loading={checkingUpdate} onClick={() => void checkUpdate()}>检查更新</Button>
+              <div className="mt-3 flex flex-wrap items-center gap-2">
+                <Switch
+                  checked={Boolean(tool?.webui_enabled)}
+                  onCheckedChange={(checked) => void toggleWebui(checked)}
+                  disabled={webuiBusy || !tool}
+                  label="WebUI 已启用"
+                />
+              </div>
+              <UpdateAutomationPanel channel="host" disabled={updating || checkingUpdate} legacy={hasPolicy => <div className="mt-2 flex flex-wrap items-center gap-2">
+                {updateStatusQuery.error ? <Banner tone="critical">读取更新状态失败：{errorText(updateStatusQuery.error)}</Banner> : null}
+                <Button size="sm" variant="secondary" disabled={updating} loading={checkingUpdate} onClick={() => void checkUpdate()}>{hasPolicy ? "检查最新稳定版" : "检查更新"}</Button>
                 {updateResult?.update_available && updateStatus?.available ? (
-                  <Button size="sm" variant="danger" loading={updating} onClick={() => void applyUpdate()}>立即更新</Button>
+                  <Button size="sm" variant="danger" disabled={checkingUpdate} loading={updating} onClick={() => void applyUpdate()}>立即更新{hasPolicy ? `至 ${updateResult.latest_version}` : ""}</Button>
                 ) : null}
                 {updateStatus && updateStatus.supported === false ? <span className="text-meta text-ink-3">当前构建不支持自更新。</span> : null}
                 {updateResult?.release_url ? (
@@ -843,16 +852,7 @@ export default function SettingsPage() {
                     发布页面 <ExternalLink aria-hidden className="size-3" />
                   </a>
                 ) : null}
-                <div className="ml-auto">
-                  <Switch
-                    checked={Boolean(tool?.webui_enabled)}
-                    onCheckedChange={(checked) => void toggleWebui(checked)}
-                    disabled={webuiBusy || !tool}
-                    label="WebUI 已启用"
-                  />
-                </div>
-              </div>
-              <p className="mt-2 text-meta text-ink-3">自更新：{updateStatus?.available ? "当前构建支持" : "当前构建不支持"}{updateStatus?.version ? ` · ${updateStatus.version}` : ""}</p>
+              </div>} />
             </Panel>
           </section>
 

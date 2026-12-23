@@ -6,6 +6,7 @@
 // 结构化比较，不必手工序列化）。
 
 import type { FilteredMetricsOptions, KeyUsageOptions, MetricDimensionsOptions, StatusMonitorOptions, UsageBreakdownOptions } from "./api";
+import type { UpdateChannel } from "./types";
 
 export const queryKeys = {
   health: () => ["health"] as const,
@@ -29,6 +30,7 @@ export const queryKeys = {
   integrations: () => ["integrations"] as const,
   settings: () => ["settings"] as const,
   updateStatus: () => ["update-status"] as const,
+  updateAutomation: (channel: UpdateChannel) => ["update-automation", channel] as const,
 
   providers: () => ["config", "providers"] as const,
   provider: (providerId: string) => ["config", "providers", providerId] as const,

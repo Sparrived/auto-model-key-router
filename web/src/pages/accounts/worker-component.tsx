@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { UpdateAutomationPanel } from "@/components/UpdateAutomationPanel";
 import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
 import { useConfirm } from "@/components/ui/ConfirmProvider";
@@ -88,8 +89,25 @@ export function WorkerComponent({
       onOpenChange={(next) => { if (!maintaining) setOpen(next); }}
       preventClose={maintaining}
       hideClose={maintaining}
-      footer={
-        <>
+      size="lg"
+    >
+      <div className="space-y-3 text-body text-ink-2">
+        <h3 className="font-semibold text-ink">AMKR 随附组件</h3>
+        {error ? <Banner tone="critical">{error}</Banner> : null}
+        {pending === "read" ? <p>正在读取本机组件状态…</p> : null}
+        {state ? (
+          <>
+            <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-5 gap-y-2 rounded-control bg-sunken p-3 [overflow-wrap:anywhere]">
+              <dt>平台</dt><dd>{state.platform}</dd>
+              <dt>组件版本</dt><dd>{state.installed ? state.version || "本机手工安装版" : "未安装"}</dd>
+              {state.latest_version ? <><dt>最新稳定版</dt><dd>{state.latest_version}{state.update_available ? " · 可更新" : ""}</dd></> : null}
+              {state.can_rollback ? <><dt>可回滚至</dt><dd>{state.rollback_version || "上一版本"}</dd></> : null}
+            </dl>
+            {state.busy ? <Banner tone="warn">随附组件需停止全部托管实例并等待维护完成后方可更换。</Banner> : null}
+            {maintaining ? <Banner tone="info">正在维护组件，请勿关闭页面或退出 AMKR。</Banner> : null}
+          </>
+        ) : null}
+        <div className="flex flex-wrap gap-2">
           <Button size="sm" disabled={!!pending} loading={pending === "read"} onClick={() => void run("read")}>刷新状态</Button>
           {state ? (
             <>
@@ -110,24 +128,8 @@ export function WorkerComponent({
               </Button>
             </>
           ) : null}
-        </>
-      }
-    >
-      <div className="space-y-3 text-body text-ink-2" aria-live="polite">
-        {error ? <Banner tone="critical">{error}</Banner> : null}
-        {pending === "read" ? <p>正在读取本机组件状态…</p> : null}
-        {state ? (
-          <>
-            <dl className="grid grid-cols-[auto_1fr] gap-x-5 gap-y-2 rounded-control bg-sunken p-3">
-              <dt>平台</dt><dd>{state.platform}</dd>
-              <dt>当前版本</dt><dd>{state.installed ? state.version || "本机手工安装版" : "未安装"}</dd>
-              {state.latest_version ? <><dt>最新稳定版</dt><dd>{state.latest_version}{state.update_available ? " · 可更新" : ""}</dd></> : null}
-              {state.can_rollback ? <><dt>可回滚至</dt><dd>{state.rollback_version || "上一版本"}</dd></> : null}
-            </dl>
-            {state.busy ? <Banner tone="warn">存在未停止的托管实例或组件正在维护。请停止全部实例或等待维护完成，再刷新状态。</Banner> : null}
-            {maintaining ? <Banner tone="info">正在维护组件，请勿关闭页面或退出 AMKR。</Banner> : null}
-          </>
-        ) : null}
+        </div>
+        {open ? <UpdateAutomationPanel channel="worker" disabled={!!pending} /> : null}
       </div>
     </Dialog>
   </>;

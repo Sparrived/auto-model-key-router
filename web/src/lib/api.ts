@@ -65,6 +65,10 @@ import type {
   TasksResponse,
   ToolResponse,
   UnifiedModel,
+  UpdateAction,
+  UpdateAutomation,
+  UpdateChannel,
+  UpdatePolicy,
   UpdateStatusResponse,
   UsageBreakdownResponse,
   V1ModelsResponse,
@@ -75,6 +79,8 @@ import type {
 } from "./types";
 
 const KEY_STORAGE = "amkr.apiKey";
+
+const updatePaths = { host: "/ui/update/automation", worker: "/api/cpa-worker-updates" };
 
 export function getKey(): string {
   return readStorage(KEY_STORAGE) || "";
@@ -413,6 +419,14 @@ export const api = {
   // 在任何情况下都正确决定按钮是否显示。
   updateStatus: (): Promise<UpdateStatusResponse> => request("/ui/update/status", { auth: false }),
   applyUpdate: (): Promise<UpdateStatusResponse> => request("/ui/update/apply", { method: "POST" }),
+
+  // 两条通道独立鉴权和保存，组件版本、校验值和下载位置均由服务端选择。
+  updateAutomation: (channel: UpdateChannel): Promise<UpdateAutomation> =>
+    request(updatePaths[channel], { cache: "no-store" }),
+  saveUpdatePolicy: (channel: UpdateChannel, policy: UpdatePolicy, revision: number): Promise<UpdateAutomation> =>
+    request(updatePaths[channel], { method: "PUT", body: { policy, revision }, cache: "no-store" }),
+  runUpdate: (channel: UpdateChannel, action: UpdateAction): Promise<UpdateAutomation> =>
+    request(`${updatePaths[channel]}/${action}`, { method: "POST", cache: "no-store" }),
 
   exportConfig: (): Promise<ConfigExportResponse> => request("/api/config/export", { method: "POST" }),
   importConfig: (revision: string, config: unknown): Promise<ConfigRevisionResponse> =>

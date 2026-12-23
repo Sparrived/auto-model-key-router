@@ -102,6 +102,39 @@ it("组件繁忙禁止写入，停机后确认才安装，命令不附带路径�
   expect(calls.at(-1)).toEqual({ action: "install", body: null });
 });
 
+it("独立 Worker 与随附版本分开显示；仅确认后发无参安装，历史和隔离状态可查", async () => {
+  const channel = "/api/cpa-worker-updates";
+  const writes: { path: string; body: BodyInit | null | undefined }[] = [];
+  const policy = { mode: "check", interval_minutes: 60, window_start: "", window_end: "", timezone: "UTC", defer_until: "", exclusive_worker: true };
+  const status = {
+    current: "v8.1.36", host_version: "8.1.1", revision: 2, policy, phase: "available", installable: true,
+    candidate: { source: "independent", sdk_version: "v8.1.37", tag: "worker-v8.1.37", asset_version: "1.2.3", protocol: 1, os: "linux", arch: "arm64", asset: "worker", digest: "test" },
+    history: [{ at: "2026-12-23T01:00:00Z", phase: "deferred", message: "维护窗口外，等待切换" }],
+  };
+  vi.stubGlobal("fetch", async (url: string, init: RequestInit) => {
+    if (init.method === "POST") writes.push({ path: url, body: init.body });
+    if (url === "/api/cpa-worker-component") return Response.json({ installed: true, version: "8.0.1", platform: "linux/arm64", busy: true });
+    if (url === `${channel}/install`) return Response.json({ ...status, phase: "rolled_back", rollback: "上个版本已恢复", quarantined: "v8.1.37" });
+    return Response.json(status);
+  });
+  render(<QueryClientProvider client={new QueryClient()}><ConfirmProvider><WorkerComponent /></ConfirmProvider></QueryClientProvider>);
+  fireEvent.click(screen.getByRole("button", { name: "运行组件" }));
+  expect(await screen.findByText("v8.1.36")).toBeVisible();
+  expect(screen.getByText("8.1.1")).toBeVisible();
+  expect(screen.getByText("8.0.1")).toBeVisible();
+  expect(screen.getByText("v8.1.37")).toBeVisible();
+  fireEvent.click(screen.getByText(/更新历史/));
+  expect(screen.getByText("维护窗口外，等待切换")).toBeVisible();
+  fireEvent.click(screen.getByRole("button", { name: "安装独立版本" }));
+  const confirm = await screen.findByRole("button", { name: "确认安装" });
+  expect(writes).toEqual([]);
+  fireEvent.click(confirm);
+  expect(await screen.findByText(/上个版本已恢复/)).toBeVisible();
+  expect(writes).toEqual([{ path: `${channel}/install`, body: undefined }]);
+  expect(screen.getByRole("button", { name: "安装独立版本" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "解除隔离" })).toBeEnabled();
+});
+
 it("拒绝非官方地址，仅提交本次回调，轮询完成即移除授权链接并展示内联重启按钮", async () => {
   const url = "https://auth.openai.com/oauth/authorize?state=local";
   let trusted = false;
