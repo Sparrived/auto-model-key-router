@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"runtime"
+	"strconv"
 	"sync"
 
 	"github.com/Sparrived/auto-model-key-router/internal/updatecheck"
@@ -47,15 +48,73 @@ func (m *Manager) componentStatus(v componentManifest) ComponentStatus {
 }
 
 func (m *Manager) CurrentCandidate() (Candidate, error) {
-	if !componentLock.TryLock() {
-		return Candidate{}, ErrComponentBusy
+	_, c, err := m.snapshot()
+	return c, err
+}
+
+// 只读页面查询会频繁并发调用快照。按二进制与清单的文件元数据缓存结果，
+// 未命中时使用阻塞锁而不是 TryLock，避免一次短暂的哈希计算把正常检查误判为忙。
+func (m *Manager) snapshotStamp() (string, error) {
+	b, err := os.Lstat(m.binary)
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
 	}
-	defer componentLock.Unlock()
-	v, err := m.inspectComponent()
-	if err != nil {
-		return Candidate{}, err
+	s := "missing"
+	if b != nil {
+		s = strconv.FormatInt(b.Size(), 10) + ":" + strconv.FormatInt(b.ModTime().UnixNano(), 10)
 	}
-	return LocalCandidate(m.binary, v.Current)
+	f, err := os.Lstat(m.manifestPath())
+	if err != nil && !os.IsNotExist(err) {
+		return "", err
+	}
+	if f != nil {
+		s += "/" + strconv.FormatInt(f.Size(), 10) + ":" + strconv.FormatInt(f.ModTime().UnixNano(), 10)
+	}
+	return s, nil
+}
+
+func (m *Manager) invalidateSnapshot() {
+	m.cacheMu.Lock()
+	m.cacheReady = false
+	m.cacheMu.Unlock()
+}
+
+func (m *Manager) snapshot() (componentManifest, Candidate, error) {
+	for {
+		stamp, err := m.snapshotStamp()
+		if err != nil {
+			return componentManifest{}, Candidate{}, err
+		}
+		m.cacheMu.Lock()
+		if m.cacheReady && m.cacheStamp == stamp {
+			v, c := m.cacheManifest, m.cacheCandidate
+			m.cacheMu.Unlock()
+			return v, c, nil
+		}
+		m.cacheMu.Unlock()
+		componentLock.Lock()
+		stamp2, err := m.snapshotStamp()
+		if err != nil || stamp2 != stamp {
+			componentLock.Unlock()
+			if err != nil {
+				return componentManifest{}, Candidate{}, err
+			}
+			continue
+		}
+		v, err := m.inspectComponent()
+		var c Candidate
+		if err == nil {
+			c, err = LocalCandidate(m.binary, v.Current)
+		}
+		componentLock.Unlock()
+		if err != nil {
+			return componentManifest{}, Candidate{}, err
+		}
+		m.cacheMu.Lock()
+		m.cacheManifest, m.cacheCandidate, m.cacheStamp, m.cacheReady = v, c, stamp, true
+		m.cacheMu.Unlock()
+		return v, c, nil
+	}
 }
 
 func (m *Manager) Component(ctx context.Context, action string) (ComponentStatus, error) {
@@ -65,6 +124,13 @@ func (m *Manager) Component(ctx context.Context, action string) (ComponentStatus
 // 旧维护 API 的 Busy 语义不变：即使下载期间刚启动实例，也不能停掉它。
 func (m *Manager) component(ctx context.Context, action string, transport http.RoundTripper) (ComponentStatus, error) {
 	var empty ComponentStatus
+	if action == "read" {
+		v, _, err := m.snapshot()
+		if err != nil {
+			return empty, err
+		}
+		return m.componentStatus(v), nil
+	}
 	if !componentLock.TryLock() {
 		return empty, ErrComponentBusy
 	}
@@ -130,6 +196,7 @@ func (m *Manager) PerformUpdate(ctx context.Context, action string, candidate Ca
 }
 
 func (m *Manager) apply(ctx context.Context, action string, local componentManifest, candidate Candidate, drain func(context.Context) (func(), error), transport http.RoundTripper) error {
+	defer m.invalidateSnapshot()
 	if _, err := os.Lstat(m.journalPath()); !os.IsNotExist(err) {
 		return ErrRecoveryRequired
 	}

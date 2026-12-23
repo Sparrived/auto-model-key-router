@@ -59,6 +59,11 @@ type Manager struct {
 	stablePeriod     time.Duration
 	preflight        func(string) error
 	commitCheck      func() error // 隔离测试注入切换后清单落盘故障。
+	cacheMu          sync.Mutex
+	cacheManifest    componentManifest
+	cacheCandidate   Candidate
+	cacheStamp       string
+	cacheReady       bool
 }
 
 func New(binary, root string) *Manager {
