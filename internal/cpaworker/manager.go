@@ -33,6 +33,8 @@ type Status struct {
 }
 
 type instance struct {
+	spec    Spec
+	digest  string
 	status  Status
 	port    int
 	process *os.Process
@@ -45,16 +47,22 @@ type instance struct {
 }
 
 type Manager struct {
-	binary, root string
-	mu           sync.Mutex
-	closed       bool
-	instances    map[string]*instance
-	usage        func(string, []byte)
-	events       map[string][]Event
+	binary, root     string
+	mu               sync.Mutex
+	closed           bool
+	instances        map[string]*instance
+	usage            func(string, []byte)
+	events           map[string][]Event
+	maintaining      bool
+	recoveryRequired bool
+	requestGate      func() (func(), bool)
+	stablePeriod     time.Duration
+	preflight        func(string) error
+	commitCheck      func() error // 隔离测试注入切换后清单落盘故障。
 }
 
 func New(binary, root string) *Manager {
-	return &Manager{binary: binary, root: root, instances: make(map[string]*instance)}
+	return &Manager{binary: binary, root: root, instances: make(map[string]*instance), stablePeriod: 3 * time.Second}
 }
 
 var idPattern = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)
@@ -135,10 +143,10 @@ func (m *Manager) Status(id string) Status {
 
 // Start 的上下文仅约束就绪等待；成功后由 Stop 或 Close 管理进程寿命。
 func (m *Manager) Start(ctx context.Context, spec Spec) error {
-	return m.start(ctx, spec, nil)
+	return m.start(ctx, spec, nil, false)
 }
 
-func (m *Manager) start(ctx context.Context, spec Spec, previous *instance) error {
+func (m *Manager) start(ctx context.Context, spec Spec, previous *instance, maintenance bool) error {
 	if !ValidID(spec.ID) || spec.Port < 1 || spec.Port > 65535 || strings.TrimSpace(spec.APIKey) == "" || strings.TrimSpace(spec.ManagementKey) == "" || strings.ContainsAny(spec.ManagementKey, "\r\n") {
 		return errors.New("CPA Worker 参数无效")
 	}
@@ -155,7 +163,7 @@ func (m *Manager) start(ctx context.Context, spec Spec, previous *instance) erro
 		return errors.New("CPA Worker 引导参数过长")
 	}
 	address := "127.0.0.1:" + strconv.Itoa(spec.Port)
-	p, err := m.launch(ctx, spec, address, append(line, '\n'), proofKey, previous)
+	p, err := m.launch(ctx, spec, address, append(line, '\n'), proofKey, previous, maintenance)
 	if err != nil {
 		return err
 	}
@@ -220,11 +228,14 @@ func (m *Manager) start(ctx context.Context, spec Spec, previous *instance) erro
 	}
 }
 
-func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []byte, proof string, previous *instance) (*instance, error) {
+func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []byte, proof string, previous *instance, maintenance bool) (*instance, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.closed {
 		return nil, errors.New("CPA Worker 管理器已关闭")
+	}
+	if m.maintaining != maintenance || m.recoveryRequired {
+		return nil, ErrComponentBusy
 	}
 	if previous != nil && (m.instances[spec.ID] != previous || previous.status.State != "restarting") {
 		return nil, errors.New("自动重启已取消")
@@ -237,7 +248,7 @@ func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	p := &instance{port: spec.Port, done: make(chan struct{}), proof: proof}
+	p := &instance{spec: spec, port: spec.Port, done: make(chan struct{}), proof: proof}
 	if previous != nil {
 		p.retries = previous.retries + 1
 	}
@@ -252,6 +263,12 @@ func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []
 	if !filepath.IsAbs(m.root) || !filepath.IsAbs(m.binary) {
 		return fail("CPA Worker 路径无效")
 	}
+	// 运行进程不能以事后被手工替换的文件作为其恢复来源。
+	digest, err := localDigest(m.binary)
+	if err != nil || digest == "" {
+		return fail("CPA Worker 二进制不可用")
+	}
+	p.digest = digest
 	listener, err := net.Listen("tcp4", address)
 	if err != nil {
 		return fail("CPA Worker 端口不可用")
@@ -312,7 +329,7 @@ func (m *Manager) launch(ctx context.Context, spec Spec, address string, line []
 		}
 		writer.Close()
 		p.process, p.stdin = nil, nil
-		if crashed {
+		if crashed && !m.maintaining && !m.recoveryRequired {
 			m.scheduleRestart(spec, p)
 		}
 		close(p.done)
@@ -349,6 +366,10 @@ func (m *Manager) stopLocked(p *instance, reason string) {
 
 func (m *Manager) Stop(ctx context.Context, id string) error {
 	m.mu.Lock()
+	if m.maintaining {
+		m.mu.Unlock()
+		return ErrComponentBusy
+	}
 	p := m.instances[id]
 	if p != nil {
 		m.stopLocked(p, "")

@@ -13,6 +13,7 @@ import (
 	"sync"
 
 	"github.com/Sparrived/auto-model-key-router/internal/auth"
+	"github.com/Sparrived/auto-model-key-router/internal/autoupdate"
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 	"github.com/Sparrived/auto-model-key-router/internal/configops"
@@ -137,10 +138,12 @@ type Server struct {
 	// 为 false 时这些 URL **完全不注册**，落进兜底 404（{"detail":"Not Found"}），
 	// 与 Python 的行为一致（迁移方案：运维接口在 ops_enabled=false 时整体 404）。
 	// 零值是 false，因此既不改变既有管理路由的行为，也要求装配层显式打开。
-	OpsEnabled  bool
-	Workers     *cpaworker.Manager
-	workerSpecs sync.Map // 实例 ID → cpaworker.Spec；仅启动和本机创建成功后登记。
-	workerAuto  []cpaworker.Spec
+	OpsEnabled            bool
+	Workers               *cpaworker.Manager
+	Updates               *autoupdate.Controller
+	WorkerInstallDisabled bool
+	workerSpecs           sync.Map // 实例 ID → cpaworker.Spec；仅启动和本机创建成功后登记。
+	workerAuto            []cpaworker.Spec
 	// Version 是 `GET /api/tool` 汇报的进程版本，对应 ops_api.py:163 的 __version__。
 	// 装配层用 ldflags 注入的版本号填充（迁移方案「版本单一来源」）；为空时响应里
 	// version 是空串——不会静默冒充某个版本。
@@ -222,6 +225,18 @@ func (s *Server) Handler() http.Handler {
 	}
 	// 托管属于订阅管理，和日志等运维接口的开关无关。
 	patterns = append(patterns, s.registerWorkerComponents(mux)...)
+	if s.Updates != nil {
+		const base = "/api/cpa-worker-updates"
+		for _, suffix := range []string{"", "/check", "/install", "/rollback", "/clear"} {
+			mux.HandleFunc(base+suffix, func(w http.ResponseWriter, r *http.Request) {
+				if err := s.requireWorkerOps(r); err != nil {
+					writeError(w, err)
+					return
+				}
+				s.Updates.Serve("worker", base, w, r)
+			})
+		}
+	}
 	patterns = append(patterns, s.registerWorkerCredentials(mux)...)
 	patterns = append(patterns, s.registerWorkerTools(mux)...)
 	const workerAction = "POST /api/cpa-instances/{instance_id}/worker/{action}"

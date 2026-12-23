@@ -1,0 +1,19 @@
+{
+  "name": "amkr-lab",
+  "services": {
+    "amkr": {
+      "image": "ghcr.io/sparrived/auto-model-key-router@sha256:REPLACE_CURRENT_MANIFEST",
+      "network_mode": "host",
+      "restart": "unless-stopped",
+      "stop_grace_period": "35s",
+      "read_only": true,
+      "group_add": ["10001"],
+      "cap_drop": ["ALL"],
+      "security_opt": ["no-new-privileges:true"],
+      "command": ["amkr", "--host", "127.0.0.1", "--serve-foreground"],
+      "environment": {"XDG_CACHE_HOME": "/data", "TMPDIR": "/data", "TZ": "Asia/Shanghai"},
+      "volumes": ["amkr-lab-data:/data", "/run/amkr-update:/run/amkr-update:ro"]
+    }
+  },
+  "volumes": {"amkr-lab-data": {"external": true}}
+}

@@ -1,0 +1,11 @@
+[Unit]
+Description=Recover AMKR upgrades interrupted by host or broker failure
+
+[Timer]
+OnBootSec=90s
+OnUnitActiveSec=2min
+AccuracySec=10s
+Unit=amkr-compose-recover.service
+
+[Install]
+WantedBy=timers.target

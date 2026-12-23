@@ -69,6 +69,11 @@ func (a *App) reloadIfChanged() {
 // 请求会重试，与参照实现的「第二个请求再次失败」不同——这是**有意的取舍**，
 // 触发条件是「metrics_db_path 被改成不可写路径」，不影响正常路径。
 func (a *App) reload() {
+	release, ok := a.mutationGate.Enter()
+	if !ok {
+		return
+	}
+	defer release()
 	a.reloadMu.Lock()
 	defer a.reloadMu.Unlock()
 

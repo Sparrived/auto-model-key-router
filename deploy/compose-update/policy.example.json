@@ -1,0 +1,13 @@
+{
+  "enabled": false,
+  "platform": "linux/amd64",
+  "project": "amkr-lab",
+  "service": "amkr",
+  "volume": "amkr-lab-data",
+  "port": 8000,
+  "compose_sha256": "REPLACE_BASE_CONFIG_SHA256",
+  "releases": {
+    "8.1.2": {"digest": "sha256:REPLACE_CURRENT_MANIFEST"},
+    "8.1.3": {"digest": "sha256:REPLACE_TARGET_MANIFEST", "compatible_from": ["8.1.2"]}
+  }
+}

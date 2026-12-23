@@ -15,6 +15,7 @@ import (
 
 	"github.com/Sparrived/auto-model-key-router/internal/api"
 	"github.com/Sparrived/auto-model-key-router/internal/auth"
+	"github.com/Sparrived/auto-model-key-router/internal/autoupdate"
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 	"github.com/Sparrived/auto-model-key-router/internal/cpaworker"
@@ -123,6 +124,8 @@ type Options struct {
 	//
 	// 参数是当前可执行文件路径，返回更新结果。
 	SelfUpdate func(executable string) (selfupdate.Result, error)
+	// Container 禁止写容器内主程序，只允许已授权宿主助手接管。
+	Container bool
 	// RequestShutdown 请求本进程优雅关停（自更新换完文件后由收尾助手接管重启）。
 	//
 	// nil 表示不关停：此时更新只换文件，界面会提示需要手动重启。抽成接缝是为了让
@@ -192,8 +195,16 @@ type App struct {
 	guard *api.QuotaGuard
 	// guardCancel/guardDone 管理巡检 goroutine 的生命周期：Close 取消 ctx 并等它退出，
 	// 避免关停之后仍有评估在往冻结表里写（设计与 App.Close 的注释）。
-	guardCancel context.CancelFunc
-	guardDone   chan struct{}
+	guardCancel                        context.CancelFunc
+	guardDone                          chan struct{}
+	updates                            *autoupdate.Controller
+	updateCtx                          context.Context
+	workerGate, mainGate, mutationGate autoupdate.Gate
+	updateReady                        atomic.Bool
+	confirming                         atomic.Bool
+	updateWatch                        sync.WaitGroup
+	workerPersistent                   bool
+	workerBinary                       string
 
 	// reloadMu 对应 app.state.config_reload_lock（app.py:89）。
 	reloadMu sync.Mutex
@@ -289,7 +300,7 @@ func New(options Options) (*App, error) {
 		transport = defaults.Clone()
 	}
 	transport.DialContext = app.dialUpstream
-	prober.Client = &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	prober.Client = &http.Client{Transport: app.managedTransport(transport, app.isWorker), CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	app.api = &api.Server{
 		ConfigPath:        app.configPath,
 		Reload:            app.reload,
@@ -337,7 +348,21 @@ func New(options Options) (*App, error) {
 		if goruntime.GOOS == "windows" {
 			name += ".exe"
 		}
-		app.api.BindCPAWorkers(cpaworker.New(filepath.Join(filepath.Dir(executable), name), filepath.Join(filepath.Dir(app.configPath), "cpa-workers")))
+		bin, root := filepath.Join(filepath.Dir(executable), name), filepath.Join(filepath.Dir(app.configPath), "cpa-workers")
+		app.workerPersistent = true
+		if options.Container {
+			bin, err = volumeWorker(bin, root)
+			app.workerPersistent = err == nil && mounted(root)
+			if err != nil {
+				bin = ""
+			}
+		}
+		app.workerBinary = bin
+		if bin != "" {
+			m := cpaworker.New(bin, root)
+			m.SetRequestGate(app.workerGate.Enter)
+			app.api.BindCPAWorkers(m)
+		}
 	}
 	app.api.WithQuotaHistory = func(use func(*metrics.Store)) {
 		lease, err := app.manager.Acquire()
@@ -402,17 +427,19 @@ func New(options Options) (*App, error) {
 
 	// 访问日志包在**整棵树**外面，对应 uvicorn 在协议层为每个请求记一行——它不关心
 	// 请求最终落到哪条路由，404/405 也照样记（历史日志里 404、503 都有 access 行）。
-	app.handler = app.accessLog(app.buildHandler())
+	app.initAutomation()
+	app.handler = app.accessLog(app.admission(app.buildHandler()))
 	// 额度冻结后台巡检：启动时立即评估一次，此后按当前配置的间隔周期巡检、响应
 	// 热重载触发与 L3 信号。它在自己的 goroutine 里跑（不阻塞启动），ctx 由 Close
 	// 取消、Close 会等它退出——否则关停后仍可能有评估在往冻结表落盘。
 	guardCtx, guardCancel := context.WithCancel(context.Background())
+	app.updateCtx = guardCtx
 	app.guardCancel = guardCancel
 	app.guardDone = make(chan struct{})
 	go func() {
 		defer close(app.guardDone)
 		workerDone := make(chan struct{})
-		go func() { defer close(workerDone); app.api.StartCPAWorkers(guardCtx) }()
+		go func() { defer close(workerDone); app.bootUpdates(guardCtx) }()
 		usageDone := make(chan struct{})
 		go func() {
 			defer close(usageDone)
@@ -449,6 +476,8 @@ func (a *App) Close() error {
 		// 取消 ctx 会让采集立刻返回，而 Run 退出前会等在途评估结束。
 		if a.guardCancel != nil {
 			a.guardCancel()
+			a.updates.Close()
+			a.updateWatch.Wait()
 			<-a.guardDone
 		}
 		// 停掉价格目录的定期刷新并等它退出：它可能正在读一个 4.7 MB 的响应体，
@@ -561,10 +590,12 @@ func (s *switchableSink) Record(ctx context.Context, record proxy.MetricRecord) 
 // 由 upstream.Client 承担，因此装配时必须把它一起传进去——否则流式的首字节窗口
 // 会退化成「没有窗口」。
 func (a *App) newUpstreamClient(cfg *config.RouterConfig) *upstream.Client {
-	return upstream.NewWithDialer(upstream.Config{
+	client := upstream.NewWithDialer(upstream.Config{
 		RequestTimeout:   secondsDuration(cfg.RequestTimeout),
 		FirstByteTimeout: secondsDuration(cfg.StreamFirstByteTimeout),
 	}, a.dialUpstream)
+	client.WrapTransport(func(tr http.RoundTripper) http.RoundTripper { return a.managedTransport(tr, a.isWorker) })
+	return client
 }
 
 // secondsDuration 把浮点秒折算成 time.Duration。

@@ -1563,6 +1563,17 @@ curl -X POST http://127.0.0.1:8000/api/routes \
 | `POST {base}/worker/models/import` | `models`（1–100 个）、`config_revision`、可选 `prefix, bind_provider`；重新检查目录，原子新增，返回 `imported` 数量 |
 | `GET {base}/worker/diagnostics` | `worker, healthy?, events[]`，仅运行时探测；事件含 `at, message` |
 
+**更新策略与异步任务**（见[操作指南](UPDATES.md)）：Worker 基址 `/api/cpa-worker-updates`，要求 `requireWorkerOps`（非空主密钥、完整权限、已绑定管理器，支持反代，不检查 `ops_enabled`）。主程序基址 `/ui/update/automation` 随 WebUI 前缀挂载，独立要求完整权限和非空主密钥；容器安装另受宿主助手授权。主程序旧 `/ui/update/apply` 不能在容器使用。不要把本机就绪探针 `/health/update-ready` 暴露给外网；仅限无转发头的回环连接，返回版本、`ready`、`active_requests`、`draining` 和运行中 Worker ID 的摘要数组 `workers`。
+
+| 方法 | 输入及结果 |
+|---|---|
+| `GET` 基址 | 无参数；返回 `policy,revision,phase,current,host_version,installed?,candidate?,latest?,installable,disabled_reason?,can_rollback?,last_check?,last_success?,last_failure?,next_check?,reason?,quarantined?,rollback?,history?`。时间为 RFC3339，历史最多 30 条；`latest` 可能是仅提示的跨系列版本。 |
+| `PUT` 基址 | `{"revision":0,"policy":{"mode":"check","interval_minutes":10,"window_start":"23:30","window_end":"03:00","timezone":"Asia/Shanghai","defer_until":"","locked":false,"exclusive_worker":false}}`。先取当前 revision，整份保存，200 返回新快照。`mode` 为 `off/check/patch`，分钟 5..1440；起止同为空或不同的 HH:mm，时区为 IANA。主程序不能把 `exclusive_worker` 设为真。 |
+| `POST` 基址加 `/check`、`/install`、`/clear` | 无查询串、无请求体（也不要传 `{}`）。安装须已有候选，重新检查一致性；`clear` 仅解除隔离，不保证修复未完成的恢复现场。202 仅表示任务被接受，轮询 GET 看终态。 |
+| `POST /api/cpa-worker-updates/rollback` | 同样无参数，回退到最近可用备份并隔离撤下版本。旧 `/api/cpa-worker-component/*` 不自动停止实例，Busy 仍是 409。 |
+
+候选字段 `source,tag,asset,asset_version,sdk_version?,protocol?,os,arch,digest`，`digest` 为小写 SHA-256，Compose 的实际镜像 digest 由宿主单独确认和记录，不使用网页传入值。未授权 401，禁止匿名管理 403，竞争或旧版本策略 409，参数错误 422，状态存储不可用 503。`/ws/events` 的 `update_result` 只携带 `channel` 和 `phase`，详情需授权查询。新接口不接受下载地址、镜像、路径或可执行参数。
+
 `collect_usage` 是可选布尔值，默认关闭。托管实例开启后直接接收 SDK 用量回调，不调用用量队列；
 外部实例打开表示授权 AMKR 独占消费该实例的 CPA v8 用量队列；
 **读取会移除事件**。AMKR 不修改上游开关。后台约每 10 秒轮询，每轮最多 5 批、每批 200 条，

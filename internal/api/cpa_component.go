@@ -22,8 +22,21 @@ func (s *Server) registerWorkerComponents(mux *http.ServeMux) []string {
 				if err := s.requireWorkerOps(r); err != nil {
 					return nil, err
 				}
-				if r.URL.RawQuery != "" || r.ContentLength != 0 {
+				if r.URL.RawQuery != "" || r.URL.ForceQuery || r.ContentLength != 0 {
 					return nil, httpErrorf(422, "组件接口不接受参数")
+				}
+				if action != "read" && s.Updates != nil {
+					if action != "check" && s.WorkerInstallDisabled {
+						return nil, httpErrorf(409, "请先挂载可写、可执行的持久数据卷")
+					}
+					if action == "install" && s.Updates.Policy("worker").Locked {
+						return nil, httpErrorf(409, "Worker 版本已锁定")
+					}
+					unlock, e := s.Updates.Lease()
+					if e != nil {
+						return nil, httpErrorf(409, "更新任务冲突或状态目录不可写")
+					}
+					defer unlock()
 				}
 				status, err := s.Workers.Component(r.Context(), action)
 				if errors.Is(err, cpaworker.ErrComponentBusy) {

@@ -1,0 +1,2 @@
+# Keep the bind-mounted directory stable even when the service restarts.
+d /run/amkr-update 0755 root root -

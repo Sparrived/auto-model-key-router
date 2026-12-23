@@ -32,10 +32,33 @@ func TestMain(m *testing.M) {
 	}
 	in := bufio.NewReader(os.Stdin)
 	line, err := in.ReadBytes('\n')
-	if err != nil || json.Unmarshal(line, &boot) != nil || boot.Version != 1 || boot.APIKey != "test-api" || boot.Key != "test-mgmt" || os.Getenv("MANAGEMENT_PASSWORD") != "" {
+	if err != nil || json.Unmarshal(line, &boot) != nil || boot.Version != 1 || os.Getenv("MANAGEMENT_PASSWORD") != "" {
+		os.Exit(2)
+	}
+	if filepath.Base(os.Getenv("HOME")) == "selftest" {
+		if len(boot.Key) < 32 || len(boot.APIKey) < 32 || boot.Key == boot.APIKey {
+			os.Exit(2)
+		}
+	} else if boot.APIKey != "test-api" || boot.Key != "test-mgmt" {
 		os.Exit(2)
 	}
 	addr := "127.0.0.1:" + strconv.Itoa(boot.Port)
+	// 事务测试使用真实子进程：在二进制尾部追加构建标记，只有候选版的第二个实例拒绝就绪。
+	if exe, err := os.Executable(); err == nil {
+		if f, err := os.Open(exe); err == nil {
+			marker := make([]byte, len(badBuild))
+			if _, err := f.Seek(-int64(len(marker)), io.SeekEnd); err == nil {
+				_, _ = io.ReadFull(f, marker)
+			}
+			f.Close()
+			if string(marker) == badBuild {
+				_ = os.WriteFile("candidate-start", nil, 0600)
+				if filepath.Base(os.Getenv("HOME")) == "second" {
+					os.Exit(10)
+				}
+			}
+		}
+	}
 	ln, err := net.Listen("tcp4", addr)
 	if err != nil {
 		os.Exit(3)

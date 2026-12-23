@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/updatecheck"
 )
@@ -41,13 +42,21 @@ func (f releaseFixture) RoundTrip(r *http.Request) (*http.Response, error) {
 	return resp, nil
 }
 
+func componentTestManager(t *testing.T) (*Manager, func(string, bool) string) {
+	t.Helper()
+	m := New(filepath.Join(t.TempDir(), "worker.exe"), t.TempDir())
+	m.stablePeriod = 40 * time.Millisecond
+	return m, fixtureBuilder(t)
+}
+
 func TestComponentUpdateRollback(t *testing.T) {
-	m := New(filepath.Join(t.TempDir(), "worker"), t.TempDir())
-	f := releaseFixture{t: t, version: "8.0.0", data: "v1"}
+	m, build := componentTestManager(t)
+	binary := build("8.1.35", false)
+	f := releaseFixture{t: t, version: "8.0.0", data: binary}
 	if st, err := m.component(t.Context(), "install", f); err != nil || !st.Installed || st.CanRollback || st.Version != f.version {
 		t.Fatalf("首次安装: %+v %v", st, err)
 	}
-	f.version, f.data = "8.0.1", "v2"
+	f.version, f.data = "8.0.1", build("8.1.36", false)
 	if st, err := m.component(t.Context(), "check", f); err != nil || st.UpdateAvailable == nil || !*st.UpdateAvailable || st.LatestVersion != f.version {
 		t.Fatalf("检查: %+v %v", st, err)
 	}
@@ -57,8 +66,15 @@ func TestComponentUpdateRollback(t *testing.T) {
 	if st, err := m.Component(t.Context(), "rollback"); err != nil || st.Version != "8.0.0" || st.RollbackVersion != f.version {
 		t.Fatalf("回滚: %+v %v", st, err)
 	}
-	if data, err := os.ReadFile(m.binary); err != nil || string(data) != "v1" {
+	if data, err := os.ReadFile(m.binary); err != nil || string(data) != binary {
 		t.Fatal("未恢复上一版")
+	}
+	_, installErr := m.component(t.Context(), "install", f)
+	if m.QuarantinedVersion() != "8.1.36" || !errors.Is(installErr, ErrQuarantined) {
+		t.Fatal("回滚版本未隔离")
+	}
+	if m.ClearQuarantine() != nil || m.QuarantinedVersion() != "" {
+		t.Fatal("无法解除隔离")
 	}
 	manifest, err := m.inspectComponent()
 	if err != nil {
@@ -84,6 +100,10 @@ func TestComponentRefusesUntrustedAndBusy(t *testing.T) {
 		}
 	}
 	f.digest = ""
+	if _, err := m.component(t.Context(), "install", f); !errors.Is(err, ErrReleaseConflict) {
+		t.Fatal("无构建信息的下载包不可执行", err)
+	}
+	f.data = fixtureBuilder(t)("8.1.36", false)
 	f.onDownload = func() { m.instances["a"] = &instance{status: Status{State: "restarting"}} }
 	if _, err := m.component(t.Context(), "install", f); !errors.Is(err, ErrComponentBusy) {
 		t.Fatalf("下载期间重启应拒绝替换：%v", err)

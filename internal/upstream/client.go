@@ -156,6 +156,13 @@ func NewWithDialer(config Config, dial func(context.Context, string, string) (ne
 	}
 }
 
+// WrapTransport 在装配时包住共享连接池，为每次实际请求（含复用连接）建立租约。
+func (c *Client) WrapTransport(wrap func(http.RoundTripper) http.RoundTripper) {
+	tr := wrap(c.transport)
+	c.whole.Transport = tr
+	c.stream.Transport = tr
+}
+
 // noRedirect 复刻 httpx 的 follow_redirects=False。
 //
 // 返回 ErrUseLastResponse 让 http.Client 把 3xx **原样**交回调用方，而不是跟随。

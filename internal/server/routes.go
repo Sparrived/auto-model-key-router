@@ -73,6 +73,10 @@ func (a *App) buildHandler() http.Handler {
 		// 已发布 /api 路由。
 		mux.HandleFunc(path+updateStatusPath, a.handleUpdateStatus)
 		mux.HandleFunc(path+updateApplyPath, a.handleUpdateApply)
+		base := path + "/update/automation"
+		for _, suffix := range []string{"", "/check", "/install", "/clear"} {
+			mux.HandleFunc(base+suffix, a.automationHandler(base))
+		}
 		// 工作空间用量读数（理由见 workspace_usage.go）：这是本项目自己的响应形状，
 		// 不能混进 /metrics 系列，因此同样挂在 /ui/ 之下。
 		mux.HandleFunc(path+workspaceUsagePath, a.handleWorkspaceUsage)
@@ -102,6 +106,7 @@ func (a *App) buildHandler() http.Handler {
 	}
 
 	a.getRoute(mux, "/health", a.handleHealth)
+	a.getRoute(mux, "/health/update-ready", a.updateHealth)
 	// /v1/models 是**混合路径**：GET 归 app 面，POST/PUT/PATCH/DELETE 落进
 	// /v1/{path:path} 通配路由，HEAD/OPTIONS 等才是 405。参照实现里
 	// `@app.get("/v1/models")` 比通配路由更精确，只吃掉 GET；通配路由的方法集合是

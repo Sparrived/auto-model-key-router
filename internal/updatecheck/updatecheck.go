@@ -52,6 +52,8 @@ const (
 // 将来若真需要，改用一个逐码点判断的扫描器即可（internal/metrics 已有同类 helper）。
 var numberPattern = regexp.MustCompile(`\d+`)
 
+var stableTag = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
+
 // Result 对应 update.py:40 的 VersionCheckResult。
 //
 // 除 CurrentVersion 外全部用指针：参照实现用 None 表示「没有」，而 None 与空串在
@@ -266,8 +268,11 @@ func CheckLatestRelease(fetch Fetcher, currentVersion string, timeout time.Durat
 		result.Error = stringPtr("GitHub Release 响应中缺少 tag_name。")
 		return result
 	}
-	// 只去**一个**前缀 v/V，且大小写各判一次（update.py:154 连续两次 removeprefix）。
-	latestVersion := strings.TrimPrefix(strings.TrimPrefix(tag, "v"), "V")
+	if !stableTag.MatchString(tag) || data.Lookup("draft").Truthy() || data.Lookup("prerelease").Truthy() || tag != data.Lookup("tag_name").StringValue() {
+		result.Error = stringPtr("不是 AMKR 正式稳定版")
+		return result
+	}
+	latestVersion := tag[1:]
 	releaseURL := pyStringOrEmpty(data.Lookup("html_url"))
 	if releaseURL == "" {
 		releaseURL = GitHubReleasesURL

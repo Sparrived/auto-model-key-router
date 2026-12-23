@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 )
 
@@ -62,8 +63,40 @@ func (m *Manager) DialWorker(ctx context.Context, id, address string) (net.Conn,
 	return verifiedDial(ctx, address, key)
 }
 
+// 管理请求的租约直到连接关闭才归还，覆盖响应体读取，而不是只保护拨号。
+func (m *Manager) SetRequestGate(gate func() (func(), bool)) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.requestGate = gate
+}
+
+type leasedConn struct {
+	net.Conn
+	once    sync.Once
+	release func()
+}
+
+func (c *leasedConn) Close() error { err := c.Conn.Close(); c.once.Do(c.release); return err }
+
 func (m *Manager) Client(id string, timeout time.Duration) *http.Client {
-	t := &http.Transport{DisableKeepAlives: true, DisableCompression: true, DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) { return m.DialWorker(ctx, id, addr) }}
+	t := &http.Transport{DisableKeepAlives: true, DisableCompression: true, DialContext: func(ctx context.Context, _, addr string) (net.Conn, error) {
+		m.mu.Lock()
+		gate := m.requestGate
+		m.mu.Unlock()
+		if gate == nil {
+			return m.DialWorker(ctx, id, addr)
+		}
+		release, ok := gate()
+		if !ok {
+			return nil, ErrComponentBusy
+		}
+		conn, err := m.DialWorker(ctx, id, addr)
+		if err != nil {
+			release()
+			return nil, err
+		}
+		return &leasedConn{Conn: conn, release: release}, nil
+	}}
 	return &http.Client{Timeout: timeout, Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 }
 
@@ -150,5 +183,5 @@ func (m *Manager) scheduleRestart(spec Spec, p *instance) {
 	seconds := delays[p.retries]
 	p.status.State = "restarting"
 	m.record(spec.ID, fmt.Sprintf("%d 秒后自动重启", seconds))
-	p.retry = time.AfterFunc(time.Duration(seconds)*time.Second, func() { _ = m.start(context.Background(), spec, p) })
+	p.retry = time.AfterFunc(time.Duration(seconds)*time.Second, func() { _ = m.start(context.Background(), spec, p, false) })
 }

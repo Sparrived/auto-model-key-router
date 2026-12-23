@@ -33,7 +33,7 @@ func (a *App) handleUpdateStatus(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, canonical.NewObjectOf(
-		canonical.ObjectPair{Key: "available", Value: canonical.NewBool(a.options.SelfUpdate != nil)},
+		canonical.ObjectPair{Key: "available", Value: canonical.NewBool(a.options.SelfUpdate != nil && !a.options.Container)},
 		canonical.ObjectPair{Key: "current_version", Value: canonical.NewString(a.options.Version)},
 	))
 }
@@ -51,13 +51,31 @@ func (a *App) handleUpdateApply(w http.ResponseWriter, r *http.Request) {
 		writeMethodNotAllowed(w, http.MethodPost)
 		return
 	}
-	if a.options.SelfUpdate == nil {
+	if a.options.SelfUpdate == nil || a.options.Container {
 		// 响亮失败：不假装成功，也不暗示「已经是新版」。这与 api 侧未接线接缝的处理
 		// 一致（500 + 点名接缝）。用 501 更贴合语义：服务器不支持该能力。
 		writeErrorEnvelope(w, http.StatusNotImplemented, "自更新未接入：该构建未注册更新执行器")
 		return
 	}
 	a.withFullAuth(w, r, func(resources *runtime.RuntimeResources) {
+		if resources.Config.LocalAPIKey == "" {
+			writeErrorEnvelope(w, 403, "更新需要管理员密钥")
+			return
+		}
+		if r.URL.RawQuery != "" || r.ContentLength != 0 {
+			writeErrorEnvelope(w, 422, "更新不接受额外参数")
+			return
+		}
+		release, e := a.updates.Lease()
+		if e != nil {
+			writeErrorEnvelope(w, 409, "已有维护任务")
+			return
+		}
+		defer release()
+		if a.updates.Policy("main").Locked || a.updates.Status("main").Quarantined != "" || a.updates.Phase("main") == "rollback_failed" {
+			writeErrorEnvelope(w, 409, "版本已锁定")
+			return
+		}
 		executable, err := os.Executable()
 		if err != nil {
 			writeErrorEnvelope(w, http.StatusInternalServerError, "取可执行文件路径失败: "+err.Error())

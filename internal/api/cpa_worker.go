@@ -66,6 +66,33 @@ func (s *Server) BindCPAWorkers(manager *cpaworker.Manager) {
 	}
 }
 
+// WorkerSpecs 返回当前绑定和持久配置的交集；不允许更新过程采纳热重载注入的其他实例。
+func (s *Server) WorkerSpecs() ([]cpaworker.Spec, bool) {
+	data, e := s.managementConfigData()
+	if e != nil {
+		return nil, false
+	}
+	instances, e := configops.ParseCPAInstances(data)
+	if e != nil {
+		return nil, false
+	}
+	var specs []cpaworker.Spec
+	for _, inst := range instances {
+		if !inst.Worker {
+			continue
+		}
+		v, ok := workerSpec(inst)
+		bound, found := s.boundWorker(inst.ID)
+		if !ok || !found || v != bound {
+			return nil, false
+		}
+		specs = append(specs, v)
+	}
+	n := 0
+	s.workerSpecs.Range(func(_, _ any) bool { n++; return true })
+	return specs, n == len(specs)
+}
+
 func (s *Server) StartCPAWorkers(ctx context.Context) {
 	for _, spec := range s.workerAuto {
 		if ctx.Err() != nil {
