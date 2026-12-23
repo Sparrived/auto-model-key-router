@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go" alt="Go Version" />
-  <img src="https://img.shields.io/badge/Release-v8.1.1-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Release-v8.2.0-blue?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20|%20macOS%20|%20Linux-lightgrey?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Docker-GHCR%20Ready-2496ED?style=flat-square&logo=docker" alt="Docker" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" />
@@ -30,6 +30,8 @@
 ---
 
 ## 💡 为什么选择 AMKR？
+
+> **可选更新**：旧版需先人工升级一次。独立 CPA Worker 和主程序分别默认关闭，可选仅检查或自动安装同系列补丁。Worker 使用持久卷和多实例整体恢复；原生主程序支持受管 Linux systemd 用户服务，容器需要宿主另行授权，不挂载 Docker socket。切换可能短时中断服务。见[更新与回滚](docs/UPDATES.md)、[Compose 助手](docs/COMPOSE_UPDATE.md)和[原生助手](docs/NATIVE_UPDATE.md)。
 
 在大模型开发与日常使用中，开发者常常面临以下痛点：
 - **多 Key 轮询与限流**：手头拥有多个供应商或账号的 API Key，手动切换繁琐，遇到上游 `429 Too Many Requests` 或欠费时容易导致业务或客户端中断。
@@ -129,7 +131,7 @@ curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/mas
 
 > 默认安装至 `/usr/local/bin`（若无 root 权限自动降级至 `~/.local/bin`）。支持通过环境变量指定版本与路径：
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 8.1.1
+> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 8.2.0
 > ```
 
 #### Windows (PowerShell)

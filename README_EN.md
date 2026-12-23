@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go" alt="Go Version" />
-  <img src="https://img.shields.io/badge/Release-v8.1.1-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Release-v8.2.0-blue?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20|%20macOS%20|%20Linux-lightgrey?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Docker-GHCR%20Ready-2496ED?style=flat-square&logo=docker" alt="Docker" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" />
@@ -30,6 +30,8 @@
 ---
 
 ## 💡 Why AMKR?
+
+> **Optional updates**: upgrade older deployments manually once. Managed CPA Workers and AMKR have independent policies, both off by default. Choose checks only or same-series stable patches. Worker replacement drains tracked requests and restores the original running set; this is not zero downtime. Automatic host installation requires an AMKR-managed Linux systemd user service or a separately authorized Linux Compose broker. Never mount the Docker socket into AMKR. See [operations and recovery](docs/UPDATES.md), [Compose helper](docs/COMPOSE_UPDATE.md), and [native helper](docs/NATIVE_UPDATE.md).
 
 When working with Large Language Models (LLMs) across various projects and developer tools, common obstacles arise:
 - **Rate Limits & Key Rotation**: Balancing multiple API keys across accounts or providers manually is tedious; encountering `429 Too Many Requests` or quota exhaustion disrupts developer workflow.
@@ -129,7 +131,7 @@ curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/mas
 
 > Installs to `/usr/local/bin` (falls back to `~/.local/bin` without root privileges). You can specify a version or directory:
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 8.1.1
+> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 8.2.0
 > ```
 
 #### Windows (PowerShell)

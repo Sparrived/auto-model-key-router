@@ -34,6 +34,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -41,10 +42,12 @@ import (
 	"time"
 
 	amkr "github.com/Sparrived/auto-model-key-router"
+	"github.com/Sparrived/auto-model-key-router/internal/autoupdate"
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 	"github.com/Sparrived/auto-model-key-router/internal/configservice"
 	"github.com/Sparrived/auto-model-key-router/internal/logfiles"
+	"github.com/Sparrived/auto-model-key-router/internal/nativeupdate"
 	"github.com/Sparrived/auto-model-key-router/internal/pricing"
 	"github.com/Sparrived/auto-model-key-router/internal/selfupdate"
 	"github.com/Sparrived/auto-model-key-router/internal/server"
@@ -56,7 +59,7 @@ import (
 
 // version 是本仓库版本号的唯一来源；发布时可用
 // `-ldflags "-X main.version=..."` 覆盖（release 工作流就是这么注入 tag 的）。
-var version = "8.1.1"
+var version = "8.2.0"
 
 // shutdownTimeout 是优雅关停的上限。
 //
@@ -201,6 +204,10 @@ func defaultManualUpdateCommand() string {
 }
 
 func main() {
+	nativeupdate.RunningVersion = version
+	if len(os.Args) == 4 && os.Args[1] == nativeupdate.HelperFlag {
+		os.Exit(nativeupdate.Helper(os.Args[2], os.Args[3]))
+	}
 	os.Exit(runCLI(os.Args, os.Stdout, os.Stderr, nil))
 }
 
@@ -265,6 +272,10 @@ func runCLI(argv []string, stdout, stderr io.Writer, overrides *cliEnv) int {
 	}
 	terminal := newTerminal(ctx.out)
 	command := selectCommand(opts)
+	if (command == commandUpdate || command == commandUpdateHelper) && nativeupdate.Container() {
+		fmt.Fprintln(ctx.err, "容器内禁止替换主程序，请通过宿主更新镜像")
+		return 1
+	}
 
 	if command == commandCheckUpdate {
 		terminal.Print(versionCheckPanel(ctx.checkUpdate(), ctx.manualUpdateCommand))
@@ -326,6 +337,17 @@ func runCLI(argv []string, stdout, stderr io.Writer, overrides *cliEnv) int {
 		printConfigSummary(terminal, loaded)
 		return 0
 	case commandUpdate:
+		abs, err := filepath.Abs(resolved)
+		if err != nil {
+			printErrorPanel(terminal, err, "更新失败")
+			return 1
+		}
+		unlock, err := autoupdate.TryLock(autoupdate.Directory(abs))
+		if err != nil {
+			printErrorPanel(terminal, err, "更新失败")
+			return 1
+		}
+		defer unlock()
 		// --update 需要配置路径（收尾助手要按同一份配置重启服务），因此排在配置解析之后。
 		executable, err := os.Executable()
 		if err != nil {
@@ -564,6 +586,7 @@ func serveForeground(configPath string, loaded *config.RouterConfig) int {
 	shutdownRequested := make(chan struct{})
 	priceFetch := pricing.HTTPFetcher(&http.Client{Timeout: pricingTimeout})
 	options := server.Options{
+		Container:   nativeupdate.Container(),
 		ConfigPath:  configPath,
 		Config:      loaded,
 		Version:     version,

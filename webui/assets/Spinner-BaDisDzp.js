@@ -1,1 +1,0 @@
-import{J as e,Q as t,U as n}from"./styles-u8pG7HPc.js";var r=t();function i({size:t=`sm`,className:i}){return(0,r.jsx)(e,{role:`status`,"aria-label":`加载中`,className:n(`animate-spin text-ink-3 motion-reduce:animate-none`,t===`sm`?`size-3.5`:`size-4`,i)})}export{i as t};
