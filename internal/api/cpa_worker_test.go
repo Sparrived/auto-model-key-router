@@ -26,7 +26,6 @@ func workerFixture(t *testing.T, binary string) (*Server, string) {
 	base := "http://" + l.Addr().String()
 	l.Close()
 	s := cpaServer(t, fmt.Sprintf(`{"demo":{"worker":true,"auto_start":true,"base_url":%q,"management_key":%q,"worker_api_key":%q}}`, base, strings.Repeat("m", 32), strings.Repeat("k", 32)))
-	s.OpsEnabled = true
 	s.BindCPAWorkers(cpaworker.New(binary, filepath.Join(t.TempDir(), "workers")))
 	t.Cleanup(func() { s.Workers.Close() })
 	return s, base
@@ -47,20 +46,16 @@ func localWorkerCall(s *Server, method, path, body string) *httptest.ResponseRec
 
 func TestCreateWorker(t *testing.T) {
 	s := cpaServer(t, `{}`)
-	s.OpsEnabled = true
 	root := t.TempDir()
 	s.BindCPAWorkers(cpaworker.New(os.Getenv("AMKR_TEST_CPA_WORKER"), root))
 	t.Cleanup(func() { s.Workers.Close() })
 	const path = "/api/cpa-workers"
-	list := localWorkerCall(s, "GET", "/api/cpa-instances", "")
+	list := callCPA(t, s, "GET", "/api/cpa-instances", "")
 	if !strings.Contains(list.Body.String(), `"can_create_worker":true`) {
 		t.Fatal("未开放创建")
 	}
 	rev := decodeCPAInstances(t, list).ConfigRevision
 	body := fmt.Sprintf(`{"id":"local-test","config_revision":%q,"auto_start":true,"bind_provider":true}`, rev)
-	if got := callCPA(t, s, "POST", path, body); got.Code != 403 {
-		t.Fatal(got.Code)
-	}
 	for _, invalid := range []string{strings.Replace(body, "local-test", "../outside", 1), strings.Replace(body, `"id":`, `"binary":"bad","id":`, 1)} {
 		if got := localWorkerCall(s, "POST", path, invalid); got.Code != 422 {
 			t.Fatal(got.Code)
@@ -72,7 +67,7 @@ func TestCreateWorker(t *testing.T) {
 	if got := localWorkerCall(s, "POST", path, strings.Replace(body, "local-test", "old", 1)); got.Code != 409 {
 		t.Fatal("未拒绝遗留凭据目录")
 	}
-	created := localWorkerCall(s, "POST", path, body)
+	created := callCPA(t, s, "POST", path, body)
 	if created.Code != 200 {
 		t.Fatal(created.Code, created.Body.String())
 	}
@@ -111,14 +106,32 @@ func TestCreateWorker(t *testing.T) {
 func TestWorkerOperationsBoundary(t *testing.T) {
 	s, base := workerFixture(t, "missing")
 	const action = "/api/cpa-instances/demo/worker/start"
-	if got := callCPA(t, s, "POST", action, ""); got.Code != 403 {
-		t.Fatal(got.Code)
+	proxy := func(method, path, token string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(method, path, nil)
+		r.RemoteAddr = "127.0.0.1:12345"
+		r.Header.Set("X-Forwarded-For", "192.0.2.1")
+		r.Header.Set("X-Forwarded-Host", "admin.example.org")
+		if token != "" {
+			r.Header.Set("Authorization", "Bearer "+token)
+		}
+		w := httptest.NewRecorder()
+		s.Handler().ServeHTTP(w, r)
+		return w
 	}
-	s.OpsEnabled = false
-	if got := workerRequest(s, action); got.Code != 404 {
-		t.Fatal(got.Code)
+	if got := proxy("GET", "/api/cpa-accounts", "local-key"); got.Code != 200 || !strings.Contains(got.Body.String(), `"state":"stopped"`) {
+		t.Fatalf("反代应显示真实状态：%d %s", got.Code, got.Body.String())
 	}
-	s.OpsEnabled = true
+	if got := proxy("POST", "/api/cpa-instances/demo/worker/stop", "local-key"); got.Code != 200 {
+		t.Fatal(got.Code, got.Body.String())
+	}
+	if got := proxy("GET", "/api/logs", "local-key"); got.Code != 404 {
+		t.Fatal("不应同时开启运维接口", got.Code)
+	}
+	for _, token := range []string{"", "wrong"} {
+		if got := proxy("POST", action, token); got.Code != 401 {
+			t.Fatal("托管操作必须鉴权", got.Code)
+		}
+	}
 	if got := workerRequest(s, "/api/cpa-instances/other/worker/start"); got.Code != 409 {
 		t.Fatal(got.Code)
 	}
@@ -136,6 +149,16 @@ func TestWorkerOperationsBoundary(t *testing.T) {
 	}
 	if w := workerRequest(s, action); w.Code != 409 || !strings.Contains(w.Body.String(), "路径无效") {
 		t.Fatal("保存后托管配置丢失或未拒绝非法路径", w.Code)
+	}
+	raw, err := os.ReadFile(s.ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(s.ConfigPath, []byte(strings.Replace(string(raw), "local-key", "", 1)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := proxy("POST", action, ""); got.Code != 403 {
+		t.Fatal("无主密钥时不得匿名控制进程", got.Code)
 	}
 }
 

@@ -95,8 +95,8 @@ x-api-key: your-local-api-key
 | `PUT/DELETE` | `/api/access-keys/{key_id}` | 仅本地 | 改名、启停与两份清单（**不换 key**），或删除 |
 | `POST` | `/api/access-keys/{key_id}/rotate` | 仅本地 | 换掉该访问密钥的明文（旧 key 立即失效）；新 key 仅在本次响应返回 |
 | `GET/PUT` | `/api/cpa-instances` | 仅本地 | 列出或**整体替换** CPA 实例清单（外部实例返回管理密钥，托管实例省略两把密钥） |
-| `POST` | `/api/cpa-instances/{instance_id}/worker/{action}` | 本机直连、完整权限、启用运维 | 对托管实例执行 `start` / `stop` / `restart`，无请求体 |
-| `POST` | `/api/cpa-workers` | 本机直连、完整权限、启用运维 | 分配端口与密钥、保存托管实例，可同时新建同名供应商；不启动进程 |
+| `POST` | `/api/cpa-instances/{instance_id}/worker/{action}` | 完整权限、非空主密钥 | 对托管实例执行 `start` / `stop` / `restart`，无请求体 |
+| `POST` | `/api/cpa-workers` | 完整权限、非空主密钥 | 分配端口与密钥、保存托管实例，可同时新建同名供应商；不启动进程 |
 | `GET/PATCH` | `/api/cpa-instances/{instance_id}/runtime-config` | 仅本地 | 读取或差量更新 CPA 的受控运行配置；写操作要求 CPA ETag |
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/status` | 仅本地 | 按 `name + auth_index` 启停 CPA 凭据 |
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/fields` | 仅本地 | 修改 CPA 凭据的 `label` / `note`，不开放任意凭据字段 |
@@ -1546,9 +1546,9 @@ curl -X POST http://127.0.0.1:8000/api/routes \
 `worker: true`，仅可修改名称与 `collect_usage`；不提交密钥或 `auto_start`。托管实例禁用 `runtime-config` 接口。
 `GET /api/cpa-accounts` 的 `instances[].worker` 与操作成功响应均为 `{state, pid?, error?}`；状态为
 `stopped` / `starting` / `running` / `stopping` / `restarting` / `failed` / `disabled`。运行中仅表示进程及启动时管理面就绪，不保证账号可用。
-未开启运维时不注册操作接口（404）；要求非空本地主密钥和回环直连，拒绝常见转发头（403）。未绑定或动作冲突返回 409。
+托管控制独立于 `ops_enabled`，允许反向代理。要求完整管理权限（凭据无效返回 401），未设置主密钥时禁止匿名控制（403），服务没有托管管理器返回 503，未绑定或动作冲突返回 409。
 
-以下新增操作同样要求本机直连、完整权限、启用运维，`{base}` 指 `/api/cpa-instances/{instance_id}`：
+以下操作同样要求完整权限和非空主密钥，`{base}` 指 `/api/cpa-instances/{instance_id}`：
 
 | 方法与路径 | 参数与返回 |
 | --- | --- |

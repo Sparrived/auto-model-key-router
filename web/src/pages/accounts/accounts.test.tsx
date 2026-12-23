@@ -292,7 +292,7 @@ describe("账号资源与订阅管理", () => {
     }]);
   });
 
-  it("未声明托管权限时默认切外部接入，切回托管模式仅提示本机运维条件", async () => {
+  it("未声明托管能力时默认切外部接入，切回托管模式提示不可用", async () => {
     const user = userEvent.setup();
     const calls = installFetch();
     renderPage(undefined, true);
@@ -300,7 +300,7 @@ describe("账号资源与订阅管理", () => {
     await user.click(await screen.findByRole("button", { name: "添加 CPA 实例" }));
     const dialog = within(await screen.findByRole("dialog", { name: "添加 CPA 实例" }));
     await user.click(await dialog.findByRole("radio", { name: "本机托管实例" }));
-    expect(await dialog.findByText(/当前环境未开启本机托管/)).toBeVisible();
+    expect(await dialog.findByText(/当前无法创建托管实例/)).toBeVisible();
     expect(dialog.queryByRole("button", { name: "创建托管实例" })).not.toBeInTheDocument();
     expect(calls.some((c) => c.method !== "GET")).toBe(false);
   });

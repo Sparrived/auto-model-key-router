@@ -52,7 +52,7 @@ function safeLogin({ url, state, provider }: OAuthSession): boolean {
 // 错误正文有可能包含回调码或上传内容，仅显示固定提示。
 function credentialFailure(cause: unknown): string {
   if (cause instanceof ApiError) {
-    if ([401, 403, 404].includes(cause.status)) return "请从本机直连并检查主密钥、运维开关及 Worker 状态。";
+    if ([401, 403].includes(cause.status)) return "请使用管理员主密钥登录后重试。";
     if (cause.status === 409) return "凭据已存在或状态已变化，请检查文件名、刷新账号列表或重新授权。";
     if (cause.status === 422) return "输入格式不受支持，请检查回调地址或标准 CPA 凭据文件。";
   }
@@ -297,7 +297,7 @@ export function InstanceWorkerTab({
       {/* 上半区：账号凭据接入与管理 */}
       <Panel
         title="账号凭据"
-        description="仅本机直连运维可用；请勿分享授权链接、回调地址或凭据文件。"
+        description="请勿分享授权链接、回调地址或凭据文件。"
         actions={
           !session ? (
             <div className="flex flex-wrap gap-1.5">

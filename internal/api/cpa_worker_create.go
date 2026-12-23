@@ -63,9 +63,6 @@ func availableWorkerPort(data *canonical.Value) (int, error) {
 // 使缺少二进制、端口后续被占用等情况不会留下半次配置更新。
 func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 	s.run(w, http.StatusOK, func() (*canonical.Value, error) {
-		if !localWorkerRequest(r) || !s.OpsEnabled || s.Workers == nil {
-			return nil, httpErrorf(403, "仅允许本机直连创建托管实例")
-		}
 		var in createWorkerRequest
 		d := json.NewDecoder(http.MaxBytesReader(w, r.Body, 4096))
 		d.DisallowUnknownFields()
@@ -82,14 +79,7 @@ func (s *Server) handleCreateWorker(w http.ResponseWriter, r *http.Request) {
 		var spec cpaworker.Spec
 		var base string
 		_, err := s.updateConfigCore(r, &in.Revision, func() (string, error) {
-			cfg, err := s.authorizedConfig(r)
-			if err != nil {
-				return "", err
-			}
-			if cfg.LocalAPIKey == "" {
-				return "", httpErrorf(403, "请先设置本地主密钥")
-			}
-			return "", nil
+			return "", s.requireWorkerOps(r)
 		}, func(data *canonical.Value, _ string) error {
 			instances, err := configops.CPAInstances(data)
 			if err != nil {

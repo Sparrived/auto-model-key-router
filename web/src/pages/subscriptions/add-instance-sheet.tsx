@@ -244,8 +244,8 @@ export function AddInstanceSheet({
 
           {mode === "worker" ? (
             !canCreateWorker ? (
-              <Banner tone="info" title="当前环境未开启本机托管">
-                需要服务版本支持托管、已设置主密钥并从本机直连管理页。你仍可切换到「外部 CPA 实例」接入远端服务。
+              <Banner tone="info" title="当前无法创建托管实例">
+                请检查管理员权限和服务版本，或切换到「外部 CPA 实例」。
               </Banner>
             ) : (
               <div className="space-y-4">

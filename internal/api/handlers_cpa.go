@@ -65,7 +65,7 @@ func (s *Server) handleListCPAInstances(w http.ResponseWriter, r *http.Request) 
 			return nil, err
 		}
 		return withRevision(data, objectOf(
-			canonical.ObjectPair{Key: "can_create_worker", Value: canonical.NewBool(s.OpsEnabled && s.Workers != nil && cfg.LocalAPIKey != "" && localWorkerRequest(r))},
+			canonical.ObjectPair{Key: "can_create_worker", Value: canonical.NewBool(s.Workers != nil && cfg.LocalAPIKey != "")},
 			canonical.ObjectPair{Key: "instances", Value: instances},
 		))
 	})
@@ -295,7 +295,7 @@ func (s *Server) handleListCPAAccounts(w http.ResponseWriter, r *http.Request) {
 			s.QuotaGuard.ApplyReport(report)
 		}
 		s.trackQuota(r.Context(), report, true)
-		if !localWorkerRequest(r) || cfg.LocalAPIKey == "" {
+		if cfg.LocalAPIKey == "" {
 			for i := range report.Instances {
 				if report.Instances[i].Worker != nil {
 					report.Instances[i].Worker = &cpaworker.Status{State: "disabled"}

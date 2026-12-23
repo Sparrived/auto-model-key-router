@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -44,7 +43,7 @@ func workerSpec(inst configops.CPAInstance) (cpaworker.Spec, bool) {
 
 // 启动时绑定本机许可的实例；之后仅专用创建接口能新增，导入配置和热重载不能扩大控制范围。
 func (s *Server) BindCPAWorkers(manager *cpaworker.Manager) {
-	if !s.OpsEnabled || manager == nil {
+	if manager == nil {
 		return
 	}
 	data, err := s.managementConfigData()
@@ -79,7 +78,7 @@ func (s *Server) StartCPAWorkers(ctx context.Context) {
 }
 
 func (s *Server) workerStatus(inst configops.CPAInstance) cpaworker.Status {
-	if !s.OpsEnabled || s.Workers == nil {
+	if s.Workers == nil {
 		return cpaworker.Status{State: "disabled"}
 	}
 	bound, _ := s.workerSpecs.Load(inst.ID)
@@ -100,26 +99,17 @@ func (s *Server) cpaInstances(data *canonical.Value) ([]configops.CPAInstance, e
 	return instances, err
 }
 
-func localWorkerRequest(r *http.Request) bool {
-	host, _, err := net.SplitHostPort(r.RemoteAddr)
-	if err != nil || !net.ParseIP(host).IsLoopback() {
-		return false
-	}
-	for _, header := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Real-IP"} {
-		if r.Header.Get(header) != "" {
-			return false
-		}
-	}
-	return true
-}
-
+// 空主密钥时通用管理接口允许匿名访问，不能据此授予进程及凭据控制权。
 func (s *Server) requireWorkerOps(r *http.Request) error {
 	cfg, err := s.authorizedConfig(r)
 	if err != nil {
 		return err
 	}
-	if !s.OpsEnabled || s.Workers == nil || !localWorkerRequest(r) || cfg.LocalAPIKey == "" {
-		return httpErrorf(403, "仅允许已配置主密钥的本机直连运维")
+	if cfg.LocalAPIKey == "" {
+		return httpErrorf(403, "托管操作需要设置主密钥")
+	}
+	if s.Workers == nil {
+		return httpErrorf(503, "当前服务未提供托管组件管理")
 	}
 	return nil
 }

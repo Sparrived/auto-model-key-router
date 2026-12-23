@@ -332,7 +332,7 @@ func New(options Options) (*App, error) {
 		Logger: options.Logger,
 	})
 	app.api.QuotaGuard = app.guard
-	if executable, err := os.Executable(); err == nil && app.opsEnabled && app.configPath != "" {
+	if executable, err := os.Executable(); err == nil && app.configPath != "" {
 		name := "amkr-cpa-worker"
 		if goruntime.GOOS == "windows" {
 			name += ".exe"

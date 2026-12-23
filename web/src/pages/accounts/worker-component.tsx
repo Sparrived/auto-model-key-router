@@ -70,7 +70,7 @@ export function WorkerComponent({
     } catch (cause) {
       if (action !== "check") setState(undefined);
       setError(cause instanceof ApiError && [403, 404].includes(cause.status) && action === "read"
-        ? "无法读取组件。请从本机直连，确认已开启运维并设置主密钥。"
+        ? "无法读取组件，请检查管理员权限和服务版本。"
         : errorText(cause));
     } finally {
       setPending(undefined);
@@ -84,7 +84,7 @@ export function WorkerComponent({
     <Dialog
       open={open}
       title="CPA Worker 运行组件"
-      description="仅本机运维可用。所有托管实例共享此组件，外部 CPA 不受影响。"
+      description="所有托管实例共享此组件，外部 CPA 不受影响。"
       onOpenChange={(next) => { if (!maintaining) setOpen(next); }}
       preventClose={maintaining}
       hideClose={maintaining}

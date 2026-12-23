@@ -681,9 +681,6 @@ export default function SubscriptionsPage() {
                         </div>
 
                         {worker?.error ? <Banner tone="critical" title="托管进程异常">{worker.error}</Banner> : null}
-                        {worker?.state === "disabled" ? (
-                          <Banner tone="info">本机托管控制当前已禁用，请在开启本机运维后从本机直连控制。</Banner>
-                        ) : null}
                         {inst.error ? <Banner tone="critical" title="读取实例失败">{inst.error}</Banner> : null}
 
                         {/* 托管 4 步上线检查清单（全部就绪后自动隐藏） */}
