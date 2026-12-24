@@ -226,7 +226,10 @@ func (m *Manager) apply(ctx context.Context, action string, local componentManif
 		if candidate.SDKVersion != "" && current.SDKVersion != "" && CompareSDK(candidate.SDKVersion, current.SDKVersion) <= 0 {
 			return ErrReleaseConflict
 		}
-		staged, err = stageComponent(ctx, transport, m.binary, candidate)
+		if err := m.preflightDownload(m.binary); err != nil {
+			return err
+		}
+		staged, err = m.stageInstallDownload(ctx, transport, candidate)
 		if err != nil {
 			return err
 		}

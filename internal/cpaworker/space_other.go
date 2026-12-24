@@ -16,3 +16,8 @@ func preflightDisk(dir string) error {
 	}
 	return nil
 }
+
+func preflightSpace(dir string, minFreeBytes uint64) error {
+	_ = minFreeBytes
+	return preflightDisk(dir)
+}

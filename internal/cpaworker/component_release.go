@@ -6,6 +6,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"hash"
 	"io"
 	"net/http"
 	"os"
@@ -19,6 +21,81 @@ import (
 )
 
 const maxWorkerBytes = 256 << 20
+
+// defaultStageBackoff 仅用于纯下载阶段的瞬断重试（尚未触碰本地二进制、备份或事务日志）。
+var defaultStageBackoff = []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}
+
+var errRedirectPolicy = errors.New("Worker 下载地址重定向不符合官方安全规则")
+
+// stageError 的 Error() 只返回已脱敏的说明，原始 cause 仅供 errors.Is/As 判断超时、权限等类型。
+type stageError struct {
+	msg   string
+	cause error
+	retry bool
+}
+
+func (e *stageError) Error() string       { return e.msg }
+func (e *stageError) SafeMessage() string { return e.msg }
+func (e *stageError) Unwrap() error       { return e.cause }
+
+// IsDownloadTransient 判断错误是否属于尚未产生本地切换副作用的可重试下载失败。
+func IsDownloadTransient(err error) bool {
+	var se *stageError
+	return errors.As(err, &se) && se.retry
+}
+
+func (m *Manager) preflightDownload(binary string) error {
+	dir := filepath.Dir(binary)
+	var err error
+	if m.preflight != nil {
+		err = m.preflight(dir)
+	} else {
+		err = preflightSpace(dir, minDownloadFreeBytes(binary))
+	}
+	if err != nil {
+		return fmt.Errorf("%w：%s", ErrUpdateDeferred, updatecheck.SafeErrorText(err, 160))
+	}
+	return nil
+}
+
+func minDownloadFreeBytes(binary string) uint64 {
+	size := int64(64 << 20)
+	if st, err := os.Stat(binary); err == nil && st.Size() > 0 {
+		size = st.Size()
+	}
+	need := uint64(size) * 4
+	if need < 128<<20 {
+		need = 128 << 20
+	}
+	return need
+}
+
+func (m *Manager) stageInstallDownload(ctx context.Context, transport http.RoundTripper, candidate componentVersion) (string, error) {
+	backoffs := m.stageBackoff
+	if backoffs == nil {
+		backoffs = defaultStageBackoff
+	}
+	for attempt := 0; ; attempt++ {
+		staged, err := stageComponent(ctx, transport, m.binary, candidate)
+		if err == nil {
+			return staged, nil
+		}
+		if attempt >= len(backoffs) || !IsDownloadTransient(err) || ctx.Err() != nil {
+			return "", err
+		}
+		wait := backoffs[attempt]
+		if wait <= 0 {
+			continue
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return "", ctx.Err()
+		case <-timer.C:
+		}
+	}
+}
 
 var stableVersion = regexp.MustCompile(`^[1-9][0-9]{0,8}\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
 var sha256Text = regexp.MustCompile(`^[a-f0-9]{64}$`)
@@ -122,13 +199,13 @@ func (c Candidate) validRelease() bool {
 // 不信任响应体附带的下载 URL，也不使用镜像。元数据不允许重定向；资产只允许转到 GitHub 的 HTTPS 分发域。
 func componentRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) == 0 || len(via) > 3 || via[0].URL.Host != "github.com" || req.URL.Scheme != "https" || req.URL.User != nil {
-		return errors.New("拒绝组件重定向")
+		return fmt.Errorf("拒绝组件重定向: %w", errRedirectPolicy)
 	}
 	switch req.URL.Host {
 	case "release-assets.githubusercontent.com", "objects.githubusercontent.com":
 		return nil
 	}
-	return errors.New("拒绝非官方组件地址")
+	return fmt.Errorf("拒绝非官方组件地址: %w", errRedirectPolicy)
 }
 
 // FetchComponent 只接受固定仓库的 latest API 以及稳定版发布资产。调用方负责限制读取大小并关闭响应体。
@@ -157,11 +234,17 @@ func FetchComponent(ctx context.Context, transport http.RoundTripper, address st
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, errors.New("无法访问官方 Worker 发布服务")
+		retry := !errors.Is(err, errRedirectPolicy) && !errors.Is(err, context.Canceled)
+		return nil, &stageError{
+			msg:   "无法访问官方 Worker 发布服务：" + updatecheck.SafeErrorText(err, 180),
+			cause: err, retry: retry,
+		}
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
-		return nil, errors.New("官方 Worker 发布服务返回错误：" + http.StatusText(resp.StatusCode))
+		msg := fmt.Sprintf("官方 Worker 发布服务返回错误：HTTP %d（%s）", resp.StatusCode, http.StatusText(resp.StatusCode))
+		retry := resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= 500
+		return nil, &stageError{msg: msg, cause: errors.New(msg), retry: retry}
 	}
 	return resp.Body, nil
 }
@@ -193,7 +276,31 @@ func componentDigest(reader io.Reader) (string, error) {
 }
 
 // 下载文件始终不可执行，只有校验通过才赋予可执行权限。与目标同目录以便最终一次重命名切换。
-func stageComponent(ctx context.Context, transport http.RoundTripper, binary string, v componentVersion) (string, error) {
+type fileWriteError struct{ err error }
+
+func (e *fileWriteError) Error() string { return e.err.Error() }
+func (e *fileWriteError) Unwrap() error { return e.err }
+
+type stageFileWriter struct {
+	f *os.File
+	h hash.Hash
+}
+
+func (w *stageFileWriter) Write(p []byte) (int, error) {
+	n, err := w.f.Write(p)
+	if n > 0 {
+		_, _ = w.h.Write(p[:n])
+	}
+	if err != nil {
+		return n, &fileWriteError{err: err}
+	}
+	if n < len(p) {
+		return n, &fileWriteError{err: io.ErrShortWrite}
+	}
+	return n, nil
+}
+
+func stageComponent(ctx context.Context, transport http.RoundTripper, binary string, v componentVersion) (_ string, err error) {
 	if !v.validRelease() || !safeDir(filepath.Dir(binary)) || filepath.Clean(binary) != binary {
 		return "", ErrReleaseConflict
 	}
@@ -205,33 +312,56 @@ func stageComponent(ctx context.Context, transport http.RoundTripper, binary str
 	defer body.Close()
 	f, err := os.CreateTemp(filepath.Dir(binary), ".amkr-cpa-worker-*")
 	if err != nil {
-		return "", errors.New("无法写入 Worker 安装目录")
+		return "", &stageError{msg: "无法写入 Worker 安装目录（权限、只读或磁盘已满）：" + updatecheck.SafeErrorText(err, 150), cause: err}
 	}
-	digest, err := componentDigest(io.TeeReader(body, f))
-	if err == nil && digest != v.Digest {
+	closed := false
+	defer func() {
+		if !closed {
+			_ = f.Close()
+		}
+		if err != nil {
+			_ = os.Remove(f.Name())
+		}
+	}()
+	h := sha256.New()
+	n, copyErr := io.Copy(&stageFileWriter{f: f, h: h}, io.LimitReader(body, maxWorkerBytes+1))
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return "", ctxErr
+	}
+	if copyErr != nil {
+		var fw *fileWriteError
+		if errors.As(copyErr, &fw) {
+			return "", &stageError{msg: "Worker 临时文件写入失败（磁盘空间或权限不足）：" + updatecheck.SafeErrorText(fw.err, 140), cause: copyErr}
+		}
+		return "", &stageError{msg: "Worker 内容为空、超限或读写失败（下载流中断）：" + updatecheck.SafeErrorText(copyErr, 140), cause: copyErr, retry: true}
+	}
+	if n == 0 {
+		return "", &stageError{msg: "Worker 内容为空、超限或读写失败（响应体为空）", cause: io.EOF, retry: true}
+	}
+	if n > maxWorkerBytes {
+		return "", errors.New("Worker 内容超出大小上限")
+	}
+	digest := hex.EncodeToString(h.Sum(nil))
+	if digest != v.Digest {
 		err = ErrReleaseConflict
+		return "", err
+	}
+	if syncErr := f.Sync(); syncErr != nil {
+		return "", &stageError{msg: "同步保存 Worker 临时文件失败：" + updatecheck.SafeErrorText(syncErr, 140), cause: syncErr}
+	}
+	closeErr := f.Close()
+	closed = true
+	if closeErr != nil {
+		return "", &stageError{msg: "关闭 Worker 临时文件失败：" + updatecheck.SafeErrorText(closeErr, 140), cause: closeErr}
+	}
+	if _, err = StagedCandidate(f.Name(), v); err != nil {
+		return "", err
 	}
 	if ctx.Err() != nil {
-		err = ctx.Err()
+		return "", ctx.Err()
 	}
-	if err == nil && f.Sync() != nil {
-		err = errors.New("无法保存 Worker 文件")
-	}
-	if closeErr := f.Close(); err == nil && closeErr != nil {
-		err = errors.New("Worker 文件写入失败")
-	}
-	if err == nil {
-		_, err = StagedCandidate(f.Name(), v)
-	}
-	if err == nil && ctx.Err() != nil {
-		err = ctx.Err()
-	}
-	if err == nil && os.Chmod(f.Name(), 0755) != nil {
-		err = errors.New("无法设置 Worker 执行权限")
-	}
-	if err != nil {
-		os.Remove(f.Name())
-		return "", err
+	if chmodErr := os.Chmod(f.Name(), 0755); chmodErr != nil {
+		return "", &stageError{msg: "无法设置 Worker 执行权限：" + updatecheck.SafeErrorText(chmodErr, 140), cause: chmodErr}
 	}
 	return f.Name(), nil
 }

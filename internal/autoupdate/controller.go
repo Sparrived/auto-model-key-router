@@ -447,6 +447,9 @@ func (c *Controller) execute(x *channel, action string) {
 		}
 		v, latest, e := h.Check(ctx, local)
 		if e != nil {
+			if c.logger != nil {
+				c.logger.Log(context.Background(), slog.LevelWarn, "更新检查未完成详情", "channel", filepath.Base(x.path), "error", updatecheck.SafeErrorText(e, 240))
+			}
 			var public PublicError
 			if errors.As(e, &public) {
 				fail(string(public))

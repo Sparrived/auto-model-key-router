@@ -57,6 +57,7 @@ type Manager struct {
 	recoveryRequired bool
 	requestGate      func() (func(), bool)
 	stablePeriod     time.Duration
+	stageBackoff     []time.Duration
 	preflight        func(string) error
 	commitCheck      func() error // 隔离测试注入切换后清单落盘故障。
 	cacheMu          sync.Mutex
@@ -67,7 +68,8 @@ type Manager struct {
 }
 
 func New(binary, root string) *Manager {
-	return &Manager{binary: binary, root: root, instances: make(map[string]*instance), stablePeriod: 3 * time.Second}
+	return &Manager{binary: binary, root: root, instances: make(map[string]*instance), stablePeriod: 3 * time.Second,
+		stageBackoff: []time.Duration{200 * time.Millisecond, 500 * time.Millisecond}}
 }
 
 var idPattern = regexp.MustCompile(`^[a-z0-9-]{1,64}$`)

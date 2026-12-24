@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -11,6 +12,7 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/autoupdate"
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/cpaworker"
+	"github.com/Sparrived/auto-model-key-router/internal/updatecheck"
 )
 
 type artifact = autoupdate.Candidate
@@ -136,12 +138,38 @@ func (a *App) installWorker(ctx context.Context, action string, v artifact) outc
 		return outcome{Phase: "deferred", Reason: cpaworker.ErrQuarantined.Error()}
 	case errors.Is(err, cpaworker.ErrRecoveryRequired):
 		return outcome{Phase: "rollback_failed", Reason: cpaworker.ErrRecoveryRequired.Error(), Isolate: true}
+	case cpaworker.IsDownloadTransient(err) && ctx.Err() == nil:
+		// 多次纯下载瞬断重试仍失败：尚未触碰本地文件，安全延后到常规周期，不打红色故障与 2 倍退避惩罚。
+		detail := updateErrorDetail(err)
+		a.logWorkerUpdate(ctx, slog.LevelWarn, "Worker 下载多次未完成，延后自动重试", detail)
+		return outcome{Phase: "deferred", Reason: "Worker 下载多次未完成，已延后到下一周期自动重试：" + detail}
 	case errors.Is(err, cpaworker.ErrUpdateDeferred), errors.Is(err, cpaworker.ErrComponentBusy), errors.Is(err, autoupdate.ErrBusy), errors.Is(err, context.DeadlineExceeded):
-		return outcome{Phase: "deferred", Reason: "等待在途请求结束或检查实例、配置及磁盘状态"}
+		reason := "等待在途请求结束或检查实例、配置及磁盘状态"
+		if detail := updateErrorDetail(err); detail != "" && detail != cpaworker.ErrUpdateDeferred.Error() && detail != context.DeadlineExceeded.Error() && detail != cpaworker.ErrComponentBusy.Error() {
+			reason += "（" + detail + "）"
+		}
+		a.logWorkerUpdate(ctx, slog.LevelInfo, "Worker 更新已延后", reason)
+		return outcome{Phase: "deferred", Reason: reason}
 	case errors.Is(err, cpaworker.ErrReleaseConflict):
 		return outcome{Phase: "failed", Reason: "版本或二进制摘要冲突，已拒绝切换", Isolate: true}
 	default:
-		return outcome{Phase: "failed", Reason: "Worker 下载或维护预检失败，请检查磁盘、权限、网络及校验信息"}
+		detail := updateErrorDetail(err)
+		a.logWorkerUpdate(ctx, slog.LevelWarn, "Worker 安装未执行", detail)
+		return outcome{Phase: "failed", Reason: "Worker 安装失败：" + detail}
+	}
+}
+
+func updateErrorDetail(err error) string {
+	var sm interface{ SafeMessage() string }
+	if errors.As(err, &sm) && sm != nil {
+		return updatecheck.SafeErrorText(errors.New(sm.SafeMessage()), 240)
+	}
+	return updatecheck.SafeErrorText(err, 240)
+}
+
+func (a *App) logWorkerUpdate(ctx context.Context, level slog.Level, msg, detail string) {
+	if a.options.Logger != nil {
+		a.options.Logger.Log(ctx, level, msg, "stage", "worker_update", "error", detail)
 	}
 }
 

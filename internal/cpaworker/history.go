@@ -20,6 +20,9 @@ type componentManifest struct {
 }
 
 var errFile = errors.New("Worker 文件路径、权限或摘要无效")
+
+// ErrFileInvalid 暴露本地文件/目录/事务状态写入类错误的分类，供上层日志与面板给出准确提示。
+var ErrFileInvalid = errFile
 var ErrQuarantined = errors.New("该 Worker 已隔离，请先检查故障并手动解除隔离")
 
 func validRecord(v Candidate) bool {
