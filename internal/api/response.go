@@ -120,13 +120,17 @@ func modelResponse(model config.ModelConfig) *canonical.Value {
 // allow_visitor 已随访客模式删除：上游 key 不再带「是否允许访客」的开关，受限凭据的
 // 授权改成访问密钥自己的 providers/models 清单（见 config.AccessKeyConfig）。
 func keyResponse(key config.KeyConfig) *canonical.Value {
-	return objectOf(
+	out := objectOf(
 		canonical.ObjectPair{Key: "name", Value: canonical.NewString(key.Name)},
 		canonical.ObjectPair{Key: "base_url", Value: canonical.NewString(key.BaseURL)},
 		canonical.ObjectPair{Key: "enabled", Value: canonical.NewBool(key.Enabled)},
 		canonical.ObjectPair{Key: "max_concurrency", Value: maxConcurrencyField(key.MaxConcurrency)},
 		canonical.ObjectPair{Key: "api_key_fingerprint", Value: canonical.NewString(formatting.KeyFingerprint(key.APIKey))},
 	)
+	if key.MediaAdapter != nil {
+		out.SetKey("media_adapter", key.MediaAdapter.ToCanonical())
+	}
+	return out
 }
 
 // providerResponse 对应 management_api.py:1477 的 _provider_response。
@@ -165,13 +169,17 @@ func providerResponse(provider config.ProviderConfig, routeOrder []string) *cano
 		}
 		routes.SetKey(mode, canonical.NewString(provider.Routes[mode]))
 	}
-	return objectOf(
+	out := objectOf(
 		canonical.ObjectPair{Key: "id", Value: canonical.NewString(provider.ID)},
 		canonical.ObjectPair{Key: "base_url", Value: canonical.NewString(provider.BaseURL)},
 		canonical.ObjectPair{Key: "max_concurrency", Value: maxConcurrencyField(provider.MaxConcurrency)},
 		canonical.ObjectPair{Key: "keys", Value: keys},
 		canonical.ObjectPair{Key: "routes", Value: routes},
 	)
+	if provider.MediaAdapter != nil {
+		out.SetKey("media_adapter", provider.MediaAdapter.ToCanonical())
+	}
+	return out
 }
 
 // maxConcurrencyField 把并发上限渲染成 int 或 null。
@@ -270,13 +278,17 @@ func rawProviderResponse(name string, provider *canonical.Value) *canonical.Valu
 			routes.SetKey(mode, child)
 		}
 	}
-	return objectOf(
+	out := objectOf(
 		canonical.ObjectPair{Key: "id", Value: canonical.NewString(name)},
 		canonical.ObjectPair{Key: "base_url", Value: baseURL},
 		canonical.ObjectPair{Key: "max_concurrency", Value: rawMaxConcurrency(provider)},
 		canonical.ObjectPair{Key: "keys", Value: keys},
 		canonical.ObjectPair{Key: "routes", Value: routes},
 	)
+	if rawMA, present := provider.LookupOK("media_adapter"); present && rawMA != nil && rawMA.IsObject() {
+		out.SetKey("media_adapter", rawMA.Clone())
+	}
+	return out
 }
 
 // settingsResponse 对应 management_api.py:1288 的 _settings_response。

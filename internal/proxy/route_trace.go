@@ -163,7 +163,7 @@ func (h *Handler) beginRouteTrace(r *http.Request, authHeaders http.Header, cfg 
 
 func traceProtocolName(format string) *string {
 	switch format {
-	case "gemini/generateContent", "gemini/streamGenerateContent", "chat/completions", "messages", "responses", "messages/count_tokens", "embeddings", "images/generations", "images/edits", "audio/speech", "audio/transcriptions", "audio/translations", "videos", "rerank", "search":
+	case "gemini/generateContent", "gemini/streamGenerateContent", "chat/completions", "messages", "responses", "messages/count_tokens", "embeddings", "images/generations", "images/edits", "audio/speech", "audio/transcriptions", "audio/translations", "videos", "videos/generations", "rerank", "search":
 		return tracePtr(format)
 	}
 	return nil
@@ -379,6 +379,14 @@ func (w *routeTraceWriter) beginSend(c *RequestContext, key config.KeyConfig, na
 	w.collector.Add(w.attemptEvent(c))
 }
 
+// beginMediaSend 记录一次媒体协议转换后的实际上游发送（协议固定为 chat_completions）。
+func (w *routeTraceWriter) beginMediaSend(c *RequestContext, key config.KeyConfig, adapterName, upstreamPath string) {
+	w.attemptNo++
+	w.lastSend = &routetrace.Final{Target: traceKeyTarget(w, c, key)}
+	w.upstreamProtocol = adapterName
+	w.collector.Add(w.attemptEvent(c))
+}
+
 func (w *routeTraceWriter) attemptEvent(c *RequestContext) routetrace.Event {
 	return routetrace.Event{Kind: "attempt", Stage: tracePtr(traceStage(c)), AttemptNo: tracePtr(w.attemptNo), Sent: tracePtr(true),
 		Protocol: tracePtr(w.upstreamProtocol), Target: w.lastSend.Target, UpstreamStatus: w.lastSend.UpstreamStatus}
@@ -399,6 +407,17 @@ func (w *routeTraceWriter) recordAttempt(c *RequestContext, r MetricRecord) {
 		reason = "client_canceled"
 	case r.StatusCode == nil:
 		result, reason = "transport_error", "transport_error"
+	case r.MediaAdapter != "" && r.ErrorStage != "":
+		switch r.ErrorStage {
+		case "canceled":
+			reason = "client_canceled"
+		case "media_parse", "response_format":
+			reason = "media_parse_failed"
+		case "media_download":
+			reason = "media_download_failed"
+		default:
+			reason = "upstream_error"
+		}
 	case IsRetryableStatus(*r.StatusCode):
 		reason = "retryable_http"
 	case r.Failed && w.streamEnd != "":
@@ -406,7 +425,9 @@ func (w *routeTraceWriter) recordAttempt(c *RequestContext, r MetricRecord) {
 	case r.Failed:
 		reason = "upstream_error"
 	}
-	if r.StatusCode != nil {
+	if r.UpstreamStatus != nil {
+		w.lastSend.UpstreamStatus = tracePtr(*r.UpstreamStatus)
+	} else if r.StatusCode != nil {
 		w.lastSend.UpstreamStatus = tracePtr(*r.StatusCode)
 	}
 	event := w.attemptEvent(c)

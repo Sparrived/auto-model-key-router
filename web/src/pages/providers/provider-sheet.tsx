@@ -4,8 +4,10 @@ import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
 import { PROVIDER_PRESETS, BrandIcon } from "@/lib/brand-icons";
 import { errorText } from "@/lib/format";
-import type { Provider } from "@/lib/types";
+import { buildProviderMediaPatch } from "@/lib/media-adapter";
+import type { MediaAdapterConfig, Provider } from "@/lib/types";
 import { Banner } from "@/components/ui/Banner";
+import { MediaAdapterFields } from "@/components/MediaAdapterFields";
 import { Button } from "@/components/ui/Button";
 import { Dialog } from "@/components/ui/Dialog";
 import { Field } from "@/components/ui/Field";
@@ -138,6 +140,9 @@ export function ProviderEditSheet({ provider, revision, onClose, onSaved, onRefr
   const [name, setName] = useState(provider.id);
   const [baseUrl, setBaseUrl] = useState(provider.base_url);
   const [concurrency, setConcurrency] = useState(concurrencyText(provider.max_concurrency));
+  const [mediaDraft, setMediaDraft] = useState<MediaAdapterConfig | null>(() =>
+    provider.media_adapter ? { ...provider.media_adapter } : null,
+  );
   const [routes, setRoutes] = useState<Record<string, string>>(() => {
     const initial: Record<string, string> = {};
     for (const mode of ROUTE_MODES) initial[mode.id] = provider.routes?.[mode.id] || "";
@@ -150,8 +155,9 @@ export function ProviderEditSheet({ provider, revision, onClose, onSaved, onRefr
   const dirty = useMemo(() => {
     if (name !== provider.id || baseUrl !== provider.base_url) return true;
     if (concurrency !== concurrencyText(provider.max_concurrency)) return true;
+    if (buildProviderMediaPatch(provider.media_adapter, mediaDraft) !== undefined) return true;
     return ROUTE_MODES.some((mode) => (routes[mode.id] || "") !== (provider.routes?.[mode.id] || ""));
-  }, [baseUrl, concurrency, name, provider, routes]);
+  }, [baseUrl, concurrency, mediaDraft, name, provider, routes]);
 
   const save = async () => {
     const nextName = name.trim();
@@ -176,6 +182,7 @@ export function ProviderEditSheet({ provider, revision, onClose, onSaved, onRefr
       if (value) nextRoutes[mode.id] = value;
       else if (original) nextRoutes[mode.id] = null;
     }
+    const mediaPatch = buildProviderMediaPatch(provider.media_adapter, mediaDraft);
     setSaving(true);
     setError(null);
     setConflict(false);
@@ -187,6 +194,7 @@ export function ProviderEditSheet({ provider, revision, onClose, onSaved, onRefr
         nextUrl,
         routesChanged ? (nextRoutes as Record<string, string>) : provider.routes || {},
         maxConcurrency,
+        mediaPatch,
       );
       await onRefresh();
       toast("配置已更新。");
@@ -265,6 +273,8 @@ export function ProviderEditSheet({ provider, revision, onClose, onSaved, onRefr
             ))}
           </div>
         </details>
+
+        <MediaAdapterFields scope="provider" value={mediaDraft} onChange={setMediaDraft} />
 
         {error ? <Banner tone="critical">{error}</Banner> : null}
       </div>

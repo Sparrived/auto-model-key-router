@@ -242,6 +242,33 @@ CREATE TRIGGER IF NOT EXISTS delete_request_empty_output AFTER DELETE ON request
     DELETE FROM request_empty_output WHERE request_id = OLD.id;
 END;`
 
+// request_media 记录媒体协议适配链路的只读观测事实（不改变 request_metrics 主表列序与对外接口形状）。
+// 只在发生媒体适配或媒体上游转换时写入；downstream_path 为原始入站路径（不含 query），
+// upstream_path 为实际上游路径（不含 query 与签名参数），credential_name 为非敏感凭据名。
+const createRequestMediaSQL = `
+CREATE TABLE IF NOT EXISTS request_media (
+    request_id INTEGER PRIMARY KEY,
+    downstream_path TEXT NOT NULL,
+    upstream_path TEXT,
+    upstream_status INTEGER,
+    adapter TEXT,
+    profile TEXT,
+    adapted INTEGER NOT NULL DEFAULT 0,
+    error_stage TEXT,
+    media_download_ms INTEGER NOT NULL DEFAULT 0,
+    task_id TEXT,
+    credential_name TEXT
+);
+CREATE TRIGGER IF NOT EXISTS delete_request_media AFTER DELETE ON request_metrics BEGIN
+    DELETE FROM request_media WHERE request_id = OLD.id;
+END;`
+
+const insertRequestMediaSQL = `
+INSERT OR REPLACE INTO request_media (
+    request_id, downstream_path, upstream_path, upstream_status, adapter, profile,
+    adapted, error_stage, media_download_ms, task_id, credential_name
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+
 // createIndexStatements 对应 metrics.py:929-947 的 7 条索引。
 //
 // requested_model_id / caller / provider / upstream_model 四类维度是后加的，

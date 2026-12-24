@@ -57,6 +57,11 @@ type Event struct {
 	DurationMS     *int64  `json:"duration_ms"`
 	HTTPStatus     *int    `json:"http_status,omitempty"`
 	StreamEnd      *string `json:"stream_end,omitempty"`
+	// 媒体协议适配观测字段（只含白名单标签与无 query 的路径，不含请求/响应正文）。
+	Adapter        *string `json:"adapter,omitempty"`
+	UpstreamPath   *string `json:"upstream_path,omitempty"`
+	DownstreamPath *string `json:"downstream_path,omitempty"`
+	ErrorStage     *string `json:"error_stage,omitempty"`
 }
 
 type Final struct {
@@ -215,12 +220,12 @@ func copyTarget(t *Target) *Target {
 }
 
 func (e Event) safe() (Event, bool) {
-	kind := enum(&e.Kind, "resolve", "candidate", "selection", "probe", "attempt", "fallback", "finish")
+	kind := enum(&e.Kind, "resolve", "candidate", "selection", "probe", "attempt", "fallback", "finish", "media")
 	if kind == nil {
 		return Event{}, false
 	}
 	safe := Event{Kind: *kind, Target: copyTarget(e.Target)}
-	safe.Stage = enum(e.Stage, "request", "primary", "fallback", "cooldown_soft_fallback", "specified", "only_first", "prepare", "primary/preflight", "fallback/preflight", "primary/specified", "fallback/specified", "primary/regular", "fallback/regular", "primary/cooldown_soft_fallback", "fallback/cooldown_soft_fallback")
+	safe.Stage = enum(e.Stage, "request", "primary", "fallback", "cooldown_soft_fallback", "specified", "only_first", "prepare", "primary/preflight", "fallback/preflight", "primary/specified", "fallback/specified", "primary/regular", "fallback/regular", "primary/cooldown_soft_fallback", "fallback/cooldown_soft_fallback", "media_adapter", "media_parse", "media_download", "media_response", "task_queue", "task_execute")
 	switch safe.Kind {
 	case "resolve":
 		safe.Reason = enum(e.Reason, "direct", "alias", "task", "unified", "not_found", "model_not_allowed", "missing_model", "malformed_input", "local_rejection")
@@ -245,6 +250,22 @@ func (e Event) safe() (Event, bool) {
 		if e.DurationMS != nil && *e.DurationMS >= 0 {
 			safe.DurationMS = copyPtr(e.DurationMS)
 		}
+		safe.Adapter = enum(e.Adapter, "chat_completions")
+		safe.UpstreamPath = safeTracePath(e.UpstreamPath, true)
+		safe.DownstreamPath = enum(e.DownstreamPath, "images/generations", "images/edits", "videos", "videos/generations")
+		safe.ErrorStage = errorStageEnum(e.ErrorStage)
+	case "media":
+		safe.Reason = enum(e.Reason, "convert_request", "upstream_sent", "upstream_error", "parse_result", "render_response", "download_media", "submit_task", "wait_task", "task_finished")
+		safe.Protocol = protocol(e.Protocol)
+		safe.Result = enum(e.Result, "converted", "response", "parsed", "completed", "failed", "rejected", "not_sent")
+		safe.Adapter = enum(e.Adapter, "chat_completions")
+		safe.UpstreamPath = safeTracePath(e.UpstreamPath, true)
+		safe.DownstreamPath = enum(e.DownstreamPath, "images/generations", "images/edits", "videos", "videos/generations")
+		safe.ErrorStage = errorStageEnum(e.ErrorStage)
+		safe.UpstreamStatus = status(e.UpstreamStatus)
+		if e.DurationMS != nil && *e.DurationMS >= 0 {
+			safe.DurationMS = copyPtr(e.DurationMS)
+		}
 	case "fallback":
 		safe.Result = enum(e.Result, "native_to_compatible", "model_fallback")
 		safe.Reason = enum(e.Reason, "native_to_compatible", "model_fallback")
@@ -263,9 +284,29 @@ func (e Event) safe() (Event, bool) {
 var streamEnds = []string{"complete", "upstream_error", "incomplete", "client_canceled", "not_stream"}
 
 func protocol(value *string) *string {
-	return enum(value, "native", "compatible", "openai", "anthropic", "claude", "gemini", "chat/completions", "responses", "messages", "image", "images/generations", "images/edits", "embeddings", "speech", "audio/speech", "transcriptions", "audio/transcriptions", "video", "videos", "rerank", "search", "tavily", "chat_completions", "gemini/generateContent", "gemini/streamGenerateContent")
+	return enum(value, "native", "compatible", "openai", "anthropic", "claude", "gemini", "chat/completions", "responses", "messages", "image", "images/generations", "images/edits", "embeddings", "speech", "audio/speech", "transcriptions", "audio/transcriptions", "video", "videos", "videos/generations", "rerank", "search", "tavily", "chat_completions", "gemini/generateContent", "gemini/streamGenerateContent")
+}
+
+func safeTracePath(value *string, leadingSlash bool) *string {
+	if value == nil || *value == "" || len(*value) > 200 {
+		return nil
+	}
+	s := *value
+	if leadingSlash {
+		if !strings.HasPrefix(s, "/") {
+			return nil
+		}
+	}
+	if strings.ContainsAny(s, "?#\r\n\x00") || strings.Contains(s, "..") {
+		return nil
+	}
+	return ptr(strings.Clone(s))
+}
+
+func errorStageEnum(value *string) *string {
+	return enum(value, "client_validation", "capability_check", "upstream", "upstream_auth", "upstream_rate_limit", "upstream_generation", "media_parse", "media_download", "response_format", "canceled", "task_timeout", "queue", "task", "interrupted", "config")
 }
 
 func attemptReason(value *string) *string {
-	return enum(value, "retryable_http", "transport_error", "first_byte_timeout", "client_canceled", "budget_exhausted", "unsupported", "not_sent", "upstream_error", "no_available_key", "retryable", "endpoint_not_supported", "request_build_failed", "connection_error", "sent", "response", "incomplete", "local_rejection")
+	return enum(value, "retryable_http", "transport_error", "first_byte_timeout", "client_canceled", "budget_exhausted", "unsupported", "not_sent", "upstream_error", "no_available_key", "retryable", "endpoint_not_supported", "request_build_failed", "connection_error", "sent", "response", "incomplete", "local_rejection", "media_parse_failed", "media_download_failed")
 }

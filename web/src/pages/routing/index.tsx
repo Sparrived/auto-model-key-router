@@ -7,6 +7,7 @@ import { errorText, shortRevision } from "@/lib/format";
 import { normalizeModelKinds } from "@/lib/model-kinds";
 import { PLAN_FAMILIES } from "@/lib/endpoint-plans";
 import { writeWithImpactConfirm, type Impact } from "@/lib/model-impact";
+import { routeHasMediaAdapter } from "@/lib/media-adapter";
 import { indexQuotaFreezes, useDeadlineRefresh, useNow } from "@/lib/quota-freeze";
 import { queryKeys } from "@/lib/query-keys";
 import type { RouteEntry, RoutesResponse, UnifiedModel } from "@/lib/types";
@@ -329,6 +330,7 @@ export default function RoutingPage() {
               {filteredRoutes.map((item) => {
                 const issues = issuesByRoute.get(item.id);
                 const hasEndpoints = routeHasEndpointPlans(item);
+                const hasMediaAdapter = routeHasMediaAdapter(item, providers);
                 return (
                   <ListPaneItem
                     key={item.id}
@@ -344,6 +346,7 @@ export default function RoutingPage() {
                         {issues?.disabledCount ? <Badge tone="warn">禁用 {issues.disabledCount}</Badge> : null}
                         {issues?.missingCount ? <Badge tone="warn">缺失 {issues.missingCount}</Badge> : null}
                         {hasEndpoints ? <Badge tone="neutral">端点</Badge> : null}
+                        {hasMediaAdapter ? <Badge tone="accent">媒体适配</Badge> : null}
                       </span>
                     </span>
                   </ListPaneItem>
@@ -413,6 +416,9 @@ export default function RoutingPage() {
                       {selectedModel?.reasoning_effort ? (
                         <Badge tone="neutral">推理强度 {selectedModel.reasoning_effort}</Badge>
                       ) : null}
+                      {routeHasMediaAdapter(selectedRoute, providers) ? (
+                        <Badge tone="accent">媒体适配</Badge>
+                      ) : null}
                     </span>
                   }
                   actions={
@@ -429,6 +435,12 @@ export default function RoutingPage() {
                     </div>
                   }
                 >
+                  {routeHasMediaAdapter(selectedRoute, providers) ? (
+                    <p className="px-3.5 pt-3 text-meta text-ink-3">
+                      此路由包含媒体协议转换目标（命中目标后转为上游 /v1/chat/completions，再解析回标准媒体响应）。
+                      能力来源为「适配器提供」；原生媒体端点返回 404 不影响已配置转换的对外能力。此处仅为配置读数，未发起收费生成测试。
+                    </p>
+                  ) : null}
                   <RouteGraph
                     route={selectedRoute}
                     models={models}

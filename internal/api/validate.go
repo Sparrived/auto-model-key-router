@@ -383,6 +383,7 @@ var specProviderCreate = newModelSpec("ProviderCreate",
 	req("id", kindStr).minLenOf(1),
 	req("base_url", kindStr).minLenOf(1),
 	nul("max_concurrency", kindInt),
+	nul("media_adapter", kindAnyDict),
 )
 
 // specProviderUpdate 对应 ProviderUpdate。
@@ -392,6 +393,7 @@ var specProviderUpdate = newModelSpec("ProviderUpdate",
 	nul("base_url", kindStr).minLenOf(1),
 	nul("routes", kindStrOrNullMap),
 	nul("max_concurrency", kindInt),
+	nul("media_adapter", kindAnyDict),
 )
 
 // specProviderKeyCreate 对应 ProviderKeyCreate。
@@ -901,6 +903,27 @@ func validateTargetList(field *fieldSpec, value *canonical.Value, loc []any) (*c
 		converted := canonical.NewObject()
 		for _, key := range item.Obj.Keys() {
 			child, _ := item.Obj.Get(key)
+			if key == "media_adapter" {
+				switch {
+				case child == nil || child.IsNull():
+					converted.SetKey(key, canonical.NewNull())
+				case child.IsObject():
+					converted.SetKey(key, child)
+				default:
+					errs = append(errs, validationError{
+						typ:   "dict_type",
+						loc:   append(append([]any{}, itemLoc...), key),
+						msg:   "Input should be a valid dictionary or null",
+						input: child,
+					})
+				}
+				continue
+			}
+			if key == "enabled" && (child == nil || child.IsBool() || child.IsNull()) {
+				// target.enabled 在 config.parseModels 中就是布尔值；允许随 targets 原样往返而不丢字段。
+				converted.SetKey(key, child)
+				continue
+			}
 			if !child.IsString() {
 				errs = append(errs, validationError{
 					typ:   "string_type",

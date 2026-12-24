@@ -146,7 +146,7 @@ def go_get_spec(module: str, version: str) -> str:
 
 
 def update_branch(version: str) -> str:
-    """固定版本分支名（不 force 推送，重跑命中同一分支即去重）。"""
+    """固定版本分支名（推送仅 fast-forward 不 force；已关闭或草稿 PR 仍去重跳过）。"""
     if not is_strict_stable(version):
         raise SemverError(f"非法版本：{version!r}")
     return f"cpa-update/v{parse_semver(version)}"

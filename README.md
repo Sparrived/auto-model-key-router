@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go" alt="Go Version" />
-  <img src="https://img.shields.io/badge/Release-v8.2.1-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Release-v8.2.2-blue?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20|%20macOS%20|%20Linux-lightgrey?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Docker-GHCR%20Ready-2496ED?style=flat-square&logo=docker" alt="Docker" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" />
@@ -64,6 +64,7 @@
   - Claude Code 兼容：Anthropic 原生 `/v1/messages` 接口直通与格式映射。
   - OpenAI Codex 兼容：`/v1/responses` 接口原生转发。
   - 全链路 WebSocket 原生升级代理。
+- 🎨 **可配置媒体协议适配 (Media Adapter)**：让只支持 `/v1/chat/completions` 的图片/视频上游（如 Flow2API）直接承接标准 OpenAI `/v1/images/generations`、`/v1/images/edits` 与兼容视频接口。按供应商默认与模型目标逐字段覆盖，支持恢复原生透传；内置通用与 Flow2API 参数/响应预设、SSRF 安全媒体下载、持久化异步视频任务与单请求链路追踪。默认完全原生透传，详见[媒体协议转换指南](<docs/MEDIA_ADAPTER.md>)。
 - 📊 **多维监控与成本可视化**：
   - 实时监控 RPM、TPM、成功率、P95/平均延迟、流式首字耗时（TTFT）。
   - 全链路请求桑基流向图（工作空间 → 请求模型 → 真实模型 → 供应商 → 上游 Key → 上游模型）。
@@ -131,7 +132,7 @@ curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/mas
 
 > 默认安装至 `/usr/local/bin`（若无 root 权限自动降级至 `~/.local/bin`）。支持通过环境变量指定版本与路径：
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 8.2.1
+> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 8.2.2
 > ```
 
 #### Windows (PowerShell)
@@ -436,8 +437,117 @@ AMKR 的核心配置文件为 JSON 格式（自动兼容迁移历史版本配置
 | `log_level` | string | 日志文件的级别：`debug` / `info` / `warning` / `error`（大小写不敏感，`warn` 等价 `warning`，默认 `info`）。默认级别会滤掉 WebUI 轮询（`/metrics`、`/ui/*`）这类 2xx / 3xx 访问日志，但仍会写入真实上游调用、额度冻结/解冻等状态变化、以及 4xx / 5xx 访问日志；改成 `debug` 可把被滤掉的访问日志一并写进 `log_file_path` |
 | `providers.<id>.max_concurrency` | int / null | 该供应商**所有 Key、所有模型**上同时在途的上游请求上限；缺省、`null` 或 `0` 表示不限制 |
 | `providers.<id>.keys.<key>.max_concurrency` | int / null | 该上游 Key 同时在途的请求上限，同一把 Key 被多个模型引用时共用一个计数；缺省、`null` 或 `0` 表示不限制。同时启用两级上限时，该供应商**启用中**的 Key 的上限之和不得大于供应商上限，否则配置校验失败 |
+| `providers.<id>.media_adapter` | object | 供应商级默认媒体协议适配（`image_generation` / `image_edit` / `video_generation` / `profile` 等）；未配置为原生透传 |
+| `models.<id>.targets[].media_adapter` | object | 路由目标级媒体协议覆盖，优先级高于供应商默认；显式 `"native"` 取消继承的转换 |
 
 </details>
+
+### 媒体协议转换（Chat Completions 适配图片 / 视频接口）
+
+当上游只提供 `/v1/chat/completions` 而不提供 `/v1/images/generations`、`/v1/images/edits` 或 `/v1/videos` 时（例如 Flow2API），无需额外部署转换服务，在 AMKR 内按目标启用 `chat_completions` 适配即可。客户端仍使用标准 OpenAI 媒体接口。
+
+- **配置优先级**：路由目标 `media_adapter` > 供应商 `media_adapter` > 系统默认 `native`。未配置字段表示继承；显式 `"native"` 表示禁用继承的转换；管理保存自动校验枚举与冲突、更新 `config_revision` 并热生效，保留其他字段，兼容配置导入导出与自动备份。
+- **绝不盲目重试**：协议由配置决定，绝不因为收到 404 临时换协议重试。已进入 `chat_completions` 适配的请求单次逻辑生成最多向选定上游提交一次，参数不支持（`mask`、超限 `n`、固定比例冲突等）在发上游前返回 400；解析或下载失败不会触发换 Key/换模型二次扣费，也不会误判为上游 Key 失效而冷却。
+
+#### 完整配置示例（Flow2API 图片 + 视频 + 原生混合路由）
+
+以下示例使用占位地址 `http://127.0.0.1:8001` 与占位密钥 `sk-upstream-placeholder`：
+
+```json
+{
+  "providers": {
+    "flow-local": {
+      "base_url": "http://127.0.0.1:8001",
+      "media_adapter": {
+        "image_generation": "chat_completions",
+        "image_edit": "chat_completions",
+        "video_generation": "chat_completions",
+        "profile": "flow",
+        "response_parser": "auto",
+        "video_task_mode": "default"
+      },
+      "keys": {
+        "main": { "api_key": "sk-upstream-placeholder", "enabled": true }
+      }
+    }
+  },
+  "models": {
+    "flow-banana-3": {
+      "targets": [
+        { "provider": "flow-local", "key": "main", "upstream_model": "nano-banana-3" }
+      ]
+    },
+    "flow-banana-2.1-portrait": {
+      "targets": [
+        { "provider": "flow-local", "key": "main", "upstream_model": "gemini-3.1-flash-image-portrait" }
+      ]
+    },
+    "flow-omni-1.2-flash": {
+      "targets": [
+        {
+          "provider": "flow-local",
+          "key": "main",
+          "upstream_model": "omni-1.2-flash",
+          "media_adapter": { "video_task_mode": "default" }
+        }
+      ]
+    }
+  }
+}
+```
+
+混合路由（同一模型不同目标分别走原生与 Chat 转换）示例：
+
+```json
+{
+  "models": {
+    "mixed-image": {
+      "routing_mode": "round_robin",
+      "targets": [
+        { "provider": "openai", "key": "primary", "upstream_model": "gpt-image-1", "media_adapter": { "image_generation": "native" } },
+        { "provider": "flow-local", "key": "main", "upstream_model": "nano-banana-3", "media_adapter": { "image_generation": "chat_completions", "profile": "flow" } }
+      ]
+    }
+  }
+}
+```
+
+#### 调用示例
+
+```bash
+# JSON 文生图
+curl -X POST http://127.0.0.1:8000/v1/images/generations \
+  -H "Authorization: Bearer your-local-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"flow-banana-3","prompt":"一只戴着橙色围巾的黑色小猫","n":1,"size":"1024x1024","response_format":"url"}'
+
+# multipart 图片编辑（支持多图、字段顺序任意）
+curl -X POST http://127.0.0.1:8000/v1/images/edits \
+  -H "Authorization: Bearer your-local-api-key" \
+  -F "image=@./input.png" \
+  -F "prompt=把橙色圆形修改为橘猫头像" \
+  -F "model=flow-banana-3"
+
+# 视频异步提交 -> 查询 -> 下载（也可加 ?wait=true 同步等待完成）
+curl -X POST http://127.0.0.1:8000/v1/videos \
+  -H "Authorization: Bearer your-local-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"flow-omni-1.2-flash","prompt":"一只黑色小猫坐在窗台上","seconds":4,"size":"1280x720"}'
+curl http://127.0.0.1:8000/v1/videos/<任务ID> -H "Authorization: Bearer your-local-api-key"
+curl http://127.0.0.1:8000/v1/videos/<任务ID>/content -H "Authorization: Bearer your-local-api-key" -o output.mp4
+```
+
+#### 关键限制与参数映射速览
+
+- `size` 只映射宽高比（如 `1024x1024 -> 1:1`、`1536x1024 -> 3:2`、`1024x1536 -> 2:3`），不承诺精确像素；固定宽高比模型与请求 `size` 冲突返回 400 `size_conflict`。
+- 绝不自动把 `quality` 升级成高清放大积分档位：Flow 预设只放行 `auto`/`standard`/`low`，拒绝会被上游转成 2K/4K 放大的 `medium`/`high`/`hd`。
+- 通用预设默认 `n=1`（不支持 `n>1` 时明确 400，不静默少给也不拆成多次请求）；Flow 预设支持 `n=1..4`。
+- `mask`、`background: "transparent"`、`output_format: "webp"`、视频 `negative_prompt` 与显式 `enable_audio` 均明确拒绝（400），不静默丢弃语义。参考图按真实魔数识别 PNG/JPEG/WebP（及 GIF），限制单张/总量/张数。
+- 响应解析支持 Markdown 图片、`data:image` Base64、结构化图片块、多结果、`urls` 数组与独立图片 URL；保留签名 URL query 原样；不读取 `reasoning_content`，不把普通帮助链接当图片。`b64_json` 下载走严格 SSRF 防护（内网/metadata 拦截、逐跳重定向检查、防 DNS 重绑定、不携带任何凭据）；`response_format=url` 遇到仅 Base64 结果时明确提示改用 `b64_json`。
+- 异步视频使用有界队列与受控并发，成品保存在私有目录并需原调用凭据鉴权下载；不保存上游凭据或签名 URL 到数据库。重启时已开始的 `in_progress` 任务标记失败（`interrupted`）绝不重投，`queued` 任务继续；支持 `Idempotency-Key` 与不同 Access Key / 工作空间隔离。原生异步视频供应商保持原生行为，本地任务 ID 统一用 `video_amkr_` 前缀避免冲突。
+- **回滚**：WebUI 或管理 API 传 `media_adapter: null`（清默认）或将字段设为 `"native"` 即可即时恢复原生透传；详见[兼容性、回滚与故障排查](<docs/MEDIA_ADAPTER.md>)。
+
+完整参数表、管理 API 示例、安全模型、错误码表与排障步骤见 **[docs/MEDIA_ADAPTER.md](<docs/MEDIA_ADAPTER.md>)**。
 
 ---
 
@@ -478,9 +588,9 @@ AMKR 提供强大的命令行工具集，可在无桌面终端或脚本环境中
 | **模型清单** | `/v1/models` | `GET` | 获取所有已配置且至少有一把启用 Key 的对外模型清单；额度冻结不改变清单，冻结 Key 上的调用返回 503 |
 | **OpenAI 兼容** | `/v1/chat/completions` | `POST` | 对话补全，支持流式 SSE、工具调用与推理思维链 |
 | | `/v1/embeddings` | `POST` | 向量嵌入生成 |
-| | `/v1/images/*` | `POST` | 图像生成与编辑接口透传 |
+| | `/v1/images/*` | `POST` | 图像生成与编辑（默认原生透传；按目标配置可转换上游 Chat Completions） |
 | | `/v1/audio/*` | `POST` | 语音合成（TTS）、转写（STT）与翻译 |
-| | `/v1/videos/*` | `POST` | 视频生成与状态轮询 |
+| | `/v1/videos/*` | `POST` / `GET` | 视频生成与状态轮询/内容下载（默认原生透传；Chat 适配目标提供本地持久化异步任务） |
 | | `/v1/rerank` | `POST` | 文档相关性重排序 |
 | Tavily | `/search`、`/v1/search` | `POST` | 搜索，默认路由 `tavily-search` |
 | **Claude Code** | `/v1/messages` | `POST` | Anthropic Messages 协议，支持流式与缓存 Token 统计 |
@@ -539,6 +649,7 @@ npm run build    # 更新仓库根 webui/，产物需一并提交
 - [CLI 命令行参考 (CLI.md)](<docs/CLI.md>)：完整的命令行参数列表与示例
 - [HTTP API 接口参考 (API.md)](<docs/API.md>)：RESTful 管理接口与数据模型定义
 - [多租户工作空间设计说明 (WORKSPACE.md)](<docs/WORKSPACE.md>)：多租户隔离与架构设计原委
+- [媒体协议转换指南 (MEDIA_ADAPTER.md)](<docs/MEDIA_ADAPTER.md>)：图片/视频 Chat 协议适配配置、参数映射、安全下载、异步任务与排障
 - [嵌入式工作空间面板说明 (PANEL.md)](<docs/PANEL.md>)：iframe 集成规范与消息契约
 - [订阅制账号额度调研笔记 (SUBSCRIPTION-QUOTA.md)](<docs/SUBSCRIPTION-QUOTA.md>)：CPA 与订阅型账号配额机制分析
 - [更新历史记录 (CHANGELOG.md)](<CHANGELOG.md>)：各版本发布详情与变更日志

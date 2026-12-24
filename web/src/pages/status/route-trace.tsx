@@ -33,6 +33,13 @@ const labels: Record<string, string> = {
   native_to_compatible: "原生协议降级到兼容协议", model_fallback: "切换备选模型",
   complete: "流正常结束", upstream_error: "流中出现上游错误", incomplete: "流未完整结束", not_stream: "非流式",
   running: "进行中", completed: "已完成", success: "成功", failed: "失败", canceled: "已取消",
+  media: "媒体协议适配", media_adapter: "媒体协议转换", media_parse: "媒体结果解析", media_download: "媒体下载",
+  media_response: "媒体响应构造", task_queue: "任务队列", task_execute: "后台执行",
+  chat_completions: "Chat Completions 适配", convert_request: "转换媒体请求", parse_result: "解析媒体结果",
+  render_response: "构造媒体响应", download_media: "下载媒体文件", submit_task: "提交本地任务",
+  converted: "已转换", parsed: "已解析", rejected: "已拒绝", client_validation: "参数校验", capability_check: "能力校验",
+  response_format: "输出格式校验", task_timeout: "任务超时", upstream_auth: "上游鉴权", upstream_rate_limit: "上游限流",
+  upstream_generation: "上游生成", queue: "队列限流", interrupted: "进程中断",
 };
 
 const unknown = "未知";
@@ -98,8 +105,19 @@ function Timeline({ events, emptyText }: { events: RouteTraceEvent[]; emptyText:
 function TraceDetails({ trace }: { trace: RouteTraceResponse }) {
   const running = trace.status === "running";
   const plan = trace.events.filter((event) => ["resolve", "candidate", "selection"].includes(event.kind));
-  const execution = trace.events.filter((event) => ["attempt", "probe", "fallback"].includes(event.kind));
+  const execution = trace.events.filter((event) => ["attempt", "probe", "fallback", "media"].includes(event.kind));
   const { request, final } = trace;
+  const mediaEvent = trace.events.find((event) => event.adapter && event.downstream_path);
+  const isImageMedia = Boolean(mediaEvent?.downstream_path?.startsWith("images/"));
+  const mediaChainText = mediaEvent
+    ? [
+        mediaEvent.downstream_path,
+        `${mediaEvent.adapter} adapter`,
+        mediaEvent.upstream_path || "/v1/chat/completions",
+        isImageMedia ? "image response parser" : "video response parser",
+        isImageMedia ? "Images API response" : "Video API response",
+      ].join(" → ")
+    : null;
   return (
     <div className="space-y-5">
       {running ? <Banner tone="info" title="追踪进行中">目前只显示已观察到的事件。请求结束后可刷新查看最终结果。</Banner> : null}
@@ -121,6 +139,14 @@ function TraceDetails({ trace }: { trace: RouteTraceResponse }) {
           <div><dt className="inline text-ink-3">请求耗时：</dt><dd className="inline">{duration(trace.duration_ms)}</dd></div>
         </dl>
       </section>
+      {mediaChainText ? (
+        <section className="space-y-2">
+          <h3 className="text-body font-semibold text-ink">媒体协议链路</h3>
+          <p className="break-all rounded-control border border-rule bg-sunken px-3 py-2 font-mono text-meta leading-5 text-ink">
+            {mediaChainText}
+          </p>
+        </section>
+      ) : null}
       <section className="space-y-2">
         <h3 className="text-body font-semibold text-ink">路由计划与候选筛选</h3>
         <Timeline events={plan} emptyText="未观察到解析、筛选或选取事件。" />

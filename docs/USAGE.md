@@ -883,6 +883,8 @@ auto-model-key-router --config router-config.json --switch-key auto
 
   未配置对应分族计划时该路径继承 `default.primary`（不继承 `default.fallback`）。用 `--unified-target` 指定要改的计划，例如把嵌入切到另一个模型：
 
+  > 图像/视频目标若只支持上游 Chat Completions（没有原生 `/v1/images/*` 或 `/v1/videos`），可在供应商 `media_adapter` 或模型目标 `targets[].media_adapter` 中配置 `chat_completions` 协议适配（支持通用与 Flow2API 预设、异步视频任务与原生混合路由），默认未配置时仍是原生透传。完整配置与调用示例见[媒体协议转换指南](MEDIA_ADAPTER.md)。
+
 ```bash
 auto-model-key-router --config router-config.json --switch-model text-embedding-3-small --unified-target embeddings.primary
 ```

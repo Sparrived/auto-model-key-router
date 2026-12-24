@@ -118,22 +118,35 @@ func TestLoopbackAndParentEOF(t *testing.T) {
 			t.Errorf("%s %s: %d, want %d", c.method, c.path, got, c.want)
 		}
 	}
-	// 只有 200 而模型空列表不足以说明初始认证记录已注册到 SDK 模型目录。
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr.String()+"/v1/models", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+p.APIKey)
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var list struct {
-		Data []json.RawMessage `json:"data"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil || len(list.Data) == 0 {
-		t.Error("本地模拟账号的模型未注册")
+	// SDK 先监听端口再在后台协程注册模型，期间 /v1/models 会返回 200 空列表；
+	// 这里必须轮询到非空而不是只查一次，否则状态码检查跑得快时会撞上未注册完的窗口。
+	modelDeadline := time.Now().Add(5 * time.Second)
+	for {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+addr.String()+"/v1/models", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+		resp, err := client.Do(req)
+		if err != nil {
+			if time.Now().After(modelDeadline) {
+				t.Fatalf("查询模型列表超时: %v", err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			continue
+		}
+		var list struct {
+			Data []json.RawMessage `json:"data"`
+		}
+		decodeErr := json.NewDecoder(resp.Body).Decode(&list)
+		resp.Body.Close()
+		if resp.StatusCode == http.StatusOK && decodeErr == nil && len(list.Data) > 0 {
+			break
+		}
+		if time.Now().After(modelDeadline) {
+			t.Fatalf("本地模拟账号的模型未注册: status=%d decodeErr=%v count=%d", resp.StatusCode, decodeErr, len(list.Data))
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	data, err := os.ReadFile(filepath.Join(cmd.Dir, "config.yaml"))
 	if err != nil || bytes.Contains(data, []byte(p.ManagementKey)) {

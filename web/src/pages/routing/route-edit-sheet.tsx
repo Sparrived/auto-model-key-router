@@ -10,8 +10,10 @@ import {
 } from "@/lib/endpoint-plans";
 import type { ModelKindsIndex } from "@/lib/model-kinds";
 import { writeWithImpactConfirm, type Impact } from "@/lib/model-impact";
+import { hasChatMediaAdapter } from "@/lib/media-adapter";
 import { freezeLookupKey, freezeTriggerText } from "@/lib/quota-freeze";
 import type {
+  MediaAdapterConfig,
   ModelSummaryResponse,
   Provider,
   QuotaFreeze,
@@ -20,6 +22,7 @@ import type {
   RoutesResponse,
 } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
+import { MediaAdapterFields } from "@/components/MediaAdapterFields";
 import { Banner } from "@/components/ui/Banner";
 import { Button, IconButton } from "@/components/ui/Button";
 import { Field } from "@/components/ui/Field";
@@ -59,6 +62,20 @@ interface RouteEditSheetProps {
 
 interface EditableTarget extends RouteTarget {
   _uid: number;
+}
+
+// 提交/比较目标时保留除前端 _uid 之外的全部字段（enabled、name、media_adapter 及未来字段），
+// 避免只改 upstream_model 就把目标上已有的配置抹掉。
+function targetComparable(target: RouteTarget & { _uid?: number }): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(target)) {
+    if (key === "_uid") continue;
+    out[key] = target[key];
+  }
+  out.provider = target.provider;
+  out.key = target.key;
+  out.upstream_model = String(target.upstream_model || "");
+  return out;
 }
 
 // 路由编辑抽屉：名称/别名/模式/推理强度/有序目标/端点计划一次提交。
@@ -106,9 +123,7 @@ export function RouteEditSheet({
     aliases: baseRoute.aliases || [],
     mode: normalizeMode(baseRoute.routing_mode),
     effort: baseEffort,
-    targets: (baseRoute.targets || []).map((target) => ({
-      provider: target.provider, key: target.key, upstream_model: target.upstream_model || "",
-    })),
+    targets: (baseRoute.targets || []).map(targetComparable),
     plans: readEndpointPlans(baseRoute.endpoints, models),
   }), [baseEffort, baseRoute, models]);
 
@@ -117,9 +132,7 @@ export function RouteEditSheet({
     aliases,
     mode,
     effort,
-    targets: targets.map((target) => ({
-      provider: target.provider, key: target.key, upstream_model: target.upstream_model || "",
-    })),
+    targets: targets.map(targetComparable),
     plans,
   });
   const dirty = current !== initial;
@@ -152,6 +165,10 @@ export function RouteEditSheet({
 
   function updateTarget(uid: number, upstream: string) {
     setTargets((list) => list.map((target) => target._uid === uid ? { ...target, upstream_model: upstream } : target));
+  }
+
+  function updateTargetMedia(uid: number, nextMedia: MediaAdapterConfig | null) {
+    setTargets((list) => list.map((target) => target._uid === uid ? { ...target, media_adapter: nextMedia } : target));
   }
 
   function addTarget() {
@@ -229,7 +246,8 @@ export function RouteEditSheet({
       setError("对外名称不能为空。");
       return;
     }
-    const cleaned = targets.map((target) => ({
+    const cleaned: RouteTarget[] = targets.map((target) => ({
+      ...(targetComparable(target) as unknown as RouteTarget),
       provider: target.provider,
       key: target.key,
       upstream_model: String(target.upstream_model || "").trim() || nextId,
@@ -373,9 +391,10 @@ export function RouteEditSheet({
                 const missing = Boolean(providers.length > 0 && !found);
                 const freeze = freezes?.get(freezeLookupKey(target.provider, target.key));
                 const targetUpstreams = keyUpstreams(found?.key || {});
+                const targetProviderDefault = providers.find((p) => p.id === target.provider)?.media_adapter;
                 return (
+                  <div key={target._uid} className="space-y-1">
                   <div
-                    key={target._uid}
                     onDragOver={(event) => {
                       event.preventDefault();
                       setDragOver(index);
@@ -431,6 +450,9 @@ export function RouteEditSheet({
                     {missing ? <Badge tone="warn">Key 不存在</Badge> : null}
                     {disabled ? <Badge tone="warn">已禁用</Badge> : null}
                     {freeze ? <Badge tone="critical">{freezeTriggerText(freeze)}</Badge> : null}
+                    {hasChatMediaAdapter(targetProviderDefault, target.media_adapter) ? (
+                      <Badge tone="accent">媒体适配</Badge>
+                    ) : null}
                     <UpstreamModelInput
                       value={target.upstream_model || ""}
                       candidates={targetUpstreams}
@@ -456,6 +478,14 @@ export function RouteEditSheet({
                         <Trash2 aria-hidden className="size-3.5" />
                       </IconButton>
                     </div>
+                  </div>
+                  <MediaAdapterFields
+                    scope="target"
+                    value={target.media_adapter}
+                    providerDefault={targetProviderDefault}
+                    onChange={(next) => updateTargetMedia(target._uid, next)}
+                    labelPrefix={`目标 ${index + 1}`}
+                  />
                   </div>
                 );
               })}

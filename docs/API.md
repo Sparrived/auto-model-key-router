@@ -67,6 +67,10 @@ x-api-key: your-local-api-key
 | `POST` | `/v1/messages/count_tokens` | 本地或访问密钥 | 本地估算 Anthropic 输入 token |
 | `POST` | `/v1/responses` | 本地或访问密钥 | OpenAI Responses 兼容接口 |
 | `POST` | `/v1/embeddings` | 本地或访问密钥 | OpenAI Embeddings 兼容接口 |
+| `POST` | `/v1/images/generations` | 本地、访问密钥或工作空间推理 Key | 图片生成（默认原生透传；目标配置 `chat_completions` 时转换为上游 Chat） |
+| `POST` | `/v1/images/edits` | 本地、访问密钥或工作空间推理 Key | 图片编辑（默认原生透传；目标配置 `chat_completions` 时转换 JSON / multipart 为上游 Chat） |
+| `POST` | `/v1/videos`、`/v1/videos/generations` | 本地、访问密钥或工作空间推理 Key | 视频生成（默认原生透传；Chat 适配目标返回本地异步任务或 `?wait=true` 同步等待） |
+| `GET` | `/v1/videos/{id}`、`/v1/videos/{id}/content` | 本地、访问密钥或工作空间推理 Key | 视频状态查询与成品下载（本地 `video_amkr_` 任务走权限隔离的本地记录，其他 ID 原生透传） |
 | 多种 | `/v1/{path}` | 本地或访问密钥 | 其他 OpenAI-compatible 接口透传 |
 | `GET` | `/metrics` | 仅本地 | 查询 SQLite 聚合调用统计 |
 | `GET` | `/metrics/requests` | 仅本地 | 分页查询持久化上游调用明细 |
@@ -394,6 +398,40 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 图像编辑、图像变体、语音转写、语音翻译的上游规范形态就是表单（文件 + 字段）。这几条路径上请求体**逐字节转发**，只做一处改写：表单字段 `model` 的值会换成选中 target 的上游模型名（与 JSON 路径一致，所以任务名、别名、`模型[Key]` 同样可用，`upstream_model` 与本地名不同时也按上游名发出）。除此之外 boundary、`Content-Type`、文件内容与其他字段一个字节都不动（文件内容对 AMKR 不透明）。表单里的 `model` 已经是目标上游模型名时不重建请求体，仍是纯透传。请求体上限 64 MiB，超过返回 `413`。
 
 其它路径上的表单请求返回 `415`，而不是被悄悄改写成空 JSON——未知端点的表单没法保证改对，明确拒绝比「看起来转发成功、上游却收到空体」好得多。语音转写/翻译这类没有等价 JSON 形态的端点上，`415` 的文案会说明这是策略问题。
+
+### 媒体接口（Images 与 Videos）与协议适配
+
+详细设计、配置字段、参数映射表、安全规则与排障指南见 **[媒体协议转换指南](MEDIA_ADAPTER.md)**。本节列出对外接口契约要点。
+
+#### 默认原生行为
+
+当命中的路由目标生效媒体协议为 `native`（未配置 `media_adapter` 时系统默认即为 `native`）时，`POST /v1/images/generations`、`POST /v1/images/edits`（含原生 multipart 表单）、`POST /v1/videos`、`POST /v1/videos/generations` 及非本地前缀的视频查询/下载路径全部保持原有转发语义：只替换 `model` 为目标的 `upstream_model`（表单只替换表单 `model` 字段），按 `images` / `video` 上游路由模式（`upstream_routes` / `providers.routes`）转发并透传上游响应。
+
+#### 生效协议 `chat_completions` 时
+
+协议由 `目标 media_adapter > 供应商 media_adapter > 系统默认 native` 逐字段决定，与供应商名称或模型名无关；显式 `"native"` 覆盖继承的转换。`chat/completions`、Responses、Messages、Gemini、Embeddings、Rerank、Audio、`images/variations` 从不触发媒体转换。
+
+- **`POST /v1/images/generations`**：接受 JSON `{model, prompt, n?, size?, quality?, response_format?, output_format?, background?, user?}`。命中适配目标后向上游发送 `POST <上游 chat 路径>`，body 为 `{"model": "<upstream_model>", "messages":[{"role":"user","content": prompt}], "stream": false}`（Flow 预设按规则附 `generationConfig`），返回标准 `{"created":..., "data":[{"url":...}]}` 或 `{"created":..., "data":[{"b64_json":...}]}`。
+- **`POST /v1/images/edits`**：接受 `multipart/form-data`（`image`、`image[]`、重复 `image`、prompt、model、size、quality、n、response_format 等，字段顺序任意）与 JSON（`image` 为 URL、`data:image/...;base64,...`、纯 Base64 或它们的数组，也支持 `images` / `{url}` 元素）。多张参考图按原顺序转为多模态 `content` 数组中的 `image_url` 块。`mask` 不受 Chat 适配支持，传入非空 `mask` 明确返回 `400`（`code: unsupported_parameter`），绝不忽略或当作普通参考图。
+- **`response_format` 与媒体下载**：
+  - `url`（默认）：上游返回 HTTP(S) URL 时原样返回（签名 query 不损坏、不重编码）；若上游只返回 Base64，返回 `400` `unsupported_response_format` 并提示改用 `b64_json`，不把 `data:` URI 伪装成远程 URL，也不建立公开无鉴权文件目录。
+  - `b64_json`：上游已返回合法 Base64 时直接验证并输出纯 Base64（无前缀）；上游返回 URL 时通过内置 `SafeFetcher` 受控下载（只允许 http/https、拦截私网/回环/链路本地/云元数据/CGNAT、IPv4-mapped IPv6 折叠校验、逐跳重定向检查、防 DNS 重绑定直连已验证 IP、大小/超时/并发限制、真实魔数 MIME 校验、从不携带 Authorization/Cookie），返回 `{"data":[{"b64_json":"..."}]}`。私网媒体 origin 只有在该目标 `allowed_media_origins` 显式列出或匹配 Flow 预设「同源 `key.BaseURL` + `/tmp/` 路径」规则时才允许。
+  - 返回 `200` 但解析不到真实媒体结果（纯文本帮助链接、`reasoning_content` 里的图、错误说明等不会被误识别）时返回 `502`（`code: media_result_not_found`），不伪造成功，也不自动换 Key、换协议或切换备选模型重试。
+- **`POST /v1/videos` 与 `POST /v1/videos/generations`**：
+  - 目标为 `native`：保持原生上游视频接口行为（包括上游原生异步任务格式和 `unified-model` 原生查询路由）。
+  - 目标为 `chat_completions`：转换为 Chat 多模态请求（Flow 预设映射 `generationConfig.videoConfig.durationSeconds`、`imageConfig.aspectRatio`、`imageConfig.imageSize = "360p"`；Omni 1.2 Flash 支持 3..15 秒、16:9 / 9:16、720p/360p、最多 3 张参考图，超出范围提前 400）。不支持的视频参数（如非空 `negative_prompt`、显式 `enable_audio`）返回 400，不静默忽略。
+  - 返回本地异步任务 JSON：`{"id":"video_amkr_...","object":"video","model":...,"status":"queued|in_progress|completed|failed","created_at":...,"seconds":"4",...}`。`video_task_mode` 或查询参数 `wait` 控制同步等待：`?wait=true`（或 `video_task_mode: "sync"` 默认）等待至终态后返回 `status: "completed"` 与 `url`（`/v1/videos/{id}/content`）或对应 HTTP 错误（`error.task_id` 给出任务 ID）；`wait=false` 立即返回当前任务状态。
+- **`GET /v1/videos/{id}` 与 `GET /v1/videos/{id}/content`**：
+  - ID 以 `video_amkr_` 开头时一律走 AMKR 本地任务命名空间，不再转发上游（因此不会与原生供应商任务 ID 冲突）：状态查询返回上述任务对象（不重复生成、不写模型指标）；任务 `completed` 且成品未过期时 `/content` 返回真实视频字节（`video/mp4` 等、`X-Content-Type-Options: nosniff`、支持 `Range`）。未完成返回 `409`，成品超过 `result_ttl_seconds` 返回 `410`（`code: result_expired`）。
+  - 每次查询与下载都用当前运行时配置重新鉴权并校验权限：原创建 Access Key / 工作空间推理 Key 本人（或本地完整权限主 Key）可读；被停用/删除/失去模型权限后返回 `401`/`403`；其他 Access Key、其他工作空间读取一律返回 `404`。
+  - 支持请求头 `Idempotency-Key`：与调用者身份和请求摘要绑定，并发重复提交只产生一个任务和一次上游生成；相同 Key 不同请求体返回 `409`（`code: idempotency_conflict`）。队列满返回 `429`（`code: task_queue_full`）。重启时已开始的 `in_progress` 任务标记为 `failed`（`code: interrupted`）绝不重投，`queued` 任务恢复执行。
+
+#### 统计与追踪
+
+- 一次逻辑媒体生成只记一行 `request_metrics`（图片成功在 `request_billing` 记录实际图片张数），异步视频的提交、轮询、下载不新增模型生成指标；真实生成指标通过 `request_media.task_id` 关联任务。
+- 原始下游接口记录在 `request_shape.api_format` 与 `request_media.downstream_path`；实际上游接口在 `request_media.upstream_path`；适配标记、参数预设、上游原始状态码、媒体下载耗时、错误阶段和非敏感凭据名分别记录在 `request_media` 的 `adapter`、`profile`、`upstream_status`、`media_download_ms`、`error_stage`、`credential_name` 列（该旁挂表不改变 `/metrics` 与 `/metrics/requests` 的既有 JSON 形状）。
+- 本地参数拒绝、解析失败、URL 下载失败、格式不支持与客户端取消**不会**触发上游 Key 冷却（保持 key 健康中性）；上游真实返回的 `401/403/429/5xx` 按既有规则更新冷却/欠费状态。
+- 单请求选路解释（`GET /api/route-traces/{id}`）中媒体链路事件的 `protocol` 为 `chat_completions`，并带有白名单字段 `adapter`、`downstream_path`、`upstream_path`、`error_stage`（不含 query、正文或密钥）；WebUI 追踪抽屉展示完整转换链。日志和下游错误消息中的签名 query、Bearer 凭据与长 Base64 均脱敏。
 
 ### WebSocket
 
@@ -1417,13 +1455,14 @@ v4 中 Key 与探测都以 Key 为单元：`providers.<id>` 保存 `base_url`、
 | `id` | string | 是 | 供应商 ID，非空且不能与已有 ID 重复 |
 | `base_url` | string | 是 | `http://` 或 `https://` 开头的上游地址 |
 | `max_concurrency` | integer/null | 否 | 正整数表示该供应商**所有 Key、所有模型**上同时在途的上游请求上限；`null` 或 `0` 表示不限制（默认） |
+| `media_adapter` | object/null | 否 | 供应商级默认媒体协议适配配置（见[媒体协议转换指南](MEDIA_ADAPTER.md#2-配置模型优先级与持久化)）；省略不设置 |
 | `config_revision` | string | 是 | 并发校验版本号 |
 
 成功返回 `201` 和 ProviderResponse。新供应商没有 Key，添加 Key 请用 `/api/providers/{provider_id}/keys` 或模型 Key 接口（按 `base_url` 自动归并）。
 
 #### `GET/PUT/DELETE /api/providers/{provider_id}`
 
-查询、更新（`id`、`base_url`、`routes`、`max_concurrency`）或删除供应商。`PUT` 请求体为 `ProviderUpdate`（`id`/`base_url`/`routes`/`max_concurrency` 可省略）+ `config_revision`；`max_concurrency` 传 `null` 或 `0` 表示清除该供应商的并发上限。改 `id` 即改名，模型 `targets[].provider` 与访问密钥的供应商清单会跟着改（见「改模型会连带改掉别处的引用」）。删除供应商会移除其所有 Key，并删除所有引用它的模型 target；因此失去全部 target 的模型会被一并删除（响应不含被删模型列表，删除前请自行确认）。引用这些模型的访问密钥、工作空间与任务同样会被清理（见「改模型会连带改掉别处的引用」）；带 `?dry_run=1` 可先拿到这份清理清单而不落盘。
+查询、更新（`id`、`base_url`、`routes`、`max_concurrency`、`media_adapter`）或删除供应商。`PUT` 请求体为 `ProviderUpdate`（`id`/`base_url`/`routes`/`max_concurrency`/`media_adapter` 可省略）+ `config_revision`；`max_concurrency` 传 `null` 或 `0` 表示清除该供应商的并发上限。`media_adapter` 省略时不修改；传对象时与现有 `media_adapter` 按字段合并（字段为 `null` 或 `""` 表示删除该字段恢复继承，显式 `"native"` 写入禁用转换）；传整体 `null` 时删除整个供应商 `media_adapter`，恢复系统默认 `native` 透传。供应商响应在配置了 `media_adapter` 时返回该字段（未配置时不额外添加键）。非法枚举、未知字段、越界数值或 TTL/容量冲突返回 `422`（或配置层校验 `400`），不落盘也不改变 `config_revision`。改 `id` 即改名，模型 `targets[].provider` 与访问密钥的供应商清单会跟着改（见「改模型会连带改掉别处的引用」）。删除供应商会移除其所有 Key，并删除所有引用它的模型 target；因此失去全部 target 的模型会被一并删除（响应不含被删模型列表，删除前请自行确认）。引用这些模型的访问密钥、工作空间与任务同样会被清理（见「改模型会连带改掉别处的引用」）；带 `?dry_run=1` 可先拿到这份清理清单而不落盘。
 
 #### `GET/POST /api/providers/{provider_id}/keys`
 
@@ -1472,7 +1511,7 @@ curl -X POST http://127.0.0.1:8000/api/providers/openai/keys/main/probe \
 
 ### 路由接口
 
-`/api/routes` 系列是模型路由（targets）的管理入口，与 `/api/models` 操作同一份模型数据：`POST /api/routes` 创建模型并写入 targets，`GET/PUT/DELETE /api/routes/{route_id}` 读取、整体替换或删除某模型的 targets。请求体中的 `targets` 为 RouteTarget 数组（`{provider, key, upstream_model}`），target 引用的供应商与 Key 必须已存在。v3 的 `pool` 引用已不存在于 target 中。请求体还认 `id`（改名，会一并改写 `unified_model`、模型的端点计划、任务、工作空间与访问密钥清单里的引用，见「改模型会连带改掉别处的引用」）与 `aliases`（额外的可调用名）；`hidden_aliases` 已移除，请求里带上它会被当成未知字段返回 `422`。
+`/api/routes` 系列是模型路由（targets）的管理入口，与 `/api/models` 操作同一份模型数据：`POST /api/routes` 创建模型并写入 targets，`GET/PUT/DELETE /api/routes/{route_id}` 读取、整体替换或删除某模型的 targets。请求体中的 `targets` 为 RouteTarget 数组（`{provider, key, upstream_model, media_adapter?}`，另兼容布尔 `enabled` 与字符串 `name`），target 引用的供应商与 Key 必须已存在。`targets[].media_adapter` 是该路由目标的媒体协议覆盖（字段同供应商 `media_adapter`，优先级高于供应商默认）：目标中省略 `media_adapter` 键时会自动保留该目标原有的覆盖配置（防止只改 `upstream_model` 把转换配置抹掉）；显式传 `null` 或 `{}` 清除目标覆盖恢复继承供应商，传对象时字段 `null`/`""` 表示该字段继承。非法枚举或非对象返回 `422`，不落盘。配置导出/导入（`/api/config/export`、`/api/config/import`）会保留供应商与目标上的 `media_adapter`。v3 的 `pool` 引用已不存在于 target 中。请求体还认 `id`（改名，会一并改写 `unified_model`、模型的端点计划、任务、工作空间与访问密钥清单里的引用，见「改模型会连带改掉别处的引用」）与 `aliases`（额外的可调用名）；`hidden_aliases` 已移除，请求里带上它会被当成未知字段返回 `422`。
 
 请求体里的 `endpoints` 是这个模型名下的**端点计划**：形如 `{"<族>": {"primary": {"model", "key"}, "fallback": {...}}}`，与 `unified_model` 的分族计划逐字同构（族名、字段、校验规则都相同）。它在**直呼这个模型名**时生效：落在配置过的端点族上的请求改发给那一族的模型，未配置的族仍走该模型自己的 `targets`。分派只有一跳——被指到的模型自己的 `endpoints` 不再参与解析。三态与 `targets` 不同：
 

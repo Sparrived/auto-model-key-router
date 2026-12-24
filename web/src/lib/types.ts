@@ -255,6 +255,10 @@ export interface RouteTraceEvent {
   http_status?: number | null;
   stream_end?: string | null;
   duration_ms?: number | null;
+  adapter?: string | null;
+  upstream_path?: string | null;
+  downstream_path?: string | null;
+  error_stage?: string | null;
 }
 
 export interface RouteTraceResponse {
@@ -436,12 +440,35 @@ export interface ProviderKey {
   [key: string]: unknown;
 }
 
+export type MediaProtocol = "native" | "chat_completions";
+
+/** 媒体协议适配配置：未写字段/为 null 表示继承，显式 "native" 表示禁用继承的转换。 */
+export interface MediaAdapterConfig {
+  image_generation?: string | null;
+  image_edit?: string | null;
+  video_generation?: string | null;
+  profile?: string | null;
+  response_parser?: string | null;
+  video_task_mode?: string | null;
+  fixed_aspect_ratio?: string | null;
+  max_n?: number | null;
+  max_images?: number | null;
+  max_image_bytes?: number | null;
+  max_total_bytes?: number | null;
+  allowed_media_origins?: string[] | null;
+  task_timeout_seconds?: number | null;
+  result_ttl_seconds?: number | null;
+  task_ttl_seconds?: number | null;
+  [key: string]: unknown;
+}
+
 export interface Provider {
   id: string;
   base_url: string;
   max_concurrency?: number | null;
   keys: ProviderKey[];
   routes?: Record<string, string>;
+  media_adapter?: MediaAdapterConfig | null;
   [key: string]: unknown;
 }
 
@@ -473,6 +500,10 @@ export interface RouteTarget {
   provider: string;
   key: string;
   upstream_model: string;
+  name?: string;
+  enabled?: boolean;
+  media_adapter?: MediaAdapterConfig | null;
+  [key: string]: unknown;
 }
 
 export interface RouteEntry {

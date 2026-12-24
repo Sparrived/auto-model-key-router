@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+## [8.2.2] - 2026-12-24
+
+### 新增
+
+- 新增原生、可配置的媒体协议转换（`media_adapter`）：支持按供应商默认与模型路由目标逐字段配置图片生成、图片编辑、视频生成协议（`native` / `chat_completions`），优先级为目标覆盖高于供应商默认，显式 `"native"` 可取消继承的转换；默认未配置时完全保持原生透传。
+- `chat_completions` 媒体适配内置通用 OpenAI Chat 与 Flow2API 参数/响应预设，支持图片 JSON 与 multipart 多图编辑、尺寸宽高比映射、输出格式与 `n`/`mask`/`quality`/背景能力校验、标准 Images 响应解析与 `b64_json`/`url` 输出，以及 Flow2API 视频时长/比例/分辨率参数映射与 `<video>` 结果解析。
+- 新增受控安全媒体下载（`SafeFetcher`）：SSRF 私网/回环/链路本地/云元数据拦截、逐跳重定向检查、防 DNS 重绑定固定已验证 IP、凭据隔离、真实 MIME 魔数校验与容量/超时/并发限制；私网缓存地址仅按目标显式 `allowed_media_origins` 或同源 `/tmp/` 规则放行。
+- 新增持久化异步视频任务（`POST /v1/videos`、`POST /v1/videos/generations`、`GET /v1/videos/{id}`、`GET /v1/videos/{id}/content`）：有界队列与受控并发、`Idempotency-Key` 去重、调用方所有权与每次查询/下载权限复核、成品 TTL 与容量清理、重启后中断任务不自动重投，支持 `?wait=true` 同步等待；本地任务使用 `video_amkr_` 前缀避免与原生供应商任务 ID 冲突。
+- 媒体适配请求沿用现有路由、凭据并发、运行时租约、统计、日志与路由追踪：新增 `request_media` 旁挂表与追踪面板媒体转换链路展示，一个逻辑媒体生成只统计一次，本地解析/下载失败不触发密钥冷却。
+
 ## [8.2.1] - 2026-12-23
 
 ### 修复

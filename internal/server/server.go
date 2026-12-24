@@ -389,6 +389,17 @@ func New(options Options) (*App, error) {
 		// 投递，落盘与整轮评估都在后台循环里（见 api.QuotaGuard.ObserveUpstreamQuota）。
 		QuotaObserver: app.guard,
 	}
+	// 本地异步媒体视频任务状态放在持久化目录中（重启可恢复未开始的任务，成品不依赖公开目录）。
+	if options.Config.MetricsDBPath != "" {
+		proxyOptions.MediaTaskStoreDir = filepath.Join(filepath.Dir(options.Config.MetricsDBPath), "media-tasks")
+	} else if app.configPath != "" {
+		proxyOptions.MediaTaskStoreDir = filepath.Join(filepath.Dir(app.configPath), "media-tasks")
+	}
+	// 视频生成可能数分钟才返回，后台 worker 使用按任务超时的长客户端（仍走同一拨号与托管门禁），
+	// 避免被全局 request_timeout（默认 60s）提前掐断已计费任务。
+	proxyOptions.LongUpstreamClient = func(timeout time.Duration) proxy.UpstreamClient {
+		return app.newLongMediaUpstreamClient(timeout)
+	}
 	if options.Authorizer != nil {
 		// 参照实现只有一个 authenticator（app.state.authenticator），proxy 也走它
 		// （proxy_handler.py 的 authorize 读 app.state）。宿主的钩子只回答「是不是
@@ -484,6 +495,10 @@ func (a *App) Close() error {
 		// 不等它结束就返回会让测试进程在 goroutine 仍持有连接时退出。
 		if a.pricingStop != nil {
 			a.pricingStop()
+		}
+		// 先停后台视频任务 worker 并等待其释放运行时租约，再关闭 RuntimeManager。
+		if a.proxy != nil {
+			a.proxy.CloseMediaTasks()
 		}
 		err = a.manager.Close()
 		if a.api.Workers != nil {
@@ -593,6 +608,18 @@ func (a *App) newUpstreamClient(cfg *config.RouterConfig) *upstream.Client {
 	client := upstream.NewWithDialer(upstream.Config{
 		RequestTimeout:   secondsDuration(cfg.RequestTimeout),
 		FirstByteTimeout: secondsDuration(cfg.StreamFirstByteTimeout),
+	}, a.dialUpstream)
+	client.WrapTransport(func(tr http.RoundTripper) http.RoundTripper { return a.managedTransport(tr, a.isWorker) })
+	return client
+}
+
+func (a *App) newLongMediaUpstreamClient(timeout time.Duration) *upstream.Client {
+	if timeout <= 0 {
+		timeout = 30 * time.Minute
+	}
+	client := upstream.NewWithDialer(upstream.Config{
+		RequestTimeout:   timeout,
+		FirstByteTimeout: timeout,
 	}, a.dialUpstream)
 	client.WrapTransport(func(tr http.RoundTripper) http.RoundTripper { return a.managedTransport(tr, a.isWorker) })
 	return client

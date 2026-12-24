@@ -53,13 +53,17 @@ func (h *Handler) handle(w http.ResponseWriter, request *http.Request, path stri
 }
 
 func (h *Handler) serveRuntime(w http.ResponseWriter, request *http.Request, path string, resources *runtime.RuntimeResources) {
+	if isLocalVideoTaskPath(path) {
+		h.handleLocalVideoTask(w, request, path, resources)
+		return
+	}
 	prepared := h.prepare(w, request, path, resources)
 	if prepared == nil {
 		return
 	}
 	result := h.handleSingleTarget(prepared)
 	status := result.statusCode()
-	if downstreamCanceled(prepared) || prepared.upstreamCalls.blocked || !retryableForPath(path, status) {
+	if downstreamCanceled(prepared) || prepared.upstreamCalls.blocked || prepared.mediaNoFallback || !retryableForPath(path, status) {
 		result.writeTo(w)
 		return
 	}
