@@ -39,6 +39,7 @@ jobs:
       action: ${{ steps.dedupe.outputs.action || steps.classify.outputs.action }}
       current: ${{ steps.classify.outputs.current }}
       candidate: ${{ steps.classify.outputs.candidate }}
+      existing_pr: ${{ steps.dedupe.outputs.existing_pr }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -85,7 +86,7 @@ jobs:
           outputs="$(python3 -I .github/scripts/cpa_semver.py classify --current "$version" --candidate "$CANDIDATE")"
           printf '%s\n' "$outputs" >> "$GITHUB_OUTPUT"
 
-      - name: 同版本分支 PR 去重（含已关闭）
+      - name: 同版本 PR 去重与开放 PR 复用
         id: dedupe
         if: steps.classify.outputs.action == 'pr'
         env:
@@ -94,12 +95,24 @@ jobs:
         run: |
           set -euo pipefail
           branch="cpa-update/v${CANDIDATE#v}"
-          existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=all&head=${GITHUB_REPOSITORY_OWNER}:${branch}&per_page=100" --jq '.[].number')"
-          if [[ -n "$existing" ]]; then
-            echo "分支 ${branch} 已有 PR #$(head -n1 <<<"$existing")（含已关闭），跳过升级" >&2
-            echo "action=noop" >> "$GITHUB_OUTPUT"
-          else
+          [[ "$branch" =~ ^cpa-update/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          # 验证偶发抖动或基线测试修复后需要能续跑同版本 PR；只复用本仓库指向 master 的开放非草稿 PR。
+          # 人工转草稿或已关闭的 PR 视为不继续推进，仍保持去重跳过，不自动重开或覆盖。
+          open_prs="$(gh api "repos/${GITHUB_REPOSITORY}/pulls?state=open&head=${GITHUB_REPOSITORY_OWNER}:${branch}&per_page=100")"
+          reusable="$(jq -r --arg b "$branch" --arg repo "$GITHUB_REPOSITORY" \
+            '[.[] | select(.draft == false and .base.ref == "master" and .head.ref == $b and .head.repo.full_name == $repo)] | first | .number // empty' <<<"$open_prs")"
+          if [[ -n "$reusable" ]]; then
+            echo "复用分支 ${branch} 的开放 PR #${reusable} 继续验证" >&2
             echo "action=pr" >> "$GITHUB_OUTPUT"
+            echo "existing_pr=${reusable}" >> "$GITHUB_OUTPUT"
+          else
+            existing="$(gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=all&head=${GITHUB_REPOSITORY_OWNER}:${branch}&per_page=100" --jq '.[].number')"
+            if [[ -n "$existing" ]]; then
+              echo "分支 ${branch} 已有已关闭或草稿 PR（如 #$(head -n1 <<<"$existing")），跳过升级" >&2
+              echo "action=noop" >> "$GITHUB_OUTPUT"
+            else
+              echo "action=pr" >> "$GITHUB_OUTPUT"
+            fi
           fi
 
 
@@ -122,6 +135,8 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: true
+          # 复用开放 PR 时需把最新 master 合入旧基线分支，浅克隆缺少共同祖先会无法合并。
+          fetch-depth: 0
 
       - name: Set up Go
         uses: actions/setup-go@v5
@@ -152,7 +167,7 @@ jobs:
             worker/cpa/go.sum
           retention-days: 1
 
-      - name: 提交并创建 PR
+      - name: 提交并创建或更新 PR
         id: pr
         if: inputs.dry_run != true
         env:
@@ -160,25 +175,70 @@ jobs:
           CANDIDATE: ${{ needs.plan.outputs.candidate }}
           CURRENT: ${{ needs.plan.outputs.current }}
           KIND: ${{ needs.plan.outputs.kind }}
+          EXISTING_PR: ${{ needs.plan.outputs.existing_pr }}
         run: |
           set -euo pipefail
           branch="cpa-update/v${CANDIDATE}"
+          [[ "$branch" =~ ^cpa-update/v[0-9]+\.[0-9]+\.[0-9]+$ ]]
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git switch -c "$branch"
-          git add -- worker/cpa/go.mod worker/cpa/go.sum
-          if git diff --cached --quiet; then
-            echo "依赖文件无变化，停止创建 PR" >&2
-            exit 1
+          if [[ -n "${EXISTING_PR}" ]]; then
+            # 复用前二次确认 PR 未在 plan 后被人工关闭、转草稿或改基线，避免误推误合。
+            pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${EXISTING_PR}")"
+            [[ "$(jq -r '.state' <<<"$pr_json")" == "open" && "$(jq -r '.draft' <<<"$pr_json")" == "false" ]] || {
+              echo "复用 PR #${EXISTING_PR} 已关闭或转为草稿，中止" >&2
+              exit 1
+            }
+            [[ "$(jq -r '.base.ref' <<<"$pr_json")" == "master" && "$(jq -r '.head.ref' <<<"$pr_json")" == "$branch" && "$(jq -r '.head.repo.full_name' <<<"$pr_json")" == "${GITHUB_REPOSITORY}" ]] || {
+              echo "复用 PR #${EXISTING_PR} 分支或基线不匹配，中止" >&2
+              exit 1
+            }
+            # 清掉前一步在 master 上生成的未提交依赖改动，再切到已有 PR 分支合并 master。
+            git checkout HEAD -- "${WORKER_DIR}/go.mod" "${WORKER_DIR}/go.sum"
+            git fetch origin "refs/heads/${branch}:refs/remotes/origin/${branch}"
+            git switch --track -c "$branch" "origin/${branch}"
+            if ! git merge --no-edit "${GITHUB_SHA}"; then
+              # 只把真实合并冲突当作可自动恢复场景；无 MERGE_HEAD 说明合并根本没开始，直接中止。
+              git rev-parse -q --verify MERGE_HEAD >/dev/null || {
+                echo "合并失败且不存在冲突合并状态，中止" >&2
+                exit 1
+              }
+              # 依赖文件冲突时先去掉冲突标记，再按目标 SDK 版本重新生成后提交合并。
+              git checkout --ours -- "${WORKER_DIR}/go.mod" "${WORKER_DIR}/go.sum"
+              ( cd "${WORKER_DIR}" && go get "${SDK_MODULE}@v${CANDIDATE}" && go mod tidy )
+              git add -- "${WORKER_DIR}/go.mod" "${WORKER_DIR}/go.sum"
+              git commit -m "chore(cpa): 同步 master 并更新 CLIProxyAPI SDK 至 v${CANDIDATE}"
+            fi
+            git merge-base --is-ancestor "${GITHUB_SHA}" HEAD || {
+              echo "待推送提交未包含目标 master ${GITHUB_SHA}，中止推送" >&2
+              exit 1
+            }
+            got="$(python3 -I .github/scripts/cpa_semver.py current --gomod "${WORKER_DIR}/go.mod" --module "${SDK_MODULE}")"
+            if [[ "$got" != "v$CANDIDATE" ]]; then
+              echo "复用分支依赖版本不符：期望 v${CANDIDATE}，实际 ${got}" >&2
+              exit 1
+            fi
+            sha="$(git rev-parse HEAD)"
+            # 只推 fast-forward：若远端分支被他人并发推进则拒绝覆盖，由下一轮重新合并验证。
+            git push origin "HEAD:refs/heads/${branch}"
+            echo "pr_number=${EXISTING_PR}" >> "$GITHUB_OUTPUT"
+            echo "commit_sha=${sha}" >> "$GITHUB_OUTPUT"
+          else
+            git switch -c "$branch"
+            git add -- worker/cpa/go.mod worker/cpa/go.sum
+            if git diff --cached --quiet; then
+              echo "依赖文件无变化，停止创建 PR" >&2
+              exit 1
+            fi
+            git commit -m "chore(cpa): 升级 CLIProxyAPI SDK 至 v${CANDIDATE}"
+            sha="$(git rev-parse HEAD)"
+            git push origin "HEAD:refs/heads/${branch}"
+            url="$(gh pr create --repo "${GITHUB_REPOSITORY}" --base master --head "$branch" \
+              --title "chore(cpa): 升级 CLIProxyAPI SDK 至 v${CANDIDATE}" \
+              --body "https://github.com/${UPSTREAM_REPO}/releases/tag/v${CANDIDATE} （当前 ${CURRENT}，${KIND} 升级）。仅 patch 在验证通过后自动合并并发布独立 Worker。验证记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
+            echo "pr_number=${url##*/}" >> "$GITHUB_OUTPUT"
+            echo "commit_sha=${sha}" >> "$GITHUB_OUTPUT"
           fi
-          git commit -m "chore(cpa): 升级 CLIProxyAPI SDK 至 v${CANDIDATE}"
-          sha="$(git rev-parse HEAD)"
-          git push origin "HEAD:refs/heads/${branch}"
-          url="$(gh pr create --repo "${GITHUB_REPOSITORY}" --base master --head "$branch" \
-            --title "chore(cpa): 升级 CLIProxyAPI SDK 至 v${CANDIDATE}" \
-            --body "https://github.com/${UPSTREAM_REPO}/releases/tag/v${CANDIDATE} （当前 ${CURRENT}，${KIND} 升级）。仅 patch 在验证通过后自动合并并发布独立 Worker。验证记录：${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}")"
-          echo "pr_number=${url##*/}" >> "$GITHUB_OUTPUT"
-          echo "commit_sha=${sha}" >> "$GITHUB_OUTPUT"
 
   # ---- 只读验证：checkout 精确提交，跑根模块与 worker 构建/测试 ----
   verify:
