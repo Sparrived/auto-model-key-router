@@ -38,11 +38,14 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 	"github.com/Sparrived/auto-model-key-router/internal/keypool"
+	"github.com/Sparrived/auto-model-key-router/internal/mediaadapter"
+	"github.com/Sparrived/auto-model-key-router/internal/mediatask"
 	"github.com/Sparrived/auto-model-key-router/internal/routetrace"
 	"github.com/Sparrived/auto-model-key-router/internal/runtime"
 	"github.com/Sparrived/auto-model-key-router/internal/upstream"
@@ -252,6 +255,17 @@ type MetricRecord struct {
 	Stream          bool
 	APIFormat       string
 	ReasoningEffort string
+	// 媒体协议适配观测字段：当发生媒体转换时由 recordMetric 填充，落到 request_media 旁挂表。
+	// StatusCode 始终是最终下游状态，UpstreamStatus 单独保留上游原始状态。
+	MediaDownstreamPath string
+	UpstreamPath        string
+	UpstreamStatus      *int
+	MediaAdapter        string
+	MediaProfile        string
+	ErrorStage          string
+	MediaDownloadMS     int64
+	MediaTaskID         string
+	CredentialName      string
 }
 
 // Options 是 Handler 的可选配置。零值即「按产品决策的默认档」。
@@ -281,6 +295,15 @@ type Options struct {
 	// nil 表示不启用，此时本包行为与改动前完全一致。见 QuotaObserver。
 	QuotaObserver QuotaObserver
 	RouteTraces   *routetrace.Store
+	// MediaTaskStoreDir 是本地异步视频任务 SQLite 与成品文件的持久化目录；为空时按
+	// MetricsDBPath 所在目录推导（MetricsDBPath 也为空则用私有临时目录并在 Close 时清理）。
+	MediaTaskStoreDir string
+	// MediaTaskWorkers / MediaTaskQueueCapacity 控制本地异步视频任务后台 worker 数与有界队列长度。
+	MediaTaskWorkers       int
+	MediaTaskQueueCapacity int
+	// LongUpstreamClient 可选：为长耗时媒体生成（如视频）构造独立于全局 request_timeout
+	// 的上游客户端（生产由 server 装配，复用同一拨号与托管实例门禁）。
+	LongUpstreamClient func(timeout time.Duration) UpstreamClient
 }
 
 // AuthorizerResult 是鉴权结果。
@@ -327,6 +350,19 @@ type Handler struct {
 	// quotaObserver 见 QuotaObserver；nil 时额度观察点整体短路。
 	quotaObserver QuotaObserver
 	routeTraces   *routetrace.Store
+
+	mediaFetcherOnce sync.Once
+	mediaFetcherInst *mediaadapter.SafeFetcher
+
+	mediaTaskMu      sync.Mutex
+	mediaTaskDir     string
+	mediaTaskWorkers int
+	mediaTaskQueue   int
+	mediaTasks       *mediatask.Manager
+	mediaTasksClosed bool
+	longClientFn     func(time.Duration) UpstreamClient
+	longClient       UpstreamClient
+	longClientWindow time.Duration
 }
 
 // New 构造 Handler。metrics 可以为 nil（此时不写指标行，key 健康回写仍然发生）。
@@ -363,19 +399,23 @@ func New(manager *runtime.RuntimeManager, metrics MetricsSink, options Options) 
 		now = time.Now
 	}
 	return &Handler{
-		manager:       manager,
-		metrics:       metrics,
-		extract:       extract,
-		logger:        logger,
-		authorizer:    options.Authorizer,
-		maxCalls:      maxCalls,
-		bodyPolicy:    bodyPolicy,
-		multipart:     multipart,
-		maxMultipart:  maxMultipart,
-		maxJSONBytes:  maxJSON,
-		now:           now,
-		quotaObserver: options.QuotaObserver,
-		routeTraces:   options.RouteTraces,
+		manager:          manager,
+		metrics:          metrics,
+		extract:          extract,
+		logger:           logger,
+		authorizer:       options.Authorizer,
+		maxCalls:         maxCalls,
+		bodyPolicy:       bodyPolicy,
+		multipart:        multipart,
+		maxMultipart:     maxMultipart,
+		maxJSONBytes:     maxJSON,
+		now:              now,
+		quotaObserver:    options.QuotaObserver,
+		routeTraces:      options.RouteTraces,
+		mediaTaskDir:     options.MediaTaskStoreDir,
+		mediaTaskWorkers: options.MediaTaskWorkers,
+		mediaTaskQueue:   options.MediaTaskQueueCapacity,
+		longClientFn:     options.LongUpstreamClient,
 	}
 }
 

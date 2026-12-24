@@ -265,6 +265,9 @@ func MergeTransferableConfig(currentData, transferData *canonical.Value) (MergeR
 				canonical.ObjectPair{Key: "key", Value: canonical.NewString(*mappedKey)},
 				canonical.ObjectPair{Key: "upstream_model", Value: canonical.NewString(upstream)},
 			)
+			if rawMA, present := sourceTarget.LookupOK("media_adapter"); present && rawMA != nil && !rawMA.IsNull() {
+				newTarget.SetKey("media_adapter", rawMA.Clone())
+			}
 			identity := mergeIdentity(newTarget, modelID)
 			if identities[identity] {
 				continue

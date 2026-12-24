@@ -36,6 +36,7 @@ import type {
   KeyModelsResponse,
   KeyUsageResponse,
   LogsResponse,
+  MediaAdapterConfig,
   MetricDimensionsResponse,
   MetricFilters,
   MetricSeriesPoint,
@@ -444,17 +445,22 @@ export const api = {
   updateProvider: (
     revision: string, providerId: string, id: string, baseUrl: string,
     routes: Record<string, string>, maxConcurrency: number | null = null,
-  ): Promise<Provider> =>
-    request(`/api/providers/${encodeURIComponent(providerId)}`, {
+    mediaAdapter?: MediaAdapterConfig | null,
+  ): Promise<Provider> => {
+    const body: Record<string, unknown> = {
+      config_revision: revision,
+      id,
+      base_url: baseUrl,
+      routes,
+      max_concurrency: maxConcurrency ?? null,
+    };
+    // 省略表示本次不改 media_adapter；显式 null 清空整块，对象按字段合并。
+    if (mediaAdapter !== undefined) body.media_adapter = mediaAdapter;
+    return request(`/api/providers/${encodeURIComponent(providerId)}`, {
       method: "PUT",
-      body: {
-        config_revision: revision,
-        id,
-        base_url: baseUrl,
-        routes,
-        max_concurrency: maxConcurrency ?? null,
-      },
-    }),
+      body,
+    });
+  },
   deleteProvider: (revision: string, providerId: string, options?: DryRunOptions): Promise<ConfigRevisionResponse> =>
     request(`/api/providers/${encodeURIComponent(providerId)}${dryRunQuery(options)}`, {
       method: "DELETE",

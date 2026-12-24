@@ -388,6 +388,23 @@ export function createFakeBackend(seed: Partial<FakeState> = {}) {
         if (value === null) delete provider.routes[mode];
         else provider.routes[mode] = value;
       }
+      if ("media_adapter" in (body || {})) {
+        if (body?.media_adapter === null) {
+          delete provider.media_adapter;
+        } else if (typeof body?.media_adapter === "object" && body.media_adapter !== null) {
+          const patch = body.media_adapter as Record<string, unknown>;
+          const next: Record<string, unknown> = { ...(provider.media_adapter || {}) };
+          for (const [k, v] of Object.entries(patch)) {
+            if (k !== "profile" && k !== "response_parser" && k !== "video_task_mode" && v !== null && v !== "native" && v !== "chat_completions") {
+              return response({ detail: `非法 media_adapter.${k}` }, 422);
+            }
+            if (v === null || v === "") delete next[k];
+            else next[k] = v;
+          }
+          if (Object.keys(next).length) provider.media_adapter = next;
+          else delete provider.media_adapter;
+        }
+      }
       if (nextId !== match![1]) updateReferences(match![1], nextId);
       bump();
       return response(provider);

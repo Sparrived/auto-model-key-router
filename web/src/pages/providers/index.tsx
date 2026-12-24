@@ -5,6 +5,7 @@ import { toast } from "sonner";
 import { api, ApiError } from "@/lib/api";
 import { errorText, formatDateTime, shortRevision } from "@/lib/format";
 import { writeWithImpactConfirm, type Impact } from "@/lib/model-impact";
+import { effectiveMediaSummary, hasChatMediaAdapter, profileLabel, protocolLabel, resolveVideoTaskMode } from "@/lib/media-adapter";
 import {
   freezeLookupKey,
   indexQuotaFreezes,
@@ -268,6 +269,9 @@ export default function ProvidersPage() {
                       <Badge tone={Number(selected.max_concurrency) > 0 ? "good" : "neutral"}>
                         {Number(selected.max_concurrency) > 0 ? `并发 ${selected.max_concurrency}` : "并发不限"}
                       </Badge>
+                      {hasChatMediaAdapter(selected.media_adapter, null) ? (
+                        <Badge tone="accent">媒体适配</Badge>
+                      ) : null}
                     </div>
                     <div className="mt-1 flex flex-wrap items-center gap-2 text-meta text-ink-3">
                       <CopyChip text={selected.base_url} label="供应商地址" />
@@ -302,6 +306,30 @@ export default function ProvidersPage() {
                     ))}
                   </div>
                   <p className="mt-2 text-meta text-ink-3">在「编辑」里可以逐模式改写路径；留空即使用标准路径。</p>
+                </details>
+                <details className="border-t border-rule px-4 py-2.5">
+                  <summary className="flex w-fit cursor-pointer items-center gap-2 text-meta text-ink-2">
+                    <span>媒体协议适配</span>
+                    {hasChatMediaAdapter(selected.media_adapter, null) ? (
+                      <Badge tone="accent">部分接口走 Chat 适配</Badge>
+                    ) : (
+                      <Badge tone="neutral">默认原生透传</Badge>
+                    )}
+                  </summary>
+                  <div className="mt-2 space-y-1 text-meta text-ink-2">
+                    {effectiveMediaSummary(selected.media_adapter, null).map((item) => (
+                      <div key={item.op} className="flex flex-wrap items-baseline justify-between gap-2">
+                        <span className="text-ink-3">{item.label}</span>
+                        <span>
+                          {protocolLabel(item.protocol, item.op)} · {item.viaAdapter ? "通过适配器提供" : "上游原生接口"}
+                        </span>
+                      </div>
+                    ))}
+                    <p className="pt-1 text-ink-3">
+                      预设 {profileLabel(selected.media_adapter?.profile || "openai")} · 视频任务模式 {resolveVideoTaskMode(selected.media_adapter, null)}。
+                      此处为保存后的纯配置读数（不会发起收费生成探测）；模型目标可在「模型路由」中单独覆盖或显式选择原生接口。
+                    </p>
+                  </div>
                 </details>
               </Panel>
 

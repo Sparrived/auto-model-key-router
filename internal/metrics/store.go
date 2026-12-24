@@ -74,6 +74,7 @@ type Store struct {
 	stmtInsertSource    *sql.Stmt
 	stmtInsertShape     *sql.Stmt
 	stmtInsertQuota     *sql.Stmt
+	stmtInsertMedia     *sql.Stmt
 
 	startedAt time.Time
 	active    int
@@ -130,6 +131,16 @@ type RecordParams struct {
 	Stream          bool
 	APIFormat       string
 	ReasoningEffort string
+	// 媒体适配观测字段（写入 request_media 旁挂表；MediaAdapter 与 UpstreamPath 均为空时不写）。
+	MediaDownstreamPath string
+	UpstreamPath        string
+	UpstreamStatus      *int64
+	MediaAdapter        string
+	MediaProfile        string
+	ErrorStage          string
+	MediaDownloadMS     int64
+	MediaTaskID         string
+	CredentialName      string
 	// 仅接受代理端生成的端点和凭据指纹，不写入原始地址或密钥。
 	QuotaEndpoint   string
 	QuotaCredential string
@@ -236,6 +247,7 @@ func (s *Store) Close() error {
 		s.stmtInsertSource,
 		s.stmtInsertShape,
 		s.stmtInsertQuota,
+		s.stmtInsertMedia,
 	} {
 		if stmt != nil {
 			if err := stmt.Close(); err != nil && firstErr == nil {
@@ -249,6 +261,7 @@ func (s *Store) Close() error {
 	s.stmtInsertSource = nil
 	s.stmtInsertShape = nil
 	s.stmtInsertQuota = nil
+	s.stmtInsertMedia = nil
 	if s.writeDB != nil {
 		if err := s.writeDB.Close(); err != nil && firstErr == nil {
 			firstErr = err
@@ -331,6 +344,9 @@ func (s *Store) initSchema() error {
 	if _, err := s.writeDB.Exec(createRequestBillingSQL); err != nil {
 		return err
 	}
+	if _, err := s.writeDB.Exec(createRequestMediaSQL); err != nil {
+		return err
+	}
 	if err := s.initQuotaSamples(); err != nil {
 		return err
 	}
@@ -359,6 +375,7 @@ func (s *Store) prepareWriteStatements() error {
 		{&s.stmtInsertSource, insertRequestSourceSQL},
 		{&s.stmtInsertShape, insertRequestShapeSQL},
 		{&s.stmtInsertQuota, insertRequestQuotaSQL},
+		{&s.stmtInsertMedia, insertRequestMediaSQL},
 	}
 	for _, spec := range specs {
 		stmt, err := s.writeDB.Prepare(spec.query)
@@ -475,7 +492,7 @@ func (s *Store) recordSync(
 	}
 	storedBilling := billing.stored()
 	hasSideTables := storedBilling != nil || emptyOutput || hasQuota || params.Workspace != "" || params.AccessKeyID != "" ||
-		params.ClientAddr != "" || params.APIFormat != ""
+		params.ClientAddr != "" || params.APIFormat != "" || params.MediaAdapter != "" || params.UpstreamPath != ""
 
 	now := nowBeijing()
 	metricArgs := []any{
@@ -577,6 +594,23 @@ func (s *Store) recordSync(
 	if hasQuota {
 		if _, err := tx.Stmt(s.stmtInsertQuota).Exec(requestID, now.Unix(),
 			nullableText(params.QuotaEndpoint), nullableText(params.QuotaCredential)); err != nil {
+			return err
+		}
+	}
+	if params.MediaAdapter != "" || params.UpstreamPath != "" {
+		downstreamPath := params.MediaDownstreamPath
+		if downstreamPath == "" {
+			downstreamPath = params.APIFormat
+		}
+		adapted := int64(0)
+		if params.MediaAdapter != "" {
+			adapted = 1
+		}
+		if _, err := tx.Stmt(s.stmtInsertMedia).Exec(
+			requestID, downstreamPath, nullableText(params.UpstreamPath), nullableParam(params.UpstreamStatus),
+			nullableText(params.MediaAdapter), nullableText(params.MediaProfile), adapted,
+			nullableText(params.ErrorStage), params.MediaDownloadMS, nullableText(params.MediaTaskID),
+			nullableText(params.CredentialName)); err != nil {
 			return err
 		}
 	}

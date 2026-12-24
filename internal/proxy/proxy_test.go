@@ -108,7 +108,7 @@ func newTestEnvRaw(t *testing.T, cfg *config.RouterConfig, options Options) *tes
 	if options.Logger == nil {
 		options.Logger = discardLogger()
 	}
-	return &testEnv{
+	env := &testEnv{
 		handler:   New(manager, metrics, options),
 		cfg:       cfg,
 		pool:      pool,
@@ -117,6 +117,8 @@ func newTestEnvRaw(t *testing.T, cfg *config.RouterConfig, options Options) *tes
 		metrics:   metrics,
 		transport: transport,
 	}
+	t.Cleanup(env.handler.CloseMediaTasks)
+	return env
 }
 
 // maxInt 返回两者较大值（0 表示未设置时取 fallback）。

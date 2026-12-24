@@ -56,6 +56,7 @@ func (s *Server) handleCreateProvider(w http.ResponseWriter, r *http.Request) {
 		data, err := s.v3Update(r, func(current *canonical.Value) error {
 			_, err := configops.CreateProvider(current, providerID, baseURL, configops.CreateProviderOptions{
 				MaxConcurrency: optInt(payload, "max_concurrency"),
+				MediaAdapter:   payload.Lookup("media_adapter"),
 			})
 			return err
 		}, optString(payload, "config_revision"))
@@ -112,11 +113,13 @@ func (s *Server) handleUpdateProvider(w http.ResponseWriter, r *http.Request) {
 
 		data, err := s.v3Update(r, func(current *canonical.Value) error {
 			_, err := configops.UpdateProvider(current, providerID, configops.UpdateProviderOptions{
-				NewID:          optString(updates, "id"),
-				BaseURL:        optString(updates, "base_url"),
-				Routes:         routesValue,
-				UpdateRoutes:   hasRoutes,
-				MaxConcurrency: maxConcurrencyUpdate(updates),
+				NewID:              optString(updates, "id"),
+				BaseURL:            optString(updates, "base_url"),
+				Routes:             routesValue,
+				UpdateRoutes:       hasRoutes,
+				MaxConcurrency:     maxConcurrencyUpdate(updates),
+				MediaAdapter:       updates.Lookup("media_adapter"),
+				UpdateMediaAdapter: hasKey(updates, "media_adapter"),
 			})
 			return err
 		}, optString(payload, "config_revision"))

@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
+	"github.com/Sparrived/auto-model-key-router/internal/mediaadapter"
 )
 
 // ValidateTargets 校验一组模型 target：非空、每项是对象、provider/key/
@@ -30,6 +31,11 @@ func ValidateTargets(data *canonical.Value, targets []*canonical.Value) error {
 		}
 		if _, err := nonEmpty(lookup(target, "upstream_model"), "target.upstream_model"); err != nil {
 			return err
+		}
+		if rawMA, present := target.LookupOK("media_adapter"); present && rawMA != nil && !rawMA.IsNull() {
+			if _, err := mediaadapter.ParseConfig(rawMA); err != nil {
+				return opErr(422, err.Error())
+			}
 		}
 		provider, err := RequireProvider(data, providerID)
 		if err != nil {
@@ -64,7 +70,15 @@ func AddModelTarget(data *canonical.Value, modelID string, target *canonical.Val
 			return opErr(409, "该路由已存在")
 		}
 	}
-	targets.Arr = append(targets.Arr, target.Clone())
+	added := target.Clone()
+	if added.IsObject() {
+		normalized, err := normalizeTargetMediaAdapter(added, nil)
+		if err != nil {
+			return err
+		}
+		added = normalized
+	}
+	targets.Arr = append(targets.Arr, added)
 	return nil
 }
 
@@ -363,7 +377,14 @@ func UpdateModel(data *canonical.Value, modelID string, options UpdateModelOptio
 		if err != nil {
 			return "", err
 		}
-		targets.Arr = cloneSlice(options.Targets)
+		next, err := mergeModelTargetsPreservingMedia(targets.Arr, options.Targets)
+		if err != nil {
+			return "", err
+		}
+		if err := ValidateTargets(data, next); err != nil {
+			return "", err
+		}
+		targets.Arr = next
 	}
 	if targetID != modelID {
 		moved, _ := all.LookupOK(modelID)
@@ -511,6 +532,84 @@ func cloneSlice(values []*canonical.Value) []*canonical.Value {
 		cloned = append(cloned, cloneOf(value))
 	}
 	return cloned
+}
+
+// normalizeTargetMediaAdapter 规范化目标上的 media_adapter 字段。
+//
+// 键不存在时从匹配的旧目标继承（防止只改 upstream_model 的客户端把覆盖配置抹掉）；
+// 显式 null 或空对象表示清除目标覆盖（回到继承供应商），字段值 null/"" 表示该字段继承。
+func normalizeTargetMediaAdapter(target, existing *canonical.Value) (*canonical.Value, error) {
+	out := target.Clone()
+	if !out.IsObject() {
+		return out, nil
+	}
+	if raw, present := out.LookupOK("media_adapter"); present {
+		merged, err := mediaadapter.MergeCanonical(nil, raw)
+		if err != nil {
+			return nil, opErr(422, err.Error())
+		}
+		if merged == nil {
+			out.DeleteKey("media_adapter")
+		} else {
+			out.SetKey("media_adapter", merged)
+		}
+		return out, nil
+	}
+	if existing != nil && existing.IsObject() {
+		if prev, ok := existing.LookupOK("media_adapter"); ok && prev != nil && prev.IsObject() && prev.Obj.Len() > 0 {
+			out.SetKey("media_adapter", prev.Clone())
+		}
+	}
+	return out, nil
+}
+
+func mergeModelTargetsPreservingMedia(oldTargets, incoming []*canonical.Value) ([]*canonical.Value, error) {
+	used := make([]bool, len(oldTargets))
+	pickExisting := func(item *canonical.Value, exactOnly bool) *canonical.Value {
+		identity := targetIdentity(item)
+		provider := pyStrOf(lookup(item, "provider"))
+		key := pyStrOf(lookup(item, "key"))
+		for i, old := range oldTargets {
+			if used[i] || old == nil || !old.IsObject() {
+				continue
+			}
+			if targetIdentity(old) == identity {
+				used[i] = true
+				return old
+			}
+		}
+		if exactOnly {
+			return nil
+		}
+		for i, old := range oldTargets {
+			if used[i] || old == nil || !old.IsObject() {
+				continue
+			}
+			if pyStrOf(lookup(old, "provider")) == provider && pyStrOf(lookup(old, "key")) == key {
+				used[i] = true
+				return old
+			}
+		}
+		return nil
+	}
+
+	next := make([]*canonical.Value, 0, len(incoming))
+	for _, item := range incoming {
+		if item == nil || !item.IsObject() {
+			next = append(next, item)
+			continue
+		}
+		existing := pickExisting(item, true)
+		if existing == nil {
+			existing = pickExisting(item, false)
+		}
+		normalized, err := normalizeTargetMediaAdapter(item, existing)
+		if err != nil {
+			return nil, err
+		}
+		next = append(next, normalized)
+	}
+	return next, nil
 }
 
 // isValidRoutingMode 报告路由模式是否合法（与 config 包同一份取值）。

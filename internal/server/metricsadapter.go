@@ -109,7 +109,25 @@ func recordParams(record proxy.MetricRecord) metrics.RecordParams {
 		Stream:          record.Stream,
 		APIFormat:       record.APIFormat,
 		ReasoningEffort: record.ReasoningEffort,
+
+		MediaDownstreamPath: record.MediaDownstreamPath,
+		UpstreamPath:        record.UpstreamPath,
+		UpstreamStatus:      optionalInt64FromInt(record.UpstreamStatus),
+		MediaAdapter:        record.MediaAdapter,
+		MediaProfile:        record.MediaProfile,
+		ErrorStage:          record.ErrorStage,
+		MediaDownloadMS:     record.MediaDownloadMS,
+		MediaTaskID:         record.MediaTaskID,
+		CredentialName:      record.CredentialName,
 	}
+}
+
+func optionalInt64FromInt(v *int) *int64 {
+	if v == nil {
+		return nil
+	}
+	out := int64(*v)
+	return &out
 }
 
 // streamRecordParams 是 runtime.StreamOutcome -> metrics.RecordParams 的搬运。

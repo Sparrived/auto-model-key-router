@@ -234,6 +234,9 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 	}
 	upstreamRoutes := context.Config.UpstreamRoutesForBaseURL(key.BaseURL)
 	upstreamModelID := upstreamModelOr(context.ModelID, key.UpstreamModel)
+	if outcome, handled := h.mediaAdapterAttemptIfEnabled(context, key, upstreamModelID); handled {
+		return outcome
+	}
 
 	// 自定义路由里显式配置了对应方言时，即使模型没开 native_first 也走原生
 	// （proxy_handler.py:446）。
@@ -1026,6 +1029,12 @@ func (h *Handler) recordUpstreamResponse(
 		h.logUpstreamNotOK(context, key, statusCode,
 			upstreamReasonText(content), durationMS, retried)
 	}
+	h.recordKeyHealthFromResponse(context, key, statusCode, headers, content)
+}
+
+// recordKeyHealthFromResponse 是 recordUpstreamResponse 的 key 健康回写部分（单独抽出
+// 供媒体适配路径在记录自己的最终状态指标后复用同一套余额/冷却/恢复规则）。
+func (h *Handler) recordKeyHealthFromResponse(context *RequestContext, key config.KeyConfig, statusCode int, headers http.Header, content []byte) {
 	if statusCode < 400 {
 		// 成功时先看是不是「欠费刚恢复」。顺序不可交换：MarkSuccess 会清掉欠费状态，
 		// 清完再问就永远问不出「它刚刚还是欠费的」。
@@ -1056,7 +1065,7 @@ func (h *Handler) recordUpstreamResponse(
 	}
 	if retryableForPath(context.Path, statusCode) {
 		retryAfter := runtime.RetryAfterSeconds(headers.Get("retry-after"), context.now())
-		context.pool().MarkFailure(context.ModelID, key.Name, &status, retryAfter)
+		context.pool().MarkFailure(context.ModelID, key.Name, &statusCode, retryAfter)
 	}
 }
 
@@ -1397,6 +1406,21 @@ func (h *Handler) recordMetric(context *RequestContext, key config.KeyConfig, re
 	record.Stream = context.IsStream
 	record.APIFormat = endpoint.APIFormat(context.Path)
 	record.ReasoningEffort = context.ReasoningEffort
+	if context.mediaObs.adapted {
+		record.MediaAdapter = context.mediaObs.adapter
+		record.MediaProfile = context.mediaObs.profile
+		record.MediaDownstreamPath = endpoint.APIFormat(context.Path)
+		record.UpstreamPath = context.mediaObs.upstreamPath
+		record.UpstreamStatus = context.mediaObs.upstreamStatus
+		record.ErrorStage = context.mediaObs.errorStage
+		record.MediaDownloadMS = context.mediaObs.downloadMS
+		record.MediaTaskID = context.mediaObs.taskID
+		cred := key.CredentialName
+		if cred == "" {
+			cred = key.Name
+		}
+		record.CredentialName = cred
+	}
 	// 调用日志刻意排在 h.metrics == nil 短路**之前**：指标库是可选装配
 	// （Options.Metrics 可为 nil），而「这次请求真的打了哪个上游、结果如何」是
 	// 运维第一个要看的东西，没有指标库时更不能缺。此时上下文派生字段已经补齐，
@@ -1456,6 +1480,20 @@ func (h *Handler) logUpstreamCall(key config.KeyConfig, record MetricRecord) {
 		attrs = append(attrs, "workspace", record.Workspace)
 	}
 	attrs = append(attrs, usageAttrs(record.Usage)...)
+	if record.MediaAdapter != "" {
+		attrs = append(attrs, "downstream_path", "/v1/"+record.MediaDownstreamPath,
+			"upstream_path", record.UpstreamPath, "media_adapter", record.MediaAdapter,
+			"media_profile", record.MediaProfile, "media_download_ms", record.MediaDownloadMS)
+		if record.ErrorStage != "" {
+			attrs = append(attrs, "error_stage", record.ErrorStage)
+		}
+		if record.MediaTaskID != "" {
+			attrs = append(attrs, "task_id", record.MediaTaskID)
+		}
+		if record.CredentialName != "" {
+			attrs = append(attrs, "credential_name", record.CredentialName)
+		}
+	}
 	h.logger.Info(message, attrs...)
 }
 

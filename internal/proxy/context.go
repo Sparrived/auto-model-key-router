@@ -77,6 +77,10 @@ type RequestContext struct {
 	// now 是本请求使用的时钟，与 Handler 一致（注入便于测试断言耗时字段）。
 	now           func() time.Time
 	upstreamCalls *upstreamCallCounter
+	// mediaNoFallback 为 true 表示本次媒体适配已进入单目标处理（参数拒绝、已发上游、
+	// 解析或下载失败等），禁止 unified/task/端点备选再次提交收费生成。
+	mediaNoFallback bool
+	mediaObs        mediaObsFields
 }
 
 // pool 取回本请求使用的 KeyPool。

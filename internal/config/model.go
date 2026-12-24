@@ -6,6 +6,7 @@ import (
 	"strings"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
+	"github.com/Sparrived/auto-model-key-router/internal/mediaadapter"
 )
 
 // KeyConfig 是模型下的一个可用 key（由 provider key + target 组合而成）。
@@ -15,10 +16,16 @@ type KeyConfig struct {
 	APIKey  string
 	BaseURL string
 	Enabled bool
+	// CredentialName 是供应商下真实的凭据名称（不含 target 重命名或去重后缀）；
+	// 用于统计展示非敏感凭据名，鉴权仍只用 APIKey。
+	CredentialName string
 	// UpstreamRoutes 在 v4 里恒为空：见 RouterConfig 的说明。
 	UpstreamRoutes map[string]string
 	Provider       string
 	UpstreamModel  string
+	// MediaAdapter 是该模型路由目标（models.<id>.targets[]）的媒体协议覆盖；
+	// nil 或字段为 nil 表示继承供应商 media_adapter，显式 "native" 表示禁用继承的转换。
+	MediaAdapter *mediaadapter.Config
 	// MaxConcurrency 是该上游 Key 同时在途请求的上限；0 表示不限制。
 	//
 	// 取自 providers.<id>.keys.<key>，因此同一把上游 Key 被多个模型引用时，
@@ -71,6 +78,8 @@ type ProviderConfig struct {
 	// 0 表示不限制。
 	MaxConcurrency int
 	Capabilities   *canonical.Value
+	// MediaAdapter 是供应商级默认媒体协议适配配置；nil 表示系统默认 native 透传。
+	MediaAdapter *mediaadapter.Config
 }
 
 // RouteTarget 是 unified_model / task 的一个目标（模型 + 可选 key）。
@@ -719,6 +728,10 @@ func parseProviders(raw *canonical.Value) ([]ProviderConfig, map[[2]string]provi
 		if err != nil {
 			return nil, nil, err
 		}
+		providerMediaAdapter, err := mediaadapter.ParseConfig(provider.Lookup("media_adapter"))
+		if err != nil {
+			return nil, nil, errf("供应商 %s 的 %s", providerID, err.Error())
+		}
 		providerConfig := ProviderConfig{
 			ID:             providerID,
 			BaseURL:        normalizedBaseURL,
@@ -726,6 +739,7 @@ func parseProviders(raw *canonical.Value) ([]ProviderConfig, map[[2]string]provi
 			Routes:         routes,
 			MaxConcurrency: providerMaxConcurrency,
 			Capabilities:   providerCapabilities,
+			MediaAdapter:   providerMediaAdapter,
 		}
 		providers = append(providers, providerConfig)
 		for _, keyConfig := range providerConfig.Keys {
@@ -805,15 +819,21 @@ func parseModels(raw *canonical.Value, providerKeys map[[2]string]providerKeyRef
 			if baseName == "" {
 				baseName = providerKey.Key.Name
 			}
+			targetMediaAdapter, maErr := mediaadapter.ParseConfig(target.Lookup("media_adapter"))
+			if maErr != nil {
+				return nil, errf("模型 %s 的目标 %s/%s 的 %s", rawModelID, providerID, keyName, maErr.Error())
+			}
 			keys = append(keys, KeyConfig{
-				Name:    modelKeyName(baseName, providerID),
-				APIKey:  providerKey.Key.APIKey,
-				BaseURL: providerKey.BaseURL,
+				Name:           modelKeyName(baseName, providerID),
+				CredentialName: providerKey.Key.Name,
+				APIKey:         providerKey.Key.APIKey,
+				BaseURL:        providerKey.BaseURL,
 				// target 的 enabled 与 provider key 的 enabled 是「与」关系：
 				// 任一方禁用该 key 都不可用。
 				Enabled:       providerKey.Key.Enabled && targetEnabled,
 				Provider:      providerID,
 				UpstreamModel: upstreamModel,
+				MediaAdapter:  targetMediaAdapter,
 				// 并发上限只属于上游 Key：target 无法覆盖它，否则同一个账号的
 				// 并发口径会随引用它的模型数量漂移。
 				MaxConcurrency: providerKey.Key.MaxConcurrency,
@@ -1726,6 +1746,47 @@ func (c *RouterConfig) Validate() error {
 			if target.target.Key != "" && !targetModel.hasEnabledKey(target.target.Key) {
 				return errf("模型 %s 未配置可用 key: %s", target.target.Model, target.target.Key)
 			}
+		}
+	}
+
+	// 媒体协议适配：追加在既有校验末尾，不影响旧错误文案与顺序。
+	providersByID := make(map[string]*ProviderConfig, len(c.Providers))
+	for i := range c.Providers {
+		provider := &c.Providers[i]
+		providersByID[provider.ID] = provider
+		if provider.MediaAdapter != nil {
+			if err := provider.MediaAdapter.Validate(); err != nil {
+				return errf("供应商 %s 的 %s", provider.ID, err.Error())
+			}
+		}
+	}
+	for _, model := range c.Models {
+		for _, key := range model.Keys {
+			if key.MediaAdapter != nil {
+				if err := key.MediaAdapter.Validate(); err != nil {
+					return errf("模型 %s 的 %s", model.ID, err.Error())
+				}
+			}
+			var providerMA *mediaadapter.Config
+			if provider, ok := providersByID[key.Provider]; ok && provider != nil {
+				providerMA = provider.MediaAdapter
+			}
+			if _, err := mediaadapter.Resolve(providerMA, key.MediaAdapter); err != nil {
+				return errf("模型 %s 目标 %s 的媒体适配配置冲突: %s", model.ID, key.Name, err.Error())
+			}
+		}
+	}
+	return nil
+}
+
+// ProviderByID 按供应商 ID 返回配置指针；不存在返回 nil。
+func (c *RouterConfig) ProviderByID(id string) *ProviderConfig {
+	if c == nil {
+		return nil
+	}
+	for i := range c.Providers {
+		if c.Providers[i].ID == id {
+			return &c.Providers[i]
 		}
 	}
 	return nil

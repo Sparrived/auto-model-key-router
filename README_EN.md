@@ -15,7 +15,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/Go-1.24+-00ADD8?style=flat-square&logo=go" alt="Go Version" />
-  <img src="https://img.shields.io/badge/Release-v8.2.1-blue?style=flat-square" alt="Version" />
+  <img src="https://img.shields.io/badge/Release-v8.2.2-blue?style=flat-square" alt="Version" />
   <img src="https://img.shields.io/badge/Platform-Windows%20|%20macOS%20|%20Linux-lightgrey?style=flat-square" alt="Platform" />
   <img src="https://img.shields.io/badge/Docker-GHCR%20Ready-2496ED?style=flat-square&logo=docker" alt="Docker" />
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License" />
@@ -131,7 +131,7 @@ curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/mas
 
 > Installs to `/usr/local/bin` (falls back to `~/.local/bin` without root privileges). You can specify a version or directory:
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 8.2.1
+> curl -fsSL https://raw.githubusercontent.com/Sparrived/auto-model-key-router/master/scripts/install.sh | sh -s -- --version 8.2.2
 > ```
 
 #### Windows (PowerShell)
@@ -438,6 +438,64 @@ AMKR uses a JSON configuration file (with automatic backward-compatible schema m
 
 </details>
 
+### Media Protocol Adapter (Chat Completions for Images & Videos)
+
+Some media backends (such as Flow2API) only expose `POST /v1/chat/completions` and return `404` on `/v1/images/*` or `/v1/videos`. AMKR can natively convert OpenAI Images and compatible video requests into upstream Chat Completions **per selected route target**, without running any separate conversion service and without HTTP loopback calls.
+
+- **Configuration priority**: `models.<id>.targets[].media_adapter` (field by field) > `providers.<id>.media_adapter` > system default `native`. An omitted/null field inherits; an explicit `"native"` disables an inherited conversion. Defaults are 100% pass-through for all unconfigured providers and models.
+- **Protocols & profiles**: `image_generation`, `image_edit`, and `video_generation` each accept `native` or `chat_completions`. `profile` is `openai` (generic OpenAI Chat) or `flow` (Flow2API parameter and response preset); `response_parser` is `auto`/`generic`/`flow`; `video_task_mode` is `default`/`sync`/`async` (applies only to `chat_completions` video targets; native async video providers keep native behavior).
+- **Safe single submission**: Protocol is decided by configuration, never by probing on 404. Each adapted logical generation makes at most one upstream submission. Unsupported parameters (`mask`, excessive `n`, conflicting fixed `size`, transparent background, paid upscale `quality` tiers, invalid video seconds/resolution) fail with `400` **before** calling upstream. Parse or download failures never trigger cross-key/cross-model retries and never cool down upstream keys.
+- **Managed lifecycle**: Saves via the WebUI (Provider Edit and per-target Media Adapter Override in Route Edit) or Management API (`PUT /api/providers/{id}` with `media_adapter` object/`null`, `PUT /api/routes/{id}` with `targets[].media_adapter`) validate enums and conflicts, preserve unrelated fields, persist with `config_revision`, and hot-reload immediately. Exports/imports and automatic backups include `media_adapter`.
+
+```json
+{
+  "providers": {
+    "flow-local": {
+      "base_url": "http://127.0.0.1:8001",
+      "media_adapter": {
+        "image_generation": "chat_completions",
+        "image_edit": "chat_completions",
+        "video_generation": "chat_completions",
+        "profile": "flow",
+        "response_parser": "auto"
+      },
+      "keys": { "main": { "api_key": "sk-upstream-placeholder" } }
+    }
+  },
+  "models": {
+    "flow-banana-3": {
+      "targets": [
+        {
+          "provider": "flow-local",
+          "key": "main",
+          "upstream_model": "nano-banana-3",
+          "media_adapter": { "image_edit": "chat_completions" }
+        }
+      ]
+    }
+  }
+}
+```
+
+```bash
+# Image generation (standard OpenAI Images response)
+curl -X POST http://127.0.0.1:8000/v1/images/generations \
+  -H "Authorization: Bearer your-local-api-key" \
+  -H "Content-Type: application/json" \
+  -d '{"model":"flow-banana-3","prompt":"a black cat with an orange scarf","size":"1024x1024","response_format":"url"}'
+
+# Video async lifecycle (or append ?wait=true to wait synchronously)
+curl -X POST http://127.0.0.1:8000/v1/videos \
+  -H "Authorization: Bearer your-local-api-key" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: job-001" \
+  -d '{"model":"flow-omni-1.2-flash","prompt":"a cat on a windowsill","seconds":4,"size":"1280x720"}'
+curl http://127.0.0.1:8000/v1/videos/<task_id> -H "Authorization: Bearer your-local-api-key"
+curl http://127.0.0.1:8000/v1/videos/<task_id>/content -H "Authorization: Bearer your-local-api-key" -o out.mp4
+```
+
+Local async video tasks use bounded queues, provider/key concurrency limits, private result storage (never storing API keys or signed upstream URLs in SQLite), strict SSRF-safe media downloads, per-caller ownership checks on every query/download, and restart recovery that never re-submits `in_progress` tasks (`video_amkr_` task IDs never collide with native upstream IDs). Roll back instantly by setting fields to `"native"` or sending `"media_adapter": null` via `PUT /api/providers/{id}`. Full parameter matrix, curl examples, error codes, and security details: [docs/MEDIA_ADAPTER.md](<docs/MEDIA_ADAPTER.md>) (Chinese).
+
 ---
 
 ## 🛠️ Command-Line Interface (CLI)
@@ -475,9 +533,9 @@ AMKR uses a JSON configuration file (with automatic backward-compatible schema m
 | **Models** | `/v1/models` | `GET` | List all configured routed models with at least one enabled key; quota freezes do not change the list, and calls on frozen keys return 503 |
 | **OpenAI Proxy** | `/v1/chat/completions` | `POST` | Chat completions with streaming, tool calling, and reasoning tokens |
 | | `/v1/embeddings` | `POST` | Text embeddings generation |
-| | `/v1/images/*` | `POST` | Image generation and editing pass-through |
+| | `/v1/images/*` | `POST` | Image generation and editing (native pass-through by default; per-target Chat Completions adapter) |
 | | `/v1/audio/*` | `POST` | Speech synthesis (TTS), transcription (STT), and translation |
-| | `/v1/videos/*` | `POST` | Video generation endpoints |
+| | `/v1/videos/*` | `POST` / `GET` | Video generation, status polling, and content download (native pass-through or local async tasks) |
 | | `/v1/rerank` | `POST` | Document reranking endpoint |
 | Tavily | `/search`, `/v1/search` | `POST` | Search via `tavily-search` by default |
 | **Claude Code** | `/v1/messages` | `POST` | Anthropic Messages protocol forwarding with cache token accounting |
@@ -534,6 +592,7 @@ npm run build    # updates the repository-root webui/; commit the generated asse
 - [CLI Reference Manual (CLI.md)](<docs/CLI.md>)
 - [HTTP API Reference (API.md)](<docs/API.md>)
 - [Workspace Design Architecture (WORKSPACE.md)](<docs/WORKSPACE.md>)
+- [Media Protocol Adapter Guide (MEDIA_ADAPTER.md)](<docs/MEDIA_ADAPTER.md>) (Chinese)
 - [Embedded Workspace Panel Guide (PANEL.md)](<docs/PANEL.md>)
 - [Subscription & CPA Quota Research (SUBSCRIPTION-QUOTA.md)](<docs/SUBSCRIPTION-QUOTA.md>)
 - [Release Changelog (CHANGELOG.md)](<CHANGELOG.md>)

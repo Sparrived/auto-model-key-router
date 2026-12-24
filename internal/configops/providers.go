@@ -8,6 +8,7 @@ import (
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
+	"github.com/Sparrived/auto-model-key-router/internal/mediaadapter"
 )
 
 // CreateProviderOptions 是 CreateProvider 的可选参数。
@@ -16,6 +17,7 @@ import (
 // 负数会被配置校验拒掉（见 applyMaxConcurrency）。
 type CreateProviderOptions struct {
 	MaxConcurrency *int
+	MediaAdapter   *canonical.Value
 }
 
 // CreateProvider 新建一个供应商并返回它。
@@ -45,6 +47,15 @@ func CreateProvider(data *canonical.Value, providerID, baseURL string, options C
 		canonical.ObjectPair{Key: "keys", Value: canonical.NewObject()},
 	)
 	applyMaxConcurrency(provider, options.MaxConcurrency)
+	if options.MediaAdapter != nil {
+		merged, err := mediaadapter.MergeCanonical(nil, options.MediaAdapter)
+		if err != nil {
+			return nil, opErr(422, err.Error())
+		}
+		if merged != nil {
+			provider.SetKey("media_adapter", merged)
+		}
+	}
 	all.SetKey(id, provider)
 	return provider, nil
 }
@@ -76,6 +87,10 @@ type UpdateProviderOptions struct {
 	UpdateRoutes bool
 	// MaxConcurrency 为 nil 表示本次不改这项；0 表示清除上限。
 	MaxConcurrency *int
+	// MediaAdapter 与 UpdateMediaAdapter 表达媒体协议默认配置：未传键不改；
+	// 显式 null 清空整块（回到系统默认 native）；对象按字段合并，字段为 null/"" 时删除该字段。
+	MediaAdapter       *canonical.Value
+	UpdateMediaAdapter bool
 }
 
 // UpdateProvider 修改供应商，返回最终 ID（改名时是新 ID）。
@@ -136,6 +151,17 @@ func UpdateProvider(data *canonical.Value, providerID string, options UpdateProv
 		}
 	}
 	applyMaxConcurrency(provider, options.MaxConcurrency)
+	if options.UpdateMediaAdapter {
+		merged, err := mediaadapter.MergeCanonical(lookup(provider, "media_adapter"), options.MediaAdapter)
+		if err != nil {
+			return "", opErr(422, err.Error())
+		}
+		if merged == nil {
+			provider.DeleteKey("media_adapter")
+		} else {
+			provider.SetKey("media_adapter", merged)
+		}
+	}
 	if targetID != providerID {
 		moved, _ := all.LookupOK(providerID)
 		all.DeleteKey(providerID)
