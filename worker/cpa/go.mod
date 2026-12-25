@@ -4,7 +4,7 @@ go 1.26.10
 
 require (
 	github.com/gin-gonic/gin v1.10.1
-	github.com/router-for-me/CLIProxyAPI/v8 v8.1.37
+	github.com/router-for-me/CLIProxyAPI/v8 v8.1.38
 	github.com/sirupsen/logrus v1.9.3
 	golang.org/x/crypto v0.58.0
 )
