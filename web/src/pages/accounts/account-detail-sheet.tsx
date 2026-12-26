@@ -41,6 +41,18 @@ export type DetailTarget =
   | { kind: "direct"; entry: CPASubscription }
   | { kind: "key"; entry: ProviderAccountResource };
 
+const cooldownReasons: Record<string, string> = {
+  credential_quota: "账号额度耗尽",
+  quota: "额度或请求限流",
+  transient_rate_limit: "临时限流",
+  transient_error: "上游暂时故障",
+  unauthorized: "认证失败",
+  invalid_grant: "授权失效",
+  payment_required: "余额不足或支付受限",
+  cloudflare_challenge: "上游要求验证",
+  model_not_supported: "模型不受支持",
+};
+
 export interface AccountDetailSheetProps {
   target: DetailTarget | null;
   open: boolean;
@@ -59,6 +71,7 @@ export interface AccountDetailSheetProps {
   accountAction?: string;
   onChangeAccountStatus?: (instance: CPAAccountInstance, account: CPAAccount) => void;
   onResetAccountRouting?: (instance: CPAAccountInstance, account: CPAAccount) => void;
+  onRecheckQuota?: (instance: CPAAccountInstance, account: CPAAccount) => void;
   // 重置卡按需状态
   resetInfo?: CPAResetCreditsInfo | null;
   resetHidden?: boolean;
@@ -142,6 +155,7 @@ export function AccountDetailSheet({
   accountAction = "",
   onChangeAccountStatus,
   onResetAccountRouting,
+  onRecheckQuota,
   resetInfo,
   resetHidden = false,
   resetLoading = false,
@@ -164,7 +178,10 @@ export function AccountDetailSheet({
     const thresholds = effectiveThresholds(settings, policies, "cpa_instance", instance.id);
     const totalCalls = (Number(account.success) || 0) + (Number(account.failed) || 0);
     const supportedReset = ["codex", "claude"].includes(String(account.provider || "").toLowerCase());
+    const canRecheck = account.supports_quota || supportedReset;
     const busyAccount = accountAction.startsWith(`${instance.id}:${authIndex}:`);
+    const observed = account.windows?.[0];
+    const cooldowns = Array.isArray(account.cooldowns) ? account.cooldowns : [];
 
     // 分资源/模型组
     const groups = new Map<string, typeof windows>();
@@ -232,6 +249,35 @@ export function AccountDetailSheet({
             {account.quota_below_floor ? <Badge tone="warn">低于底限</Badge> : null}
             {account.email && account.email !== title ? <span className="ml-1 text-meta text-ink-3">{account.email}</span> : null}
           </div>
+
+          {cooldowns.length || canRecheck ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-panel border border-rule bg-panel p-3">
+              <div className="min-w-0 flex-1 space-y-1 text-meta text-ink-2">
+                {cooldowns.map((item, index) => (
+                  <div key={index} className="break-words">
+                    {item?.model_key || "CPA"} · {cooldownReasons[item?.reason ?? ""] ?? "冷却原因未知"}
+                    {item?.retry_at ? ` · 预计 ${formatDateTime(item.retry_at)} 可重试` : ""}
+                  </div>
+                ))}
+                {observed?.observed_at ? (
+                  <div>{observed.source === "passive" ? "被动快照" : "上次检测"}：{formatDateTime(observed.observed_at)}</div>
+                ) : null}
+                {canRecheck ? (
+                  <p className="text-[11px] text-ink-3">确认额度恢复后才解除额度限制，不会强制清除其他冷却。</p>
+                ) : null}
+              </div>
+              {onRecheckQuota && canRecheck ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  leadingIcon={<RefreshCw aria-hidden className="size-3.5" />}
+                  loading={busyAccount && accountAction.endsWith(":recheck")}
+                  disabled={resetLoading || Boolean(accountAction) || !authIndex || account.disabled}
+                  onClick={() => onRecheckQuota(instance, account)}
+                >重新检测</Button>
+              ) : null}
+            </div>
+          ) : null}
 
           <Tabs defaultValue="quota">
             <TabsList aria-label="账号详情分区" className="max-w-full overflow-x-auto">
@@ -325,7 +371,7 @@ export function AccountDetailSheet({
                       size="sm"
                       variant="secondary"
                       leadingIcon={<RotateCcw aria-hidden className="size-3.5" />}
-                      disabled={Boolean(accountAction) || !authIndex}
+                      disabled={resetLoading || Boolean(accountAction) || !authIndex}
                       loading={accountAction === `${instance.id}:${authIndex}:reset`}
                       onClick={() => onResetAccountRouting(instance, account)}
                     >
@@ -336,7 +382,7 @@ export function AccountDetailSheet({
                     <Button
                       size="sm"
                       variant={account.disabled ? "secondary" : "danger-ghost"}
-                      disabled={Boolean(accountAction) || !authIndex || !account.name}
+                      disabled={resetLoading || Boolean(accountAction) || !authIndex || !account.name}
                       loading={busyAccount && accountAction.endsWith(":status")}
                       onClick={() => onChangeAccountStatus(instance, account)}
                     >
@@ -368,7 +414,7 @@ export function AccountDetailSheet({
                         <Button
                           size="sm"
                           variant="danger-ghost"
-                          disabled={resetLoading || resetInfo.eligible === false || (resetInfo.redeemable_count ?? resetInfo.available_count ?? 0) <= 0}
+                          disabled={resetLoading || Boolean(accountAction) || resetInfo.eligible === false || (resetInfo.redeemable_count ?? resetInfo.available_count ?? 0) <= 0}
                           loading={resetLoading}
                           onClick={() => onUseResetCredit(instance, account)}
                         >

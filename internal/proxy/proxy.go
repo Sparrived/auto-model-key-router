@@ -167,7 +167,8 @@ type UpstreamClient interface {
 // 否则就成了反向依赖。observer 为 nil 表示不启用（测试默认），此时行为与改动前
 // 逐字一致。
 type QuotaObserver interface {
-	ObserveUpstreamQuota(providerID, keyName string, headers http.Header)
+	// 请求起点用于识别重置前发出、重置后才返回的旧响应。
+	ObserveUpstreamQuotaAt(providerID, keyName string, headers http.Header, started time.Time)
 }
 
 // 编译期断言：internal/upstream 的客户端满足本接缝。

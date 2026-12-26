@@ -28,8 +28,7 @@ import (
 //  3. **L3 被动信号**：代理请求路径拿到上游响应头后只投递一个信号，由后台循环合并
 //     处理（请求路径绝不写盘、不评估、不长时间持锁）。
 //
-// 判定的唯一出口是 applyReportLocked：三种触发源产出的都是同一份「账号资源读数」或
-// 等价的窗口信号，规则只在那一处实现，避免「巡检冻了、页面又解了」这种自相矛盾。
+// 完整报告和用卡后的定向复查共用账号判定；只有完整报告可以清理失效的关联。
 
 const (
 	// quotaFreezeFallbackTTL 是拿不到 reset_at 时的冻结时长。
@@ -102,10 +101,13 @@ type QuotaInstanceLink struct {
 	InstanceID string
 	// EnabledAccounts 是该实例的启用账号数（L3 只看这一个数）。
 	EnabledAccounts int
+	// 只有一个启用账号时，响应头才能和该账号的主动读数排序。
+	singleAccount string
 }
 
 // quotaSignal 是 L3 投递的一条信号：只带「哪把 Key + 哪些触发冻结的窗口」。
 type quotaSignal struct {
+	ObservedAt time.Time
 	ProviderID string
 	KeyName    string
 	Windows    []quota.Window
@@ -119,10 +121,7 @@ type quotaSignal struct {
 //     所以它在 evalMu 之外：页面即时评估（ApplyReport）只等「应用判定」这一小段，
 //     不会陪一次完整的网络扇出一起等；
 //   - evalMu：判定应用互斥。三条触发源（巡检、页面、L3）写冻结表时同一时刻只有
-//     一个在应用，避免同一份内存状态被两个 goroutine 交错改写。采集与判定拆开后，
-//     页面读数可能在巡检采集中途先落盘（两份读数来自同一批上游、相差几秒），最终
-//     状态以「后应用的那份」为准，下一轮巡检会收敛；这是用「最多晚一轮」换「页面
-//     永不陪 60 秒扇出等待」的有意取舍；
+//     一个在应用。按账号记录采集起点，慢请求即使最后返回也不能推翻更新的读数；
 //   - mu：状态与关联表的读写锁，保护 lastEvaluatedAt/lastError/links/signalSeen，
 //     只做内存赋值；
 //   - store 自己的锁：冻结表的持久化，落盘在它内部完成。
@@ -146,11 +145,13 @@ type QuotaGuard struct {
 	// 而不是等到下一次巡检（默认 60 秒）才发现。
 	expiryWake chan struct{}
 
-	collectMu sync.Mutex
-	evalMu    sync.Mutex
-	lastEval  QuotaEvaluation
+	collectMu    sync.Mutex
+	evalMu       sync.Mutex
+	lastEval     QuotaEvaluation
+	observations map[quotaSubject]quotaObservation // 仅在 evalMu 内访问。
 
 	mu              sync.Mutex
+	rechecks        chan cpaRecheckTarget // 只在 Run 存活期间接收用卡后的短期复查。
 	lastEvaluatedAt time.Time
 	lastError       string
 	links           map[string]QuotaInstanceLink
@@ -170,16 +171,17 @@ func NewQuotaGuard(opts QuotaGuardOptions) *QuotaGuard {
 		now = time.Now
 	}
 	return &QuotaGuard{
-		server:     opts.Server,
-		store:      opts.Store,
-		config:     opts.Config,
-		logger:     logger,
-		now:        now,
-		trigger:    make(chan struct{}, 1),
-		signals:    make(chan quotaSignal, quotaSignalBuffer),
-		expiryWake: make(chan struct{}, 1),
-		links:      map[string]QuotaInstanceLink{},
-		signalSeen: map[string]time.Time{},
+		server:       opts.Server,
+		store:        opts.Store,
+		config:       opts.Config,
+		logger:       logger,
+		now:          now,
+		trigger:      make(chan struct{}, 1),
+		signals:      make(chan quotaSignal, quotaSignalBuffer),
+		expiryWake:   make(chan struct{}, 1),
+		links:        map[string]QuotaInstanceLink{},
+		signalSeen:   map[string]time.Time{},
+		observations: make(map[quotaSubject]quotaObservation),
 	}
 }
 
@@ -230,6 +232,17 @@ func (g *QuotaGuard) Run(ctx context.Context) {
 	if g == nil {
 		return
 	}
+	var retries sync.WaitGroup
+	rechecks := make(chan cpaRecheckTarget, 16)
+	g.mu.Lock()
+	g.rechecks = rechecks
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		g.rechecks = nil
+		g.mu.Unlock()
+		retries.Wait()
+	}()
 	// 启动先把已经到期的记录清理掉（状态文件可能跨越了一次停机）；再立即评估一次：
 	// 不阻塞调用方（装配层本来就是 go Run）。
 	g.releaseExpired()
@@ -254,6 +267,14 @@ func (g *QuotaGuard) Run(ctx context.Context) {
 			if g.enabled() {
 				g.Evaluate(ctx)
 			}
+		case target := <-rechecks:
+			stopTimer(inspectTimer)
+			stopTimer(expiryTimer)
+			retries.Add(1)
+			go func() {
+				defer retries.Done()
+				g.retryCPAQuota(ctx, target)
+			}()
 		case signal := <-g.signals:
 			stopTimer(inspectTimer)
 			stopTimer(expiryTimer)
@@ -269,7 +290,10 @@ func (g *QuotaGuard) Run(ctx context.Context) {
 			}
 		case <-expiry:
 			stopTimer(inspectTimer)
-			g.releaseExpired()
+			if g.releaseExpired() > 0 && g.enabled() {
+				// 尤其是多账号实例：首个账号预计恢复时就复核，不必等到最晚的窗口。
+				g.Evaluate(ctx)
+			}
 		}
 	}
 }
@@ -399,15 +423,13 @@ func (g *QuotaGuard) Evaluate(ctx context.Context) QuotaEvaluation {
 		return QuotaEvaluation{EvaluatedAt: g.now(), Skipped: true, Error: err.Error()}
 	}
 
-	// 先完成冻结评估并释放评估锁，再写快照。后台无需读取历史或生成图表。
-	defer g.server.trackQuota(ctx, report, false)
-	g.evalMu.Lock()
-	defer g.evalMu.Unlock()
-	cfg = g.currentConfig()
-	if cfg == nil || cfg.QuotaFreezeIntervalSeconds <= 0 {
-		return QuotaEvaluation{Skipped: true}
+	// 远端写操作仅由后台巡检或显式 POST 触发，不能让页面 GET 改写 CPA 路由。
+	evaluation := g.ApplyReport(report)
+	if !evaluation.Skipped {
+		g.recoverCPACooldowns(ctx, report.Instances)
 	}
-	return g.applyReportLocked(cfg, report)
+	g.server.trackQuota(ctx, report, false)
+	return evaluation
 }
 
 // ApplyReport 用一份**已有**读数评估（页面刷新走这里，复用刚扇出的结果）。
@@ -450,10 +472,12 @@ func (g *QuotaGuard) collect(ctx context.Context, cfg *config.RouterConfig) (cpa
 	if err != nil {
 		return cpaAccountsReport{}, err
 	}
-	return g.server.collectAccountsReport(ctx, cfg, instances), nil
+	report := g.server.collectAccountsReport(ctx, cfg, instances)
+	g.probeRestrictedAccounts(ctx, cfg, report.Instances)
+	return report, nil
 }
 
-// applyReportLocked 是全部判定规则的唯一实现；调用方必须持有 evalMu。
+// applyReportLocked 应用完整报告；调用方必须持有 evalMu。
 //
 // 判定顺序有意义：先订阅条目、再实例级联动、最后清理失效记录。订阅规则只解冻自己
 // 那一层的冻结（subscription/upstream），实例级冻结交给实例规则——同一个 Key 可能
@@ -471,10 +495,14 @@ func (g *QuotaGuard) applyReportLocked(cfg *config.RouterConfig, report cpaAccou
 		providers[provider.ID] = provider
 	}
 	links, providersByInstance := instanceLinkIndex(cfg, report.Instances)
+	// 清理已移除账号的观测，实例读取失败时仍保留上次的防乱序记录。
+	seen := make(map[quotaSubject]bool)
 
 	// —— 1. 订阅类账号资源：条目级判定 ——
 
 	for _, entry := range report.Subscriptions {
+		subject := quotaSubject{provider: entry.ProviderID, account: entry.KeyName}
+		seen[subject] = true
 		policy := effectiveQuotaFreezePolicy(cfg, quotaFreezeScopeSubscription, entry.ProviderID+"/"+entry.KeyName)
 		if !policy.Enabled {
 			// 账号策略明确关闭自动冻结：不新建，并清掉这条订阅规则此前下的结论。
@@ -486,7 +514,10 @@ func (g *QuotaGuard) applyReportLocked(cfg *config.RouterConfig, report cpaAccou
 			// 无意见：读不到不等于有余额，不动现状。
 			continue
 		}
-		triggered := quota.TriggerWindows(quotaWindowsFromCPA(entry.Windows), policy.Thresholds)
+		state, triggered := g.observeLocked(subject, entry.ObservedAt, entry.Windows, false, policy.Thresholds)
+		if state == "unknown" {
+			continue
+		}
 		if len(triggered) > 0 {
 			expiresAt, ok := freezeExpiresAt(now, triggered)
 			if !ok {
@@ -524,8 +555,13 @@ func (g *QuotaGuard) applyReportLocked(cfg *config.RouterConfig, report cpaAccou
 	// —— 2. CPA 实例级联动：全部启用账号都至少有一个触发窗口才冻 ——
 
 	configuredInstances := make(map[string]bool, len(report.Instances))
+	unreachable := make(map[string]bool)
 	for _, instance := range report.Instances {
 		configuredInstances[instance.ID] = true
+		unreachable[instance.ID] = !instance.OK
+		for _, account := range instance.Accounts {
+			seen[cpaSubject(instance.ID, account)] = true
+		}
 		linked := providersByInstance[instance.ID]
 		policy := effectiveQuotaFreezePolicy(cfg, quotaFreezeScopeCPAInstance, instance.ID)
 		if !policy.Enabled {
@@ -546,53 +582,14 @@ func (g *QuotaGuard) applyReportLocked(cfg *config.RouterConfig, report cpaAccou
 			// 实例没有启用账号：没有判定对象，同样无意见。
 			continue
 		}
-		if instanceQuotaUncertain(enabled) {
-			// 有账号额度读取失败（quota_error）：既不能证明「全部触发」，也不能
-			// 证明「有余额」，保持现状（设计稿 2 的「无意见」）。
-			continue
+		decision := g.instanceDecisionLocked(instance, enabled, policy.Thresholds, now)
+		if len(linked) != 0 {
+			evaluation.Changed += g.applyInstanceLocked(cfg, instance, decision, len(enabled), policy)
 		}
-		allTriggered, account, window, trigger := instanceTrigger(enabled, policy.Thresholds)
-		if allTriggered {
-			expiresAt, ok := freezeExpiresAt(now, []quota.Window{window})
-			if !ok {
-				// 触发窗口的 reset_at 已经过去：不拿过期读数冻整台实例。
-				continue
-			}
-			threshold := windowTriggerThreshold(window, policy.Thresholds, trigger)
-			for _, providerID := range linked {
-				for _, key := range providers[providerID].Keys {
-					if !key.Enabled {
-						continue
-					}
-					evaluation.Changed += g.upsertFreeze(quota.Freeze{
-						ProviderID:  providerID,
-						KeyName:     key.Name,
-						Vendor:      instanceLabel(instance),
-						Scope:       "cpa_instance",
-						Source:      "account_resource",
-						Account:     account,
-						InstanceID:  instance.ID,
-						WindowKey:   window.Key,
-						WindowLabel: window.Label,
-						Remaining:   window.Remaining,
-						Status:      window.Status,
-						Trigger:     trigger,
-						Threshold:   threshold,
-						Whitelist:   policy.Whitelist,
-						ResetAt:     window.ResetAt,
-						FrozenAt:    now,
-						ExpiresAt:   expiresAt,
-						Reason:      instanceTriggeredReason(instance, len(enabled), window, trigger, threshold),
-					})
-				}
-			}
-			continue
-		}
-		// 至少一个启用账号恢复：解冻该实例关联供应商的实例级与上游信号冻结。
-		for _, providerID := range linked {
-			for _, key := range providers[providerID].Keys {
-				evaluation.Changed += g.releaseFreeze(providerID, key.Name, "cpa_instance", "upstream")
-			}
+	}
+	for subject, observation := range g.observations {
+		if !seen[subject] && !unreachable[subject.instance] && now.Sub(observation.at) > cpaAccountsBudget {
+			delete(g.observations, subject)
 		}
 	}
 
@@ -693,6 +690,10 @@ func (g *QuotaGuard) releaseFreeze(providerID, keyName string, scopes ...string)
 	if !released {
 		return 0
 	}
+	// 自动恢复不建立手工抑制，也不让旧一轮的去抖吞掉下一次真实耗尽。
+	g.mu.Lock()
+	delete(g.signalSeen, providerID+"/"+keyName)
+	g.mu.Unlock()
 	g.logger.Info("额度冻结已解除",
 		"provider_id", providerID, "key_name", keyName,
 		"scope", freeze.Scope, "reason", "账号资源观测到额度恢复")
@@ -712,6 +713,11 @@ func (g *QuotaGuard) releaseFreeze(providerID, keyName string, scopes ...string)
 // 关联表就绪后：已关联 CPA 实例（含单账号）走 cpa_instance 策略，未关联实例才走
 // subscription 策略——与 applyReportLocked 的两层规则保持一致。
 func (g *QuotaGuard) ObserveUpstreamQuota(providerID, keyName string, headers http.Header) {
+	g.ObserveUpstreamQuotaAt(providerID, keyName, headers, g.nowTime())
+}
+
+// ObserveUpstreamQuotaAt 按上游调用起点排序，避免慢响应在订阅提前重置后重新冻结账号。
+func (g *QuotaGuard) ObserveUpstreamQuotaAt(providerID, keyName string, headers http.Header, started time.Time) {
 	if g == nil || g.store == nil {
 		return
 	}
@@ -735,7 +741,7 @@ func (g *QuotaGuard) ObserveUpstreamQuota(providerID, keyName string, headers ht
 		return
 	}
 	select {
-	case g.signals <- quotaSignal{ProviderID: providerID, KeyName: keyName, Windows: triggered}:
+	case g.signals <- quotaSignal{ObservedAt: started, ProviderID: providerID, KeyName: keyName, Windows: triggered}:
 	default:
 		// 缓冲满：丢弃。信号不是事实来源，下一轮巡检会把状态重新算对。
 	}
@@ -768,6 +774,19 @@ func (g *QuotaGuard) handleSignal(signal quotaSignal) {
 	if signal.ProviderID == "" || signal.KeyName == "" || len(signal.Windows) == 0 {
 		return
 	}
+	g.evalMu.Lock()
+	defer g.evalMu.Unlock()
+	link, linked, linksReady := g.instanceLink(signal.ProviderID)
+	subject := quotaSubject{provider: signal.ProviderID, account: signal.KeyName}
+	if linked {
+		subject = quotaSubject{instance: link.InstanceID, account: link.singleAccount}
+	}
+	if signal.ObservedAt.IsZero() {
+		signal.ObservedAt = g.now()
+	}
+	if signal.ObservedAt.Before(g.observations[subject].at) {
+		return
+	}
 	// 处于手工抑制窗口内：不再处理。放在去抖之前，这样解冻后紧跟着的一条新信号
 	// 仍然能被立刻处理，不会被「刚才冻过」的去抖表格挡掉。
 	if g.store.Suppressed(signal.ProviderID, signal.KeyName) {
@@ -777,15 +796,11 @@ func (g *QuotaGuard) handleSignal(signal quotaSignal) {
 	// 耗尽时必须把记录升级成 hard，否则白名单模型会一直绕过已经见底的 Key。反过来，
 	// 已有 hard 记录不会被一条 threshold 信号降级。
 	existing, alreadyFrozen := g.store.Get(signal.ProviderID, signal.KeyName)
-	if alreadyFrozen && existing.Trigger != "threshold" {
-		return
-	}
 	if !alreadyFrozen && !g.markSignalSeen(signal) {
 		// 新冻结才需要去抖；已有提前冻结要允许后续 hard 信号升级，不能被
 		// 同一把 Key 刚才的 threshold 信号挡掉。
 		return
 	}
-	link, linked, linksReady := g.instanceLink(signal.ProviderID)
 	if !linksReady {
 		// 关联关系尚未评估出来：沿用原有保守路径，先要求一次即时重评估（评估层
 		// 会按账号策略落盘），不拿未知的实例归属直接冻结。
@@ -815,10 +830,6 @@ func (g *QuotaGuard) handleSignal(signal quotaSignal) {
 		return
 	}
 	trigger := triggerKindForWindows(triggered, policy.Thresholds)
-	if alreadyFrozen && trigger != "hard" {
-		// 已有提前冻结 + 新的提前冻结信号：计时器、窗口与原因都已存在，无需重写。
-		return
-	}
 	now := g.now()
 	expiresAt, ok := freezeExpiresAt(now, triggered)
 	if !ok {
@@ -830,6 +841,11 @@ func (g *QuotaGuard) handleSignal(signal quotaSignal) {
 		// 已有冻结时，硬性信号即使带着过去的 reset_at，也必须把记录升级成 hard；
 		// 到期时间沿用原记录（Upsert 会保留更早的值），不凭过期读数延长冻结。
 		expiresAt = existing.ExpiresAt
+	}
+	g.recordLimitedLocked(subject, signal.ObservedAt, triggered)
+	if alreadyFrozen && (existing.Trigger != "threshold" || trigger != "hard") {
+		// 先推进时间戳，避免更早发出的健康读数解掉刚刚再次确认的限制。
+		return
 	}
 	window := reasonWindowForTrigger(triggered, policy.Thresholds, trigger)
 	threshold := windowTriggerThreshold(window, policy.Thresholds, trigger)
@@ -967,7 +983,9 @@ func quotaWindowsFromCPA(windows []cpaQuotaWindow) []quota.Window {
 	for _, window := range windows {
 		out = append(out, quota.Window{
 			Key:       window.Key,
+			Group:     window.Group,
 			Raw:       firstNonEmpty(window.Window, window.Key),
+			Minutes:   window.WindowMinutes,
 			Label:     firstNonEmpty(window.Label, window.Window, window.Key),
 			Remaining: window.Remaining,
 			ResetAt:   quota.ParseResetText(window.ResetAt),
@@ -1259,47 +1277,12 @@ func windowTriggerReason(window quota.Window, trigger string, threshold float64)
 
 // instanceTriggeredReason 是实例级冻结的原因文本。
 func instanceTriggeredReason(instance cpaInstanceAccountReport, accountCount int, window quota.Window, trigger string, threshold float64) string {
-	state := "额度均已用尽"
+	state := "均触发额度限制"
 	if trigger == "threshold" {
 		state = "额度均已低于冻结底限"
 	}
 	return fmt.Sprintf("CPA 实例 %s 内 %d 个启用账号%s；%s",
 		instanceLabel(instance), accountCount, state, windowTriggerReason(window, trigger, threshold))
-}
-
-// instanceTrigger 判定实例内**全部**启用账号是否都至少有一个触发窗口（硬性耗尽或
-// 低于底限）。
-//
-// 返回值里的 account/window 是写进冻结记录的「触发者」：取最晚重置的那个账号窗口，
-// 让界面上的原因与到期时间对得上；trigger 汇总所有账号的所有触发窗口——只要其中
-// 有一个是硬性耗尽，整次冻结就按 hard 处理，模型白名单不能豁免。
-func instanceTrigger(accounts []cpaAccount, thresholds quota.Thresholds) (bool, string, quota.Window, string) {
-	if len(accounts) == 0 {
-		return false, "", quota.Window{}, ""
-	}
-	var chosen quota.Window
-	chosenAccount := ""
-	trigger := ""
-	for _, account := range accounts {
-		triggered := quota.TriggerWindows(quotaWindowsFromCPA(account.Windows), thresholds)
-		if len(triggered) == 0 {
-			// 有一个账号还有额度：实例整体不算触发。
-			return false, "", quota.Window{}, ""
-		}
-		if accountTrigger := triggerKindForWindows(triggered, thresholds); accountTrigger == "hard" {
-			trigger = "hard"
-		} else if trigger == "" {
-			trigger = accountTrigger
-		}
-		window := latestResetWindow(triggered)
-		if chosenAccount == "" ||
-			window.ResetAt.After(chosen.ResetAt) ||
-			(window.ResetAt.Equal(chosen.ResetAt) && window.Remaining < chosen.Remaining) {
-			chosen = window
-			chosenAccount = accountLabel(account)
-		}
-	}
-	return true, chosenAccount, chosen, trigger
 }
 
 // instanceAllHardExhausted 判定实例内**全部**启用账号是否都至少有一个硬性耗尽窗口。
@@ -1357,19 +1340,6 @@ func enabledAccounts(accounts []cpaAccount) []cpaAccount {
 	return enabled
 }
 
-// instanceQuotaUncertain 报告实例内是否有启用账号的额度读数不可用（quota_error）。
-//
-// 这类账号既不能证明「全部账号都触发」，也不能证明「有余额」：实例级规则必须保持
-// 现状，不能把「读不到」当成「有余额」而解掉已经成立的冻结（设计稿 2）。
-func instanceQuotaUncertain(accounts []cpaAccount) bool {
-	for _, account := range accounts {
-		if strings.TrimSpace(account.QuotaError) != "" {
-			return true
-		}
-	}
-	return false
-}
-
 // instanceLinkIndex 算出「供应商 → CPA 实例」的关联读数与「实例 → 供应商列表」。
 //
 // 关联判据只有 base_url 相等（归一化后）：不猜 127.0.0.1 与 localhost 是同机、也不
@@ -1394,10 +1364,12 @@ func instanceLinkIndex(cfg *config.RouterConfig, instances []cpaInstanceAccountR
 		if !ok {
 			continue
 		}
-		links[provider.ID] = QuotaInstanceLink{
-			InstanceID:      instance.ID,
-			EnabledAccounts: len(enabledAccounts(instance.Accounts)),
+		enabled := enabledAccounts(instance.Accounts)
+		link := QuotaInstanceLink{InstanceID: instance.ID, EnabledAccounts: len(enabled)}
+		if len(enabled) == 1 {
+			link.singleAccount = cpaSubject(instance.ID, enabled[0]).account
 		}
+		links[provider.ID] = link
 		providersByInstance[instance.ID] = append(providersByInstance[instance.ID], provider.ID)
 	}
 	for instanceID := range providersByInstance {

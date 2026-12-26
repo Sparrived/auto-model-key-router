@@ -11,12 +11,14 @@ import (
 
 // Window 是一个额度窗口的归一读法。
 //
-// 字段口径与账号资源页的 cpaQuotaWindow 一致（那边是「展示层」的窗口，多了分组、
-// 说明、来源）：同一份上游信号在两处必须给出同一个 remaining / reset_at，因此解析
+// 字段口径与账号资源页的 cpaQuotaWindow 一致（那边是「展示层」的窗口，多了说明、
+// 来源）：同一份上游信号在两处必须给出同一个 remaining / reset_at，因此解析
 // 只有这一份实现。
 type Window struct {
 	// Key 是窗口的稳定标识，如 claude/5h、codex/primary、codex/bengalfox-primary。
 	Key string
+	// 同名窗口可能分属不同模型组，复查时不能用另一组的余额证明本组已恢复。
+	Group string
 	// Raw 是上游原始窗口名（如 5h / weekly / primary），供底限判定按窗口语义分档。
 	Raw string
 	// Minutes 是上游明确给出的窗口长度。primary 可能是 5 小时、24 小时或 7 天，不能靠位置推断。

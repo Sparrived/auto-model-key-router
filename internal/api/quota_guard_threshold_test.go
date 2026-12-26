@@ -194,11 +194,11 @@ func TestQuotaGuardInstanceThresholdPreFreeze(t *testing.T) {
 	if freeze.Scope != "cpa_instance" || freeze.Trigger != "threshold" {
 		t.Errorf("实例级提前冻结的 scope/trigger 不对: %+v", freeze)
 	}
-	if freeze.Threshold != 0.1 || freeze.WindowKey != "claude/7d" {
-		t.Errorf("触发者应取最晚 reset 的 7d 窗口（底限 10%%）: %+v", freeze)
+	if freeze.Threshold != 0.05 || freeze.WindowKey != "claude/5h" {
+		t.Errorf("触发者应取最早可恢复账号的 5h 窗口（底限 5%%）: %+v", freeze)
 	}
-	if !freeze.ExpiresAt.Equal(secondReset) {
-		t.Errorf("到期时间应精确等于最晚 reset_at，实际 %v", freeze.ExpiresAt)
+	if !freeze.ExpiresAt.Equal(firstReset) {
+		t.Errorf("应在首个账号预计可用时复查，实际 %v", freeze.ExpiresAt)
 	}
 
 	// 一个账号恢复额度：实例级冻结解除。

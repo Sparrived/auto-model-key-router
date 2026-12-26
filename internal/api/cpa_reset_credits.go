@@ -111,14 +111,15 @@ type cpaResetCredit struct {
 
 // cpaResetCreditUseResult 是 POST /api/cpa-reset-credits/use 的响应。
 type cpaResetCreditUseResult struct {
-	Instance  string          `json:"instance"`
-	AuthIndex string          `json:"auth_index"`
-	Provider  string          `json:"provider"`
-	RequestID string          `json:"request_id,omitempty"`
-	Credit    *cpaResetCredit `json:"credit,omitempty"`
-	Outcome   string          `json:"outcome"`
-	Reason    string          `json:"reason,omitempty"`
-	Cleared   []string        `json:"cleared"`
+	Instance  string           `json:"instance"`
+	AuthIndex string           `json:"auth_index"`
+	Provider  string           `json:"provider"`
+	RequestID string           `json:"request_id,omitempty"`
+	Credit    *cpaResetCredit  `json:"credit,omitempty"`
+	Outcome   string           `json:"outcome"`
+	Reason    string           `json:"reason,omitempty"`
+	Cleared   []string         `json:"cleared"`
+	Recheck   *cpaQuotaRecheck `json:"recheck,omitempty"`
 }
 
 // —— GET /api/cpa-reset-credits ——
@@ -286,17 +287,11 @@ func (s *Server) handleUseCPAResetCredit(w http.ResponseWriter, r *http.Request)
 		if err := client.do(r.Context(), http.MethodGet, "/v8/management/credentials", nil, &page); err != nil {
 			return nil, httpErrorf(http.StatusBadGateway, "读取 CPA 账号清单失败: %s", err.Error())
 		}
-		var file *cpaAuthFileEntry
-		for index := range page.Files {
-			if page.Files[index].AuthIndex == authIndex {
-				file = &page.Files[index]
-				break
-			}
+		account, err := page.quotaAccount(authIndex)
+		if err != nil {
+			return nil, err
 		}
-		if file == nil {
-			return nil, httpErrorf(http.StatusNotFound, "该实例下没有账号 %s", authIndex)
-		}
-		provider := firstNonEmpty(file.Provider, file.Type)
+		provider := account.Provider
 		if !cpaResetCreditsSupported(provider) {
 			return nil, httpErrorf(http.StatusConflict, "账号 %s 的供应商 %s 不支持重置卡", authIndex, provider)
 		}
@@ -304,12 +299,6 @@ func (s *Server) handleUseCPAResetCredit(w http.ResponseWriter, r *http.Request)
 			return nil, httpErrorf(http.StatusUnprocessableEntity, "request_id 只能包含字母、数字、下划线和短横线，且不超过 64 个字符")
 		}
 
-		account := cpaAccount{
-			AuthIndex:        authIndex,
-			Name:             file.Name,
-			Provider:         provider,
-			chatGPTAccountID: cpaChatGPTAccountID(*file),
-		}
 		// 同一账号串行读卡、选卡、消费，避免两个请求同时挑中同一张卡。
 		unlock := lockCPAResetCreditUse(instanceID, authIndex)
 		defer unlock()
@@ -378,6 +367,14 @@ func (s *Server) handleUseCPAResetCredit(w http.ResponseWriter, r *http.Request)
 			Outcome:   outcome,
 			Cleared:   cleared,
 		}
+		if outcome == "reset" {
+			// 用卡已不可撤销。复查超时、额度尚未同步都不能把消费改报为失败，更不能重试消费。
+			check := s.recheckCPAQuota(r.Context(), instanceID, client, account)
+			if check.shouldRecheck(account) {
+				check.Retrying = s.QuotaGuard.scheduleRechecks(instanceID, client.baseURL, account)
+			}
+			result.Recheck = &check
+		}
 		return canonicalFromAny(result)
 	})
 }
@@ -435,17 +432,21 @@ func readCPAResetCredits(ctx context.Context, client cpaManagementClient, accoun
 
 // —— Codex ——
 
+func codexUsageHeaders(accountID string) map[string]string {
+	return map[string]string{
+		"Authorization":      "Bearer $TOKEN$",
+		"chatgpt-account-id": accountID,
+		"Accept":             "application/json",
+		"User-Agent":         cpaCodexUserAgent,
+	}
+}
+
 func readCodexResetCredits(ctx context.Context, client cpaManagementClient, account cpaAccount) (*cpaResetCredits, error) {
 	empty := &cpaResetCredits{Provider: "codex", Credits: []cpaResetCredit{}}
 	if strings.TrimSpace(account.chatGPTAccountID) == "" {
 		return nil, fmt.Errorf("CPA 条目缺少 id_token.chatgpt_account_id，无法查询 Codex 重置卡")
 	}
-	response, err := client.callUpstream(ctx, account.AuthIndex, http.MethodGet, cpaCodexResetCreditsURL, map[string]string{
-		"Authorization":      "Bearer $TOKEN$",
-		"chatgpt-account-id": account.chatGPTAccountID,
-		"Accept":             "application/json",
-		"User-Agent":         cpaCodexUserAgent,
-	}, "")
+	response, err := client.callUpstream(ctx, account.AuthIndex, http.MethodGet, cpaCodexResetCreditsURL, codexUsageHeaders(account.chatGPTAccountID), "")
 	if err != nil {
 		return nil, err
 	}

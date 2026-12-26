@@ -375,7 +375,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 	}
 	// 额度信号：非流式 buffered、流式响应头、>=400 与可重试分支都从这里之后分流，
 	// 因此在这一处投递即可覆盖本轮的全部下游分支。
-	h.observeUpstreamQuota(key, response)
+	h.observeUpstreamQuota(key, response, started)
 	if endpoint.IsGemini(context.Path) {
 		return h.geminiAttempt(context, key, response, started, attemptIndex)
 	}
@@ -449,7 +449,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 			}
 		}
 		// 原生端点回退请求也是一次真实的上游调用：它的响应头同样可能带额度信号。
-		h.observeUpstreamQuota(key, fallbackResponse)
+		h.observeUpstreamQuota(key, fallbackResponse, fallbackStarted)
 		response = fallbackResponse
 		durationMS = elapsedMS(fallbackStarted, fallbackFinished)
 		started = fallbackStarted
@@ -555,7 +555,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 					response.StatusCode, content, context.Path == "messages")}
 			}
 			// 过滤工具后的重试请求同样是上游调用，无论成败它的响应头都要投递。
-			h.observeUpstreamQuota(key, retryResponse)
+			h.observeUpstreamQuota(key, retryResponse, retryStarted)
 			if retryResponse.StatusCode < 400 {
 				response = retryResponse
 				durationMS = retryDuration
@@ -859,11 +859,11 @@ func (h *Handler) sendUpstream(context *RequestContext, key config.KeyConfig, na
 // 重试请求、能力探测请求。漏掉任何一个，那条分支上的额度信号就永远看不到，而现象
 // 只是「冻结偶尔不生效」——极难排查，所以这个函数放在 sendUpstream 旁边，与调用点
 // 一一对应（见 retry.go 与 probe.go）。
-func (h *Handler) observeUpstreamQuota(key config.KeyConfig, response *http.Response) {
+func (h *Handler) observeUpstreamQuota(key config.KeyConfig, response *http.Response, started time.Time) {
 	if h.quotaObserver == nil || response == nil {
 		return
 	}
-	h.quotaObserver.ObserveUpstreamQuota(key.Provider, key.Name, response.Header)
+	h.quotaObserver.ObserveUpstreamQuotaAt(key.Provider, key.Name, response.Header, started)
 }
 
 // newUpstreamRequest 构造上游请求。

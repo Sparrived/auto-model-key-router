@@ -105,6 +105,7 @@ x-api-key: your-local-api-key
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/status` | 仅本地 | 按 `name + auth_index` 启停 CPA 凭据 |
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/fields` | 仅本地 | 修改 CPA 凭据的 `label` / `note`，支持的托管账号还可设置 `service_tier_policy` |
 | `POST` | `/api/cpa-instances/{instance_id}/accounts/routing-reset` | 仅本地 | 清除 CPA 的 quota/cooldown 路由状态，不解除 AMKR 冻结或恢复真实额度 |
+| `POST` | `/api/cpa-instances/{instance_id}/accounts/quota-recheck` | 仅本地 | 查询指定账号的现场额度，确认恢复后解除关联冻结，按原因处理 CPA 冷却 |
 | `GET` | `/api/cpa-accounts` | 仅本地 | 服务端扇出各 CPA 实例的账号与额度读数（只读、不缓存） |
 | `GET` | `/api/cpa-reset-credits` | 仅本地 | 服务端扇出各 CPA 实例的 Claude / Codex 重置卡读数（只读、不缓存） |
 | `POST` | `/api/cpa-reset-credits/use` | 仅本地 | 消费一张重置卡；默认选**最快过期**的可用卡（会真实改变上游账号状态） |
@@ -1669,6 +1670,7 @@ curl -X PUT http://127.0.0.1:8000/api/cpa-instances \
 | `PATCH /api/cpa-instances/{id}/accounts/status` | `name + auth_index + disabled`；启用或停用 CPA 凭据，与 AMKR 的额度冻结无关 |
 | `PATCH /api/cpa-instances/{id}/accounts/fields` | `name + auth_index`，以及至少一个 `label` / `note` / `service_tier_policy`；不开放 token、请求头等任意凭据字段 |
 | `POST /api/cpa-instances/{id}/accounts/routing-reset` | `auth_index`；清除 CPA 的 quota/cooldown 路由状态，不代表恢复上游真实额度 |
+| `POST /api/cpa-instances/{id}/accounts/quota-recheck` | `auth_index`；重新检测该账号的额度，不消费重置卡。返回值见下文「额度复查」 |
 
 `request_retry` 是非负整数，`strategy` 支持 `round-robin` / `fill-first` / `weighted-round-robin`。
 `client_api_keys` 是**完整替换**的字符串数组，空数组会清空客户端密钥；它对应 CPA 的 `access.api-keys`，
@@ -1953,13 +1955,29 @@ curl -X POST http://127.0.0.1:8000/api/cpa-reset-credits/use \
 {"instance":"cpa-gpt","auth_index":"0","provider":"codex",
  "request_id":"4f2c...","credit":{"id":"RateLimitResetCredit_...","program":"codex_rate_limits",
  "status":"available","remaining_count":1,"expires_at":"2026-10-31T00:00:00Z","usable":true},
- "outcome":"reset","cleared":[]}
+ "outcome":"reset","cleared":[],
+ "recheck":{"quota":"available","routing":"cleared","released":1}}
 ```
 
 `outcome` 取值：`reset`（已重置）、`nothing_to_reset`（当前没有需要重置的限额）、`no_credit`
 （没有可用卡，HTTP 仍为 200，`reason` 会带上游原因，例如 `surface`）、`already_redeemed`
 （该卡已被用掉）。读卡或上游消费失败返回 `502`；实例或账号不存在、指定 `credit_id` 不存在
 返回 `404`；实例配置不完整、供应商不支持，或指定的卡当前不可用返回 `409`。
+
+**额度复查**：仅 `outcome="reset"` 追加 `recheck`。复查超时不改变已消费的结果，不应重发用卡请求。
+也可单独调用 `POST /api/cpa-instances/{instance_id}/accounts/quota-recheck`，请求体为
+`{"auth_index":"0"}`，直接返回同一结构：
+
+- `quota`：`available`（额度可用）、`limited`（仍受限）、`unknown`（未获可信读数）、`disabled`（已停用或自动冻结关闭）。
+- `released`：此次实际解除的 AMKR Key 冻结数，不包含 CPA 冷却。
+- `routing`：`cleared`（已清除 CPA 额度冷却）、`none`（没有冷却）、`manual`（保留，需人工核对）、
+  `failed`（清除失败）、`unknown`（未检查或无法确认）。额度可用不代表凭据一定可路由。
+- `retrying: true`：已安排用卡后的短期复查，最多三次。只复核额度和原凭据额度冷却，不会重试消费。
+
+优先使用 CPA 的额度插件。没有插件时，Claude / Codex OAuth 账号由 CPA 代查官方用量端点，
+Codex 需要 `id_token.chatgpt_account_id`。此类补查只用于定向复查和已有额度限制的后台巡检，
+不会在列表 GET 时额外查询。列表可展示该账号最近的完整复查读数，保留原 `observed_at`；
+展示缓存、缺失窗口或查询失败均不能作为恢复依据。
 
 > **Claude 的 surface 门禁**：Anthropic 可能把「Reset for free」限定在 Claude.ai 网页端，
 > 同样的 OAuth 凭据通过 `api.anthropic.com` 查询会得到 `eligible=false, reason="surface"`。
@@ -2051,15 +2069,17 @@ curl -X DELETE "http://127.0.0.1:8000/api/quota-freezes/cpa-claude/claude-pro" \
   `null` 时继承全局 `quota_freeze_threshold_*`；显式 `whitelist: []` 表示明确不放行任何
   模型。策略 target 分别为 CPA 实例 ID 与 `provider_id/key_name`，删除对应实例/Key 时
   配置操作会自动清理失效策略。
-- **无意见不改变现状**：额度读取失败、实例不可达、账号额度未知时既不冻也不解冻——不能把
-  「读不到」当成「有余额」。
+- **提前恢复**：按采集起点丢弃旧读数。主动查询失败时，被动快照只供展示，不能证明恢复。
+  新的有效读数覆盖此前受限的窗口、且不再触发限制即可提前解冻，无需等 `reset_at` 变化。
 - **多账号实例不按单次响应直接冻**：一个实例后面挂多个账号时，单次限流响应只说明刚才那个账号
   用完，不代表整把 Key 不可用；此时改为触发一次即时重新评估，由实例级规则决定。
-- **内置计时器**：首次冻结时取触发窗口里最晚的 `reset_at` 作为 `expires_at`（不做额外宽限），
+- **内置计时器**：同一账号取触发窗口里最晚的 `reset_at`，多个可替代账号取最早可恢复账号的时间作为 `expires_at`，
   由服务端计时器到点主动解冻并落盘；后续观测只允许把 `expires_at` 提前，不会延后。拿不到
   `reset_at` 时按 10 分钟兜底。触发窗口的 `reset_at` 已过去时不新建冻结，避免旧读数把 Key
   反复冻住。
-- **不写上游**：只影响 AMKR 自己的选路，不给 CPA / 订阅厂商发任何写请求。
+- **写入边界**：页面 GET 和手工解除 AMKR 冻结不写 CPA。后台巡检和定向复查仅在现场确认
+  Claude / Codex 额度可用、再次读取的凭据和冷却仍匹配且仅有明确的 `credential_quota` 时，
+  才调用 CPA 的 `routing/cooldown/reset`。普通 `quota` 可能来自通用 429，混合或未知原因均不自动清理。
 
 `GET /api/cpa-accounts` 的响应为此新增（只增不改）：顶层 `freezes`（同上）与 `guard`
 （`{enabled, interval_seconds, threshold_5h, threshold_7d, last_evaluated_at, last_error}`）；

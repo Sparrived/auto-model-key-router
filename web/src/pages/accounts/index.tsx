@@ -104,7 +104,8 @@ function formatThresholdTag(fiveHour?: number, sevenDay?: number): string {
 export default function AccountsPage() {
   const confirm = useConfirm();
   const client = useQueryClient();
-  const { accountsQuery, report, settings, policies, policyAvailable, freezes, now, releasing, releaseFreeze } = useAccountReport();
+  const { accountsQuery, report, settings, policies, policyAvailable, freezes, now, releasing, releaseFreeze,
+    accountAction, setAccountAction, recheckQuota, reportReset } = useAccountReport();
   const route = useRoute();
   const instanceID = route.params.get("instance") || "";
   const accountID = instanceID ? route.params.get("account") : null;
@@ -120,7 +121,6 @@ export default function AccountsPage() {
   const [configOpen, setConfigOpen] = useState(false);
   const [policyTarget, setPolicyTarget] = useState<PolicyTarget | null>(null);
   const [accountConfigTarget, setAccountConfigTarget] = useState<AccountConfigTarget | null>(null);
-  const [accountAction, setAccountAction] = useState("");
   const [togglingKey, setTogglingKey] = useState<string | null>(null);
 
   const [resetData, setResetData] = useState<CPAResetCreditsResponse | null>(null);
@@ -341,9 +341,8 @@ export default function AccountsPage() {
     if (!ok) return;
     setResetLoading(true);
     try {
-      await api.useCpaResetCredit({ instance: instance.id, authIndex: String(account.auth_index ?? "") });
-      toast.success("重置卡已使用。");
-      await Promise.all([fetchResetCredits(), accountsQuery.refetch()]);
+      const result = await api.useCpaResetCredit({ instance: instance.id, authIndex: String(account.auth_index ?? "") });
+      await Promise.all([fetchResetCredits(), reportReset(result)]);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) {
         setResetHidden(true);
@@ -708,6 +707,7 @@ export default function AccountsPage() {
         resetHidden={resetHidden}
         resetLoading={resetLoading}
         onLoadResetCredits={() => void loadResetCredits()}
+        onRecheckQuota={recheckQuota}
         onUseResetCredit={(instance, account) => void useResetCredit(instance, account)}
         onToggleProviderKey={(entry) => void toggleProviderKey(entry)}
         togglingProviderKey={detailTarget?.kind === "key" && togglingKey === freezeLookupKey(detailTarget.entry.provider_id, detailTarget.entry.key_name)}

@@ -357,9 +357,9 @@ func TestQuotaGuardInstanceRules(t *testing.T) {
 	if freeze.Account == "" {
 		t.Error("实例级冻结应记下触发账号")
 	}
-	// 触发窗口取最晚重置的那个（a1 的 1 小时后），内置计时器精确停在 reset_at。
-	if !freeze.ExpiresAt.Equal(resetAt) {
-		t.Errorf("到期时间应精确等于最晚 reset_at（%v），实际 %v", resetAt, freeze.ExpiresAt)
+	// a2 没有重置时间，先按兜底时间复查它，不必等 a1 的一小时。
+	if want := fixture.Clock.Now().Add(quotaFreezeFallbackTTL); !freeze.ExpiresAt.Equal(want) {
+		t.Errorf("到期时间应为首个账号的复查时间（%v），实际 %v", want, freeze.ExpiresAt)
 	}
 	if evaluation.Frozen != 1 {
 		t.Errorf("期望 1 条生效冻结，实际 %+v", evaluation)

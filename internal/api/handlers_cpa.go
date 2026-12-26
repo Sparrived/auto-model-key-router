@@ -185,6 +185,8 @@ type cpaAccount struct {
 	ServiceTierPolicy string `json:"service_tier_policy,omitempty"` // 缺省表示该凭据不支持账号级速度设置。
 
 	quotaObservedAt string // 取被动快照或现场探测的时间，不用清单读取时间代替。
+	quotaIncomplete bool   // 插件少报了窗口或比例时，可以识别耗尽，但不能据此证明已经恢复。
+	soleEnabled     bool   // 定向复查只有从完整清单确认唯一启用账号时，才可更新实例冻结原因。
 
 	AuthIndex     string            `json:"auth_index"`
 	Name          string            `json:"name"`
@@ -229,7 +231,7 @@ type cpaAccount struct {
 	// 与 QuotaExhausted 独立：硬性耗尽的窗口只要仍落在底限内也会同时计入（设计稿
 	// 6.2：「可同时为 true」）；底限为 0 时该档关闭，不产生这个标记。
 	QuotaBelowFloor bool `json:"quota_below_floor"`
-	// chatGPTAccountID 只用于服务端代查/消费 Codex 重置卡，不进 JSON：它不是看板读数，
+	// chatGPTAccountID 只用于服务端代查 Codex 用量和重置卡，不进 JSON：它不是看板读数，
 	// 泄漏给浏览器也没有用途。
 	chatGPTAccountID string
 	// QuotaPluginID 是该账号绑定的额度插件 ID（CPA 的 quota_plugin_id）。它要拼进
@@ -355,6 +357,7 @@ func (s *Server) cpaAccountsView(cfg *config.RouterConfig, report cpaAccountsRep
 		accounts := make([]cpaAccount, len(instance.Accounts))
 		copy(accounts, instance.Accounts)
 		for index := range accounts {
+			s.QuotaGuard.showLatestOAuthUsage(instance.ID, instance.BaseURL, &accounts[index])
 			// 仅展示时合并逐模型快照，冻结和选路仍使用原始账号读数。
 			accounts[index].DisplayWindows = displayQuotaWindows(accounts[index])
 			accounts[index].QuotaExhausted = len(hardQuotaWindows(accounts[index].Windows)) > 0
@@ -494,37 +497,7 @@ func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAI
 	report.OK = true
 	report.ObservedAt = page.ObservedAt
 	for _, file := range page.Files {
-		// provider 先取出来：复合字面量里没法引用正在声明的变量，而窗口与逐模型额度
-		// 都要按同一个 provider 解析。
-		provider := firstNonEmpty(file.Provider, file.Type)
-		account := cpaAccount{
-			quotaObservedAt: file.Quota.ObservedAt,
-
-			AuthIndex:      file.AuthIndex,
-			Name:           file.Name,
-			Provider:       provider,
-			AccountType:    file.AccountType,
-			ProjectID:      file.ProjectID,
-			Label:          file.Label,
-			Note:           file.Note,
-			Email:          file.Email,
-			Status:         file.Status,
-			StatusMessage:  file.StatusMessage,
-			Disabled:       file.Disabled,
-			Unavailable:    file.Unavailable,
-			Success:        file.Success,
-			Failed:         file.Failed,
-			SupportsQuota:  file.SupportsQuota,
-			QuotaProvider:  file.QuotaProvider,
-			QuotaPluginID:  file.QuotaPluginID,
-			Signals:        signalTexts(file.Quota.Signals),
-			ModelQuotas:    modelQuotaMap(provider, file.ModelQuotas),
-			RecentRequests: file.RecentRequests,
-			Cooldowns:      file.Cooldowns,
-		}
-		// 被动信号先落成窗口：即使额度探测失败或对端没有额度插件，看板也有东西可显示。
-		account.Windows = passiveQuotaWindows(provider, signalsOf(file.Quota))
-		report.Accounts = append(report.Accounts, account)
+		report.Accounts = append(report.Accounts, cpaAccountFromFile(file))
 	}
 	if instance.Worker && len(report.Accounts) != 0 {
 		fillWorkerTierPolicies(ctx, client, report.Accounts)
@@ -532,6 +505,37 @@ func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAI
 
 	s.fillQuotaWindows(ctx, client, report.Accounts)
 	return report
+}
+
+// 定向复查与完整巡检必须从同一份凭据元数据取插件 ID，不能接受浏览器传来的插件路径。
+func cpaAccountFromFile(file cpaAuthFileEntry) cpaAccount {
+	provider := firstNonEmpty(file.Provider, file.Type)
+	return cpaAccount{
+		quotaObservedAt:  file.Quota.ObservedAt,
+		chatGPTAccountID: cpaChatGPTAccountID(file),
+		AuthIndex:        file.AuthIndex,
+		Name:             file.Name,
+		Provider:         provider,
+		AccountType:      file.AccountType,
+		ProjectID:        file.ProjectID,
+		Label:            file.Label,
+		Note:             file.Note,
+		Email:            file.Email,
+		Status:           file.Status,
+		StatusMessage:    file.StatusMessage,
+		Disabled:         file.Disabled,
+		Unavailable:      file.Unavailable,
+		Success:          file.Success,
+		Failed:           file.Failed,
+		SupportsQuota:    file.SupportsQuota,
+		QuotaProvider:    file.QuotaProvider,
+		QuotaPluginID:    file.QuotaPluginID,
+		Signals:          signalTexts(file.Quota.Signals),
+		ModelQuotas:      modelQuotaMap(provider, file.ModelQuotas),
+		RecentRequests:   file.RecentRequests,
+		Cooldowns:        file.Cooldowns,
+		Windows:          passiveQuotaWindows(provider, signalsOf(file.Quota)),
+	}
 }
 
 // fillQuotaWindows 给需要现场额度的账号各问一次，覆盖被动信号的结果。
@@ -603,6 +607,8 @@ func (s *Server) fillQuotaWindows(ctx context.Context, client cpaManagementClien
 			}
 
 			var response cpaQuotaProbeResponse
+			// 以发出请求而不是收到响应的时间排序，防止重置前的慢请求最后返回。
+			observedAt := s.QuotaGuard.nowTime().UTC().Format(time.RFC3339Nano)
 			if err := client.do(ctx, http.MethodPost,
 				"/v8/management/plugins/"+accounts[index].QuotaPluginID+"/quota",
 				map[string]string{"auth_index": accounts[index].AuthIndex}, &response); err != nil {
@@ -617,7 +623,12 @@ func (s *Server) fillQuotaWindows(ctx context.Context, client cpaManagementClien
 			// 档位是同一次响应里的三样东西，只回余额、不回窗口的插件（计费类插件常见）
 			// 否则会被判成「什么都没给」。
 			if windows := quotaProbeWindows(response); len(windows) > 0 {
-				accounts[index].quotaObservedAt = time.Now().UTC().Format(time.RFC3339)
+				buckets := 0
+				for _, group := range response.Groups {
+					buckets += len(group.Buckets)
+				}
+				accounts[index].quotaIncomplete = len(windows) != buckets
+				accounts[index].quotaObservedAt = observedAt
 				accounts[index].Windows = windows
 				accounts[index].QuotaError = ""
 			}
@@ -649,7 +660,7 @@ func quotaProbeWindows(response cpaQuotaProbeResponse) []cpaQuotaWindow {
 			// 非指针的 float64 会把缺失字段解成 0，看板画出一条假的空进度条，
 			// 现在还会被额度冻结判成硬性耗尽、把这把 Key 误摘出选路。
 			// 与 docs/USAGE.md 的既有口径一致：不替上游保证一个它没说的额度。
-			if bucket.RemainingFraction == nil {
+			if bucket.RemainingFraction == nil || *bucket.RemainingFraction < 0 || *bucket.RemainingFraction > 1 {
 				continue
 			}
 			window := strings.TrimSpace(bucket.Window)

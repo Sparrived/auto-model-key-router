@@ -109,7 +109,8 @@ export default function SubscriptionsPage() {
   const client = useQueryClient();
   const confirm = useConfirm();
   const route = useRoute();
-  const { accountsQuery, report, settings, policies, policyAvailable, freezeIndex, now, releasing, releaseFreeze } = useAccountReport();
+  const { accountsQuery, report, settings, policies, policyAvailable, freezeIndex, now, releasing, releaseFreeze,
+    accountAction, setAccountAction, recheckQuota, reportReset } = useAccountReport();
 
   const instances = report?.instances ?? [];
   const subscriptions = report?.subscriptions ?? [];
@@ -133,7 +134,6 @@ export default function SubscriptionsPage() {
   const [policyTarget, setPolicyTarget] = useState<{ scope: QuotaFreezePolicy["scope"]; target: string; title: string }>();
   const [detailAccount, setDetailAccount] = useState<{ instanceId: string; authIndex: string } | null>(null);
   const [accountConfigTarget, setAccountConfigTarget] = useState<{ instance: CPAAccountInstance; account: CPAAccount } | null>(null);
-  const [accountAction, setAccountAction] = useState("");
 
   // 托管进程动作与诊断
   const [workerPending, setWorkerPending] = useState<{ id: string; action: CPAWorkerAction } | null>(null);
@@ -328,9 +328,8 @@ export default function SubscriptionsPage() {
     if (!ok) return;
     setResetLoading(true);
     try {
-      await api.useCpaResetCredit({ instance: instance.id, authIndex: String(account.auth_index ?? "") });
-      toast.success("重置卡已使用。");
-      await Promise.all([api.cpaResetCredits().then(setResetData).catch(() => undefined), accountsQuery.refetch()]);
+      const result = await api.useCpaResetCredit({ instance: instance.id, authIndex: String(account.auth_index ?? "") });
+      await Promise.all([api.cpaResetCredits().then(setResetData).catch(() => undefined), reportReset(result)]);
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) setResetHidden(true);
       else toast.error(`使用重置卡失败：${errorText(error)}`);
@@ -844,6 +843,7 @@ export default function SubscriptionsPage() {
         resetHidden={resetHidden}
         resetLoading={resetLoading}
         onLoadResetCredits={() => void loadResetCredits()}
+        onRecheckQuota={recheckQuota}
         onUseResetCredit={(inst, acc) => void useResetCredit(inst, acc)}
       />
 

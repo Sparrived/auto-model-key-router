@@ -15,7 +15,9 @@ import type {
   CPAAccount,
   CPAAccountInstance,
   CPAAccountsResponse,
+  CPAQuotaRecheck,
   CPAQuotaWindow,
+  CPAResetCreditUseResponse,
   CPASubscription,
   ProviderAccountResource,
   QuotaFreeze,
@@ -248,6 +250,22 @@ export function compareResourceUrgency(a: AccountResourceItem, b: AccountResourc
   return a.title.localeCompare(b.title, "zh-CN", { numeric: true, sensitivity: "base" });
 }
 
+function showQuotaRecheck(result?: CPAQuotaRecheck, prefix = "") {
+  const retry = result?.retrying ? "后台将继续复查。" : "";
+  if (result?.quota === "disabled") return toast(`${prefix}账号已停用或自动冻结已关闭，未处理冷却。`);
+  if (result?.quota === "limited") return toast(`${prefix}额度仍受限，未解除冷却。${retry}`);
+  if (result?.quota !== "available") return toast(`${prefix}尚未确认额度恢复。${retry}`);
+
+  const message = `${prefix}额度可用${result.released ? `，已解除 ${result.released} 条 AMKR 冻结` : ""}`;
+  switch (result.routing) {
+    case "cleared": return toast.success(`${message}，已清除 CPA 额度冷却。`);
+    case "none": return toast.success(`${message}，CPA 无冷却。`);
+    case "manual": return toast(`${message}。CPA 冷却已保留，请核对原因后手动处理。`);
+    case "failed": return toast.warning(`${message}，但未确认 CPA 冷却已清除。${retry}`);
+    default: return toast(`${message}，CPA 冷却状态未知。${retry}`);
+  }
+}
+
 export function useAccountReport() {
   const accountsQuery = useQuery({
     queryKey: queryKeys.cpaAccounts(),
@@ -272,6 +290,7 @@ export function useAccountReport() {
   const now = useNow();
   // 正在解冻的 Key（freezeLookupKey 结果）；同一时刻只放行一次解冻请求。
   const [releasing, setReleasing] = useState<string | null>(null);
+  const [accountAction, setAccountAction] = useState("");
   const report = accountsQuery.data as CPAAccountsResponse | undefined;
   const settings = settingsQuery.data?.settings;
   const policies = settings?.quota_freeze_policies;
@@ -333,5 +352,32 @@ export function useAccountReport() {
       setReleasing(null);
     }
   }
-  return { accountsQuery, report, settings, policies, policyAvailable, freezes, freezeIndex, now, releasing, releaseFreeze };
+  async function recheckQuota(instance: CPAAccountInstance, account: CPAAccount) {
+    const authIndex = String(account.auth_index ?? "");
+    if (!authIndex || accountAction || account.disabled) return;
+    setAccountAction(`${instance.id}:${authIndex}:recheck`);
+    try {
+      const result = await api.recheckCPAQuota(instance.id, authIndex);
+      showQuotaRecheck(result);
+      await invalidateFreezeViews(client);
+    } catch (error) {
+      toast.error(`重新检测失败：${errorText(error)}`);
+    } finally {
+      setAccountAction("");
+    }
+  }
+
+  function reportReset(result: CPAResetCreditUseResponse) {
+    // HTTP 200 也可能是未消费或已经兑过，不能引导用户重复用卡。
+    switch (result.outcome) {
+      case "reset": showQuotaRecheck(result.recheck, "重置卡已使用。"); break;
+      case "no_credit": toast("没有可用的重置卡。"); break;
+      case "nothing_to_reset": toast("当前额度无需重置。"); break;
+      case "already_redeemed": toast("这张重置卡已兑换过。"); break;
+      default: toast.warning("未确认重置结果，请先核对额度和剩余卡数。");
+    }
+    return invalidateFreezeViews(client);
+  }
+  return { accountsQuery, report, settings, policies, policyAvailable, freezes, freezeIndex, now, releasing, releaseFreeze,
+    accountAction, setAccountAction, recheckQuota, reportReset };
 }

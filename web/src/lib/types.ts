@@ -914,6 +914,7 @@ export interface CPAAccount {
   failed?: number;
   supports_quota?: boolean;
   quota_error?: string;
+  cooldowns?: { scope?: string; reason?: string; model_key?: string; retry_at?: string }[] | null;
   plan?: string;
   tier_id?: string;
   windows?: CPAQuotaWindow[];
@@ -1042,7 +1043,16 @@ export interface CPAResetCreditsResponse {
   [key: string]: unknown;
 }
 
+export interface CPAQuotaRecheck {
+  quota: "available" | "limited" | "unknown" | "disabled";
+  routing: "cleared" | "manual" | "none" | "failed" | "unknown";
+  released: number;
+  retrying?: boolean;
+}
+
 export interface CPAResetCreditUseResponse {
+  outcome?: string;
+  recheck?: CPAQuotaRecheck;
   instance?: string;
   auth_index?: string;
   provider?: string;

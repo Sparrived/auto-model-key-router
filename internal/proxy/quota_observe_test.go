@@ -5,6 +5,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 )
@@ -36,8 +37,8 @@ type recordingQuotaObserver struct {
 	calls []observedQuota
 }
 
-// ObserveUpstreamQuota 记录一次投递（拷贝响应头，避免断言时上游已复用 Header）。
-func (o *recordingQuotaObserver) ObserveUpstreamQuota(providerID, keyName string, headers http.Header) {
+// ObserveUpstreamQuotaAt 记录一次投递（拷贝响应头，避免断言时上游已复用 Header）。
+func (o *recordingQuotaObserver) ObserveUpstreamQuotaAt(providerID, keyName string, headers http.Header, _ time.Time) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	o.calls = append(o.calls, observedQuota{

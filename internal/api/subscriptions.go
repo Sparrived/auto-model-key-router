@@ -314,6 +314,8 @@ func collectSubscription(ctx context.Context, target subscriptionTarget) subscri
 		BaseURL:    target.Endpoint.baseURL,
 		Windows:    []cpaQuotaWindow{},
 	}
+	// 多次采集可能乱序返回；旧请求不能用完成时间冒充重置后的新读数。
+	observedAt := time.Now().UTC().Format(time.RFC3339Nano)
 	reading, err := target.Vendor.Collect(ctx, target)
 	if err != nil {
 		entry.Error = err.Error()
@@ -322,7 +324,7 @@ func collectSubscription(ctx context.Context, target subscriptionTarget) subscri
 	entry.OK = true
 	entry.historyID = quotaSeriesID(target.ID, target.Endpoint.baseURL, target.APIKey)
 	_, entry.usageCredential = quota.UsageIDs(target.Endpoint.baseURL, target.APIKey)
-	entry.ObservedAt = time.Now().UTC().Format(time.RFC3339)
+	entry.ObservedAt = observedAt
 	entry.Plan = reading.Plan
 	entry.TierID = reading.TierID
 	entry.Account = reading.Account

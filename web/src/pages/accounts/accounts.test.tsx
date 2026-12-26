@@ -104,6 +104,7 @@ function installFetch(options: {
   canCreateWorker?: boolean;
   resetStatus?: number;
   useStatus?: number;
+  useOutcome?: string;
   report?: unknown;
   reports?: unknown[];
   settings?: unknown;
@@ -160,7 +161,10 @@ function installFetch(options: {
     }
     if (url.pathname === "/api/cpa-reset-credits/use") {
       if (options.useStatus && options.useStatus !== 200) return json({ detail: "消耗失败" }, options.useStatus);
-      return json({ instance: "cpa-main", auth_index: "0", credit_id: "c1" });
+      return json({ instance: "cpa-main", auth_index: "0", outcome: options.useOutcome ?? "reset" });
+    }
+    if (url.pathname === "/api/cpa-instances/cpa-main/accounts/quota-recheck") {
+      return json({ quota: "available", released: 1, routing: "manual" });
     }
     if (url.pathname === "/api/cpa-instances") return json({ config_revision: "rev-1", instances: options.instances ?? {}, can_create_worker: options.canCreateWorker });
     if (url.pathname === "/api/cpa-workers" && method === "POST") return json({ id: "demo-1", base_url: "http://127.0.0.1:18317", worker: { state: "stopped" } });
@@ -910,9 +914,23 @@ describe("账号资源与订阅管理", () => {
     await waitFor(() => expect(sheet.queryByRole("button", { name: "查询重置卡" })).not.toBeInTheDocument());
   });
 
-  it("使用重置卡必须经过危险确认，默认不带 credit_id（服务端选最快过期）", async () => {
+  it("重新检测仅提交当前账号，不强制清除其他原因的冷却", async () => {
     const user = userEvent.setup();
     const calls = installFetch();
+    renderPage();
+    await user.click(await screen.findByText("codex-main.json"));
+    const sheet = within(await screen.findByRole("dialog", { name: /codex-main\.json/ }));
+    await user.click(sheet.getByRole("button", { name: "重新检测" }));
+    expect(await screen.findByText(/已解除 1 条 AMKR 冻结。CPA 冷却已保留/)).toBeInTheDocument();
+    expect(calls.filter((c) => c.method === "POST")).toEqual([
+      { path: "/api/cpa-instances/cpa-main/accounts/quota-recheck", method: "POST", body: { auth_index: "0" } },
+    ]);
+    await waitFor(() => expect(calls.filter((c) => c.path === "/api/cpa-accounts").length).toBeGreaterThan(1));
+  });
+
+  it("使用重置卡必须经过危险确认，默认不带 credit_id，无需重置时不报成功", async () => {
+    const user = userEvent.setup();
+    const calls = installFetch({ useOutcome: "nothing_to_reset" });
     renderPage();
 
     await user.click(await screen.findByText("codex-main.json"));
@@ -932,6 +950,8 @@ describe("账号资源与订阅管理", () => {
     const useCall = calls.find((call) => call.path === "/api/cpa-reset-credits/use");
     expect(useCall?.body).toMatchObject({ instance: "cpa-main", auth_index: "0" });
     expect(useCall?.body).not.toHaveProperty("credit_id");
+    expect(await screen.findByText("当前额度无需重置。")).toBeInTheDocument();
+    expect(screen.queryByText(/重置卡已使用/)).not.toBeInTheDocument();
   });
 
   describe("额度冻结", () => {

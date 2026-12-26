@@ -27,6 +27,7 @@ import type {
   CPAAccountFields,
   CPARuntimeConfigPatch,
   CPARuntimeConfigResponse,
+  CPAQuotaRecheck,
   CPAResetCreditUseResponse,
   CPAResetCreditsResponse,
   FilteredMetricsResponse,
@@ -709,6 +710,10 @@ export const api = {
     }),
   resetCPAAccountRouting: (instanceId: string, authIndex: string): Promise<CPAAccountActionResponse> =>
     request("/api/cpa-instances/" + encodeURIComponent(instanceId) + "/accounts/routing-reset", {
+      method: "POST", body: { auth_index: authIndex },
+    }),
+  recheckCPAQuota: (instanceId: string, authIndex: string): Promise<CPAQuotaRecheck> =>
+    request("/api/cpa-instances/" + encodeURIComponent(instanceId) + "/accounts/quota-recheck", {
       method: "POST", body: { auth_index: authIndex },
     }),
 

@@ -118,6 +118,7 @@ func (h *Handler) runProbe(
 		return false, "not_sent"
 	}
 	// 探测走 Do（非流式）：参照实现用 client.post，响应体被整体读走。
+	started := h.now()
 	response, err := client.Do(request)
 	if err != nil {
 		h.logger.Warn("原生端点探测失败，按不支持处理",
@@ -127,7 +128,7 @@ func (h *Handler) runProbe(
 	// 探测也是一次真实的上游调用：响应头里的额度信号同样要交给观察点。探测请求量
 	// 极小，但它往往是新 base_url 上第一次拿到真实响应的位置，漏掉就等于「首次
 	// 请求即额度耗尽」这种情形完全没有 L3 信号。
-	h.observeUpstreamQuota(key, response)
+	h.observeUpstreamQuota(key, response, started)
 	statusCode := response.StatusCode
 	status = &statusCode
 	drainAndClose(response)

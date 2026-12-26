@@ -303,7 +303,7 @@ func (h *Handler) performAdaptedChatCall(c *RequestContext, client UpstreamClien
 	if resp == nil || resp.Body == nil {
 		return adaptedCallResult{Response: resp, UpstreamMS: elapsedMS(started, c.now()), Err: errors.New("上游返回空响应")}
 	}
-	h.observeUpstreamQuota(key, resp)
+	h.observeUpstreamQuota(key, resp, started)
 	content, readErr := readChatResponseLimited(resp.Body, maxChatMediaResponseBytes)
 	_ = resp.Body.Close()
 	upstreamMS := elapsedMS(started, c.now())
