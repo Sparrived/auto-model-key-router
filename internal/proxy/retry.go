@@ -223,6 +223,16 @@ func internalErrorResult(message string) *attemptResult {
 	return jsonResult(http.StatusBadGateway, jsonErrorResponse(message))
 }
 
+// 选定上游后才能确定 max_completion_tokens 是否是任务上限的别名。
+// 与 prepare 一样，冲突时明确拒绝，不让客户端通过新字段覆盖任务预算。
+func openAITaskConflict(c *RequestContext, api proxysupport.OpenAIEndpoint) attempt {
+	if api == "" || c.TaskParams.Lookup("max_tokens") == nil || c.Payload.Lookup("max_completion_tokens") == nil {
+		return nil
+	}
+	return jsonResult(http.StatusBadRequest, jsonErrorResponse(
+		"任务 "+c.RequestedModelName+" 已固定参数 max_completion_tokens，调用方不能再传这些参数"))
+}
+
 // executeAttempt 执行一次尝试：选路径、探能力、发请求、按分支处理响应。
 //
 // 移植 proxy_handler.py:439。这是全链路最长的一段，分支顺序不可交换。
@@ -263,6 +273,11 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 	} else if context.Path == "responses" {
 		nativeSupport := context.pool().SupportsNativeEndpoint(key.BaseURL, nativeRoutePath)
 		if nativeSupport == nil {
+			// 冷缓存时探测本身也是一次上游调用。已能确定的参数冲突应在探测前拒绝。
+			target := proxysupport.JoinURL(key.BaseURL, nativeRoutePath)
+			if conflict := openAITaskConflict(context, proxysupport.OfficialOpenAIEndpoint(target)); conflict != nil {
+				return attemptOutcome{response: conflict}
+			}
 			supported, reason := h.probeNativeResponses(context, key, upstreamModelID, nativeRoutePath)
 			if downstreamCanceled(context) {
 				return attemptOutcome{response: cancellationResultForPath(context.Path)}
@@ -277,6 +292,10 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 
 	upstreamPath := upstreamPathFor(context.Path, context.Payload, useNative, upstreamRoutes)
 	upstreamURL := proxysupport.JoinURL(key.BaseURL, upstreamPath)
+	api := proxysupport.OfficialOpenAIEndpoint(upstreamURL)
+	if conflict := openAITaskConflict(context, api); conflict != nil {
+		return attemptOutcome{response: conflict}
+	}
 
 	// native=true 时上游体基本原样转发，且**不注入** stream_options（那是 OpenAI
 	// 方言专有的补丁，见 proxy_support.py:84）。
@@ -290,14 +309,10 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 	var bodyErr error
 	if context.FlatPayload {
 		upstreamBody, bodyErr = flatUpstreamBody(context, upstreamModelID)
-	} else if useNative {
-		upstreamBody, bodyErr = proxysupport.UpstreamBody(
-			context.OriginalRaw, context.Payload, upstreamModelID, context.Config,
-			false, true, context.ModelID, context.TaskParams, context.Path)
 	} else {
 		upstreamBody, bodyErr = proxysupport.UpstreamBody(
 			context.OriginalRaw, context.Payload, upstreamModelID, context.Config,
-			context.IsStream, false, context.ModelID, context.TaskParams, context.Path)
+			context.IsStream, useNative, context.ModelID, context.TaskParams, context.Path, api)
 	}
 	if bodyErr != nil {
 		if endpoint.IsGemini(context.Path) {
@@ -392,6 +407,10 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 		h.logNativeFallback(key, response.StatusCode, upstreamURL, upstreamPath)
 		fallbackPath := upstreamPathFor(context.Path, context.Payload, false, upstreamRoutes)
 		fallbackURL := proxysupport.JoinURL(key.BaseURL, fallbackPath)
+		api = proxysupport.OfficialOpenAIEndpoint(fallbackURL)
+		if conflict := openAITaskConflict(context, api); conflict != nil {
+			return attemptOutcome{response: conflict}
+		}
 		var fallbackBody []byte
 		var fallbackBodyErr error
 		if context.FlatPayload {
@@ -399,7 +418,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 		} else {
 			fallbackBody, fallbackBodyErr = proxysupport.UpstreamBody(
 				context.OriginalRaw, context.Payload, upstreamModelID, context.Config,
-				context.IsStream, false, context.ModelID, context.TaskParams, context.Path)
+				context.IsStream, false, context.ModelID, context.TaskParams, context.Path, api)
 		}
 		if fallbackBodyErr != nil {
 			h.logUpstreamNotSent(context, key, "构造上游请求体失败: "+fallbackBodyErr.Error())
@@ -487,7 +506,8 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 			return attemptOutcome{response: errorResponseFromContent(
 				response.StatusCode, content, context.Path == "messages")}
 		}
-		if proxysupport.IsToolError(content) {
+		// 官方 Responses 的工具不是 Chat 结构，不能过滤后用 Chat 请求体原址重试。
+		if api != proxysupport.OpenAIResponses && proxysupport.IsToolError(content) {
 			if !context.upstreamCalls.hasRemaining() {
 				context.upstreamCalls.take()
 				_ = response.Body.Close()
@@ -508,7 +528,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 			} else {
 				filteredBody, filteredErr = proxysupport.UpstreamBodyWithFilteredTools(
 					context.OriginalRaw, context.Payload, upstreamModelID, context.Config,
-					context.IsStream, context.ModelID, context.TaskParams)
+					context.IsStream, context.ModelID, context.TaskParams, api)
 			}
 			if filteredErr != nil {
 				h.logUpstreamNotSent(context, key, "构造上游请求体失败: "+filteredErr.Error())

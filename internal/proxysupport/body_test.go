@@ -201,7 +201,7 @@ func TestUpstreamBodyMatchesPython(t *testing.T) {
 			payload := mustValue(t, item.payload)
 			got, err := UpstreamBody(
 				[]byte(item.body), payload, item.modelID, cfg,
-				item.stream, item.native, item.reasoningModelID, taskParams, item.path,
+				item.stream, item.native, item.reasoningModelID, taskParams, item.path, "",
 			)
 			if err != nil {
 				t.Fatalf("报错: %v", err)
@@ -223,7 +223,7 @@ func TestUpstreamBodyDoesNotMutateInput(t *testing.T) {
 	before := canonical.DumpsOrdered(payload)
 	if _, err := UpstreamBody(
 		[]byte(`{"model":"o","messages":[]}`), payload, "m1", cfg,
-		false, false, "", mustValue(t, `{"temperature":0.5}`), "messages",
+		false, false, "", mustValue(t, `{"temperature":0.5}`), "messages", "",
 	); err != nil {
 		t.Fatalf("报错: %v", err)
 	}
@@ -238,7 +238,7 @@ func TestUpstreamBodyDoesNotMutateInput(t *testing.T) {
 func TestUpstreamBodyNilConfigIsSafe(t *testing.T) {
 	got, err := UpstreamBody(
 		[]byte(`{"model":"o"}`), mustValue(t, `{"model":"o"}`), "m1", nil,
-		false, false, "", nil, "chat/completions",
+		false, false, "", nil, "chat/completions", "",
 	)
 	if err != nil {
 		t.Fatalf("报错: %v", err)
@@ -283,7 +283,7 @@ func TestUpstreamBodyWithFilteredToolsMatchesPython(t *testing.T) {
 	for _, item := range cases {
 		t.Run(item.name, func(t *testing.T) {
 			got, err := UpstreamBodyWithFilteredTools(
-				[]byte(item.body), mustValue(t, item.payload), "m1", cfg, item.stream, "", nil,
+				[]byte(item.body), mustValue(t, item.payload), "m1", cfg, item.stream, "", nil, "",
 			)
 			if err != nil {
 				t.Fatalf("报错: %v", err)

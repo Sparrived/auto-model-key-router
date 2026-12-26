@@ -449,6 +449,7 @@ func (p Prober) probeKeyAvailability(ctx context.Context, data *canonical.Value,
 			method, path, payload = http.MethodGet, "usage", nil
 		}
 		url := proxysupport.JoinURL(baseURL, path)
+		proxysupport.OfficialOpenAIEndpoint(url).AdaptParams(payload)
 		started := p.clock().MonotonicSeconds()
 		var statusCode *int
 		errorText := ""

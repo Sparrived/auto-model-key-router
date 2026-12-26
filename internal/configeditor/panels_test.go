@@ -127,6 +127,20 @@ func TestProbeKeyAvailabilitySeamCallShape(t *testing.T) {
 	}
 }
 
+func TestOfficialOpenAIChatProbe(t *testing.T) {
+	transport := &scriptedTransport{t: t, steps: []*canonical.Value{canonicalFromRaw(`{"status":200,"body":"{}"}`)}}
+	prober := Prober{Client: &http.Client{Transport: transport}, Clock: newScriptedClock()}
+	key := canonicalFromRaw(`{"api_key":"test","base_url":"https://api.openai.com"}`)
+	_, err := prober.ProbeKeyAvailabilityForData(context.Background(), canonical.NewObject(), "gpt-6-luna", key, 15, []string{"openai"})
+	if err != nil || len(transport.requests) != 1 {
+		t.Fatalf("探测失败: %v, requests=%d", err, len(transport.requests))
+	}
+	body := transport.requests[0].body
+	if n, _ := body.Lookup("max_completion_tokens").AsInt(); n != 1 || body.Lookup("max_tokens") != nil {
+		t.Fatalf("探测仍在发送旧参数: %s", canonical.DumpsOrdered(body))
+	}
+}
+
 // canonicalFromRaw 解析一段 JSON 文本；测试数据写错时直接失败。
 func canonicalFromRaw(raw string) *canonical.Value {
 	value, err := canonical.ParseString(raw)

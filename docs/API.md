@@ -181,7 +181,7 @@ x-api-key: your-local-api-key
 | `stream` | boolean | 否 | 为 `true` 时使用流式响应，并自动向上游补充 `stream_options.include_usage=true` |
 | `stream_options` | object | 否 | 流式选项；服务会保留已有字段并强制加入 `include_usage=true` |
 | `reasoning_effort` | string | 否 | 推理强度；模型配置中的非空值优先级更高 |
-| `reasoning.effort` | string | 否 | Responses 风格推理强度，没有顶层覆盖时转成 `reasoning_effort` |
+| `reasoning.effort` | string | 否 | Responses 风格推理强度；官方原生 Responses 使用嵌套字段，转到 Chat 时若无顶层覆盖则用作 `reasoning_effort` |
 
 模型选择示例：
 
@@ -244,7 +244,7 @@ Responses 的预算耗尽或内容过滤导致的受控 `response.incomplete` �
 - 传给上游的 `model` 会是任务的 `model`；若该模型重试后仍返回可重试状态码，会再尝试任务的 `fallback_model`，此时响应带 `X-AMKR-Fallback: true`。
 - 任务 `params` 里固定了的采样参数（`temperature`、`top_p`、`top_k`、`frequency_penalty`、`presence_penalty`、`seed`、`stop`、`max_tokens`）会覆盖请求体中的同名参数。
 - 请求里**显式传了**这些参数会直接被拒绝（`400`），而不是被静默覆盖 —— 静默覆盖会让调用方以为自己的值生效了。`reasoning_effort` 也一样会被拒绝：任务路由是给别的 AI 服务用的，不是给 Agent 用的，调用方显式传了任务已固定的参数就该收到明确的 `400`。
-- 不在任务 `params` 里的参数照常透传。`max_tokens` 与 Anthropic 的 `stop` 一样有跨方言同义字段：任务固定了 `max_tokens` 时，Responses 方言的 `max_output_tokens` 同样视为冲突（`400`），不会绕过后被静默丢掉。
+- 任务固定 `max_tokens` 时，调用方传入 `max_output_tokens` 也视为冲突（`400`）。发往 OpenAI 官方 Chat Completions 或 Responses 时，`max_completion_tokens` 同样视为冲突。
 - 任务不接受调用方指定 Key（`TASK_000001[main]` 返回 `400`），Key 仍由目标模型自身的路由模式决定。
 - 任务可以**尚未指定模型**（创建时不传 `model`，先把名字与固定参数定下来）：此时请求它会得到 `404` 与「任务 TASK_000001 尚未指定模型…」，而**不是**回落到别的模型。见「任务路由接口」里的 TaskCreate。
 - 访问密钥不能访问任务名：任务自己固定的模型可能不在这把密钥的 `models` 清单里，绕过去等于清单失效。
@@ -288,10 +288,13 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `stream` | boolean | 否 | 是否返回 SSE |
 | `tools` | array | 否 | Function tools |
 | `tool_choice` | string/object | 否 | 工具选择策略 |
-| `max_tokens` | integer | 否 | 最大输出 token |
+| `max_completion_tokens` | integer | 否 | OpenAI 官方 Chat 的输出上限，含推理 token；与旧字段并存时优先 |
+| `max_tokens` | integer | 否 | 发往 OpenAI 官方 Chat 时改为 `max_completion_tokens`，第三方兼容接口保留旧字段 |
 | `max_output_tokens` | integer | 否 | 当没有 `max_tokens` 时转换为 `max_tokens` |
 | `stop` | string/array | 否 | 停止序列 |
 | `stop_sequences` | array | 否 | 当没有 `stop` 时转换为 `stop` |
+
+仅对 `https://api.openai.com/v1/chat/completions` 和 `https://api.openai.com/v1/responses`，AMKR 按实际的上游模型及推理强度去掉不支持的采样参数。例如 `gpt-6-luna` 默认推理时不发 `temperature`、`top_p`、`top_logprobs` 和 Chat 的 `logprobs`；指定 `none` 时保留采样参数。Luna 的 Chat 请求不发送 `stop`。这不会自动关闭推理或把 Chat 改为 Responses。
 
 ```bash
 curl http://127.0.0.1:8000/v1/chat/completions \
@@ -322,7 +325,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `model` | string | 是 | 路由模型 |
 | `messages` | array | 是 | 支持文本、`tool_use` 和 `tool_result` |
 | `system` | string/array | 否 | 转换为首条 system 消息 |
-| `max_tokens` | integer | 通常是 | 原样作为 Chat Completions 最大输出 token |
+| `max_tokens` | integer | 通常是 | 转发到 OpenAI 官方 Chat 时改为 `max_completion_tokens` |
 | `tools` | array | 否 | Anthropic tool 定义会转换为 function tool |
 | `tool_choice` | object | 否 | 支持 `auto`、`none`、`any` 和指定 `tool` |
 | `stop_sequences` | array | 否 | 转换为 `stop` |
@@ -359,9 +362,11 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `instructions` | string/array | 否 | 转换为首条 system 消息 |
 | `tools` | array | 否 | Function tools |
 | `tool_choice` | string/object | 否 | Responses function 选择会转换为 Chat Completions 格式 |
-| `max_output_tokens` | integer | 否 | 转换为 `max_tokens` |
-| `reasoning.effort` | string | 否 | 转换为 `reasoning_effort` |
+| `max_output_tokens` | integer | 否 | 官方原生 Responses 优先保留此字段，也接受 `max_completion_tokens`、`max_tokens` 作为别名。回退到 Chat 时按目标接口转换 |
+| `reasoning.effort` | string | 否 | 官方原生 Responses 使用嵌套格式，保留 `reasoning` 其他字段；回退到 Chat 时转换为 `reasoning_effort` |
 | `stream` | boolean | 否 | 返回 Responses 风格 SSE |
+
+官方原生 Responses 不发送 `stop`、`stop_sequences`；不支持采样时，从 `include` 中仅去掉 `message.output_text.logprobs`。
 
 ### 其他代理路径
 

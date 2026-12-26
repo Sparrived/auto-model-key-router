@@ -462,9 +462,9 @@ func FilterFunctionTools(payload *canonical.Value) *canonical.Value {
 // 移植 proxy_support.py:84。没有 model 字段时**原样返回入参 body**（不做任何改写），
 // 这是"不是我们要代理的对话请求"的信号。
 //
-// native=true 表示调用方给的就是目标方言的体，基本原样转发，只把任务的固定参数按
-// 方言改名：
-//   - reasoning_effort 在原生体里没有对应概念，直接丢掉（与模型级设置一致）。
+// native=true 时保留原生结构。官方 Responses 能用 reasoning.effort 表达推理强度，
+// 与 Chat 共用模型和任务设置；其余原生端点只把任务的固定参数按方言改名：
+//   - 不注入 reasoning_effort（与模型级设置一致）。
 //   - Anthropic 的 messages 体只认 stop_sequences，直接塞 stop 会被上游静默忽略；
 //     Responses 体两者都没有，保持原样。
 func UpstreamBody(
@@ -477,6 +477,7 @@ func UpstreamBody(
 	reasoningModelID string,
 	taskParams *canonical.Value,
 	path string,
+	api OpenAIEndpoint,
 ) ([]byte, error) {
 	// Tavily 原生请求没有 model，且不应让旧客户端的 api_key 覆盖池中选出的凭据。
 	if endpoint.FamilyOf(path) == endpoint.FamilyTavily {
@@ -491,7 +492,7 @@ func UpstreamBody(
 	upstreamPayload := payload.Clone()
 	upstreamPayload.Obj.Set("model", canonical.NewString(modelID))
 
-	if native {
+	if native && api != OpenAIResponses {
 		anthropicBody := upstreamPayload.Lookup("messages") != nil
 		nativeParams := canonical.NewObject()
 		if taskParams.IsObject() {
@@ -533,12 +534,18 @@ func UpstreamBody(
 	}
 	upstreamPayload = ApplyReasoningEffort(upstreamPayload, reasoningTarget, cfg)
 	upstreamPayload = ApplyTaskParams(upstreamPayload, taskParams)
+	if native {
+		// 不把原生 Responses 的 input / tools 改成 Chat 结构，也不注入 stream_options。
+		api.AdaptParams(upstreamPayload)
+		return []byte(canonical.DumpsOrdered(upstreamPayload)), nil
+	}
 	if endpoint.IsGemini(path) {
 		// The inbound converter already built a validated Chat payload.
 		upstreamPayload.Obj.Set("stream", canonical.NewBool(stream))
 	} else {
 		upstreamPayload = protocol.AdaptMessagePayload(upstreamPayload)
 	}
+	api.AdaptParams(upstreamPayload)
 
 	if stream {
 		// include_usage 让上游在流末尾补一个 usage 块。non-dict 的 stream_options
@@ -566,30 +573,10 @@ func UpstreamBodyWithFilteredTools(
 	stream bool,
 	reasoningModelID string,
 	taskParams *canonical.Value,
+	api OpenAIEndpoint,
 ) ([]byte, error) {
-	if payload.Len() == 0 || payload.Lookup("model") == nil {
-		return body, nil
-	}
-	upstreamPayload := FilterFunctionTools(payload)
-	upstreamPayload.Obj.Set("model", canonical.NewString(modelID))
-
-	reasoningTarget := reasoningModelID
-	if reasoningTarget == "" {
-		reasoningTarget = modelID
-	}
-	upstreamPayload = ApplyReasoningEffort(upstreamPayload, reasoningTarget, cfg)
-	upstreamPayload = ApplyTaskParams(upstreamPayload, taskParams)
-	upstreamPayload = protocol.AdaptMessagePayload(upstreamPayload)
-
-	if stream {
-		streamOptions := upstreamPayload.Lookup("stream_options")
-		if !streamOptions.IsObject() {
-			streamOptions = canonical.NewObject()
-		}
-		streamOptions.Obj.Set("include_usage", canonical.NewBool(true))
-		upstreamPayload.Obj.Set("stream_options", streamOptions)
-	}
-	return []byte(canonical.DumpsOrdered(upstreamPayload)), nil
+	return UpstreamBody(body, FilterFunctionTools(payload), modelID, cfg, stream, false,
+		reasoningModelID, taskParams, "chat/completions", api)
 }
 
 // ApplyReasoningEffort 按模型级设置与请求体里的 reasoning 补 reasoning_effort。

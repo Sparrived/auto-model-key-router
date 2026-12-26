@@ -959,7 +959,7 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 - 任务名是**虚拟模型名**，不会出现在 `/v1/models` 里。这与模型别名不同：别名是一个模型的名字，任务名则是一整组路由与参数的别名；如果需要客户端直接调用的名字能在 `/v1/models` 里看到，请给模型加一个别名。
 - 任务可以先**不选模型**（新建时首选模型留空）：先把名字、显示名与固定参数定下来，模型稍后再补。这样的任务被请求时会得到 `404`「任务 TASK_000001 尚未指定模型…」，**不会**退到 `unified-model` 或任何一个模型上——静默回落会让一个忘记选模型的任务照常服务，而调用方无从知道自己实际用的是别的模型。
 - 任务 `params` 里固定了的采样参数会覆盖请求体中的同名参数；请求里**显式传了**这些参数会直接返回 `400`，而不是被静默忽略。不在列表里的参数照常透传。
-- `reasoning_effort` 不再例外：任务固定了它就同样拒绝调用方传入。任务路由面向的是**其他 AI 服务**，不是 Agent 客户端 —— 让调用方拿到一个「我传的值没生效」的静默结果，比明确报错更难排查。固定 `max_tokens` 时，Responses 方言的 `max_output_tokens` 也按同一个参数处理（同样 `400`）。
+- `reasoning_effort` 不再例外：任务固定了它就同样拒绝调用方传入。固定 `max_tokens` 时，`max_output_tokens` 也按同一个参数处理（同样 `400`）；发往 OpenAI 官方 Chat 或 Responses 时，`max_completion_tokens` 也不能重复传入。
 - 任务不接受调用方指定 Key（`TASK_000001[main]` 返回 `400`）。Key 仍由目标模型自身的路由模式（`round_robin` / `priority` / `only_first`）决定，与第 7 节一致。
 - 参数名写错（如 `temprature`）会在**保存时**就报错，不必等到请求时才发现。
 - 走原生 Anthropic（`/v1/messages`）时，固定的 `stop` 会以 `stop_sequences` 发给上游 —— 那是 Anthropic 的叫法，发 `stop` 会被静默忽略。`reasoning_effort` 在原生路径上不发（与模型级设置一致）。
@@ -1648,13 +1648,19 @@ Laya / Jev 这类结构化决策模型的规范调用**不带 `model`**：用哪
 - 这类请求的**请求体逐字节原样转发**（不带 `model` 的体不参与 AMKR 的改写），上游收到它自己规范的形态。
 - 配置里没有 `laya` 路由时返回 `404`「模型 laya 未配置；请先在 AMKR 的模型设置中配置该模型」，而不是 `400`「请求体中缺少 model 字段」。
 
-兼容转换包括：
+转换到 Chat Completions 时，兼容处理包括：
 
 - `max_output_tokens` → `max_tokens`
 - `stop_sequences` → `stop`
 - Responses 的 `instructions`、function call、function output 和 tools 转换
 - Anthropic 的 `system`、`tools`、`tool_use`、`tool_result` 转换
 - `stream: true` 时自动补充 `stream_options.include_usage=true`，并从 SSE chunk 中提取 usage 用于统计
+
+**OpenAI 官方接口**：无需额外配置。AMKR 按每次实际请求的目标地址判断，不看供应商名称。发往 `https://api.openai.com/v1/chat/completions` 时，旧客户端的 `max_tokens` 会转成 `max_completion_tokens`；发往官方 `/v1/responses` 时使用 `max_output_tokens`。新旧字段同时出现时，优先保留目标接口的标准字段。第三方中转不应用这组规则。
+
+采样参数按解析后的上游模型和生效的推理强度处理。例如 `gpt-6-luna` 默认开启推理，客户端即使传了 `temperature: 0`，AMKR 也会省略它；显式设置 `reasoning_effort: "none"` 且没有模型或任务设置覆盖时，才会保留。`gpt-5.4` 默认不推理，未指定强度时会保留温度。AMKR 不会为兼容采样而关闭推理。
+
+Luna 的 Chat 请求不发送 `stop`。需要同时使用推理和函数工具时，请用 Responses；该接口不发送停止序列，不支持采样时也只从 `include` 中移除 `message.output_text.logprobs`，其余选项保持不变。
 
 高级多模态、托管工具等能力仍取决于上游 OpenAI-compatible 服务的兼容程度。
 
@@ -1687,7 +1693,7 @@ Laya / Jev 这类结构化决策模型的规范调用**不带 `model`**：用哪
 - **显式传了任务已固定的采样参数**：错误信息会列出冲突的参数名。任务固定了什么就不能再传什么，去掉这些字段即可。
 - **写了 `TASK_XXXXXX[key]`**：任务不接受调用方指定 Key，Key 由目标模型自身的路由模式决定。
 
-`reasoning_effort` 也在这条规则之内（不再是例外）：任务固定了它就会报 `400`。固定 `max_tokens` 时，Anthropic 方言的 `stop_sequences` 与 Responses 方言的 `max_output_tokens` 都算同一个参数。
+`reasoning_effort` 也在这条规则之内。任务固定 `stop` 时不要传 `stop_sequences`；固定 `max_tokens` 时不要传 `max_output_tokens`，走 OpenAI 官方 Chat 或 Responses 时也不要传 `max_completion_tokens`。
 
 ### 请求任务名返回 404
 
