@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 264" role="img" aria-labelledby="title desc">
+  <title id="title">AMKR · Auto Model Key Router</title>
+  <desc id="desc">One model name, daily, branches to three ordered targets: north/main, north/backup, south/main.</desc>
+  <defs>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse"><circle cx="8" cy="8" r="1" fill="#edc5ae" opacity=".18"/></pattern>
+  </defs>
+  <rect width="1120" height="264" rx="22" fill="#241f20"/>
+  <rect x="416" width="688" height="264" fill="url(#grid)"/>
+  <g font-family="Arial, Helvetica, sans-serif" fill="#fff8f2">
+    <g transform="translate(52 74) scale(1.25)">
+      <rect width="64" height="64" rx="16" fill="#a34f3d"/>
+      <path d="M18 21h28M18 32h28M18 43h28" stroke="#fff8f2" stroke-width="5" stroke-linecap="round"/>
+      <circle cx="18" cy="21" r="4" fill="#edc5ae"/><circle cx="46" cy="43" r="4" fill="#edc5ae"/>
+    </g>
+    <text x="149" y="145" font-size="86" font-weight="700" letter-spacing="-4">AMKR</text>
+    <text x="55" y="195" fill="#edc5ae" font-size="22" letter-spacing="1.5">Auto Model Key Router</text>
+  </g>
+  <g fill="none" stroke-width="3" stroke-linecap="round">
+    <path d="M650 132H816M696 132C753 132 738 204 792 204H816" stroke="#96847c" stroke-dasharray="5 8"/>
+    <path d="M650 132H696C753 132 738 60 792 60H816" stroke="#ff956e"/>
+    <circle cx="696" cy="132" r="6" fill="#ff956e"/>
+  </g>
+  <g font-family="Consolas, monospace" font-size="19">
+    <rect x="484" y="105" width="166" height="54" rx="27" fill="#fff3e9"/>
+    <text x="567" y="139" text-anchor="middle" font-weight="bold" fill="#812f20">daily</text>
+    <g transform="translate(816 60)"><rect y="-24" width="254" height="48" rx="10" fill="#562f29" stroke="#ff956e"/><text x="17" y="7" fill="#ffac89">01</text><text x="62" y="7" fill="#fff8f2">north / main</text></g>
+    <g transform="translate(816 132)"><rect y="-24" width="254" height="48" rx="10" fill="#332d2e" stroke="#695d58"/><text x="17" y="7" fill="#ffac89">02</text><text x="62" y="7" fill="#fff8f2">north / backup</text></g>
+    <g transform="translate(816 204)"><rect y="-24" width="254" height="48" rx="10" fill="#332d2e" stroke="#695d58"/><text x="17" y="7" fill="#ffac89">03</text><text x="62" y="7" fill="#fff8f2">south / main</text></g>
+  </g>
+</svg>
