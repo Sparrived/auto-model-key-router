@@ -16,9 +16,11 @@ import (
 
 // 永不序列化 SDK Record：其中有 APIKey、响应头、客户端地址、凭据来源等敏感数据。
 type usageEvent struct {
-	Tokens              *imageTokens  `json:"tokens,omitempty"`
-	ResponseServiceTier string        `json:"response_service_tier,omitempty"`
-	ImageDetails        *imageDetails `json:"image_details,omitempty"`
+	Tokens               *imageTokens  `json:"tokens,omitempty"`
+	ServiceTier          string        `json:"service_tier,omitempty"`
+	EffectiveServiceTier string        `json:"effective_service_tier,omitempty"`
+	ResponseServiceTier  string        `json:"response_service_tier,omitempty"`
+	ImageDetails         *imageDetails `json:"image_details,omitempty"`
 
 	Execution  string               `json:"execution_id"`
 	AuthIndex  string               `json:"auth_index"`
@@ -57,14 +59,20 @@ func (e *usageEvent) attachDetails(r usage.Record) {
 			}
 		}
 	}
-	for _, raw := range []string{r.ResponseServiceTier, d.ResponseServiceTier, d.UpstreamServiceTier} {
+	e.ServiceTier = knownTier(r.ServiceTier)
+	e.EffectiveServiceTier = knownTier(r.EffectiveServiceTier)
+	e.ResponseServiceTier = knownTier(r.ResponseServiceTier, d.ResponseServiceTier, d.UpstreamServiceTier)
+	// SDK v8.1.35 将 xAI 视频的请求时长和实际时长都放在 AudioSeconds，无法区分，故不透传。
+}
+
+func knownTier(values ...string) string {
+	for _, raw := range values {
 		switch v := strings.ToLower(strings.TrimSpace(raw)); v {
-		case "default", "standard", "priority", "flex", "batch", "fast", "scale":
-			e.ResponseServiceTier = v
-			return
+		case "auto", "default", "standard", "priority", "flex", "batch", "fast", "ultrafast", "scale":
+			return v
 		}
 	}
-	// SDK v8.1.35 将 xAI 视频的请求时长和实际时长都放在 AudioSeconds，无法区分，故不透传。
+	return ""
 }
 
 // 未携带 event 的帧是心跳。序号检测管道丢帧，累计 dropped 检测回调缓冲区溢出。

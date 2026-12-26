@@ -18,6 +18,9 @@ import (
 
 func TestMain(m *testing.M) {
 	if os.Getenv("AMKR_TEST_CPA_CHILD") == "1" {
+		if url := os.Getenv("AMKR_TEST_CODEX_UPSTREAM"); url != "" {
+			useLoopbackStore(url)
+		}
 		main()
 		return
 	}
@@ -40,6 +43,11 @@ func TestRejectInvalidStartup(t *testing.T) {
 
 // 测试子进程调用实际入口，独立工作目录、动态回环端口、无用户配置或上游凭据。
 func TestLoopbackAndParentEOF(t *testing.T) {
+	startLoopback(t, "", map[string]string{"local.json": `{"type":"claude","email":"test@example.invalid"}`}, nil)
+}
+
+func startLoopback(t *testing.T, upstream string, credentials map[string]string, checkUsage func([]usageEvent)) (startup, string, string) {
+	t.Helper()
 	ln, err := net.Listen("tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -47,17 +55,20 @@ func TestLoopbackAndParentEOF(t *testing.T) {
 	addr := ln.Addr().(*net.TCPAddr)
 	ln.Close()
 	p := startup{Proof: strings.Repeat("p", 32), Version: 1, Port: addr.Port, ManagementKey: strings.Repeat("m", 32), APIKey: strings.Repeat("a", 32)}
-	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
-	defer cancel()
+	// t.Context 在 Cleanup 前已取消，子进程应先通过 stdin EOF 正常退出。
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
 	cmd := exec.CommandContext(ctx, os.Args[0])
 	cmd.Dir = t.TempDir()
 	if err := os.Mkdir(filepath.Join(cmd.Dir, "auth"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(cmd.Dir, "auth", "local.json"), []byte(`{"type":"claude","email":"test@example.invalid"}`), 0600); err != nil {
-		t.Fatal(err)
+	for name, data := range credentials {
+		if err := os.WriteFile(filepath.Join(cmd.Dir, "auth", name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cmd.Env = append(os.Environ(), "AMKR_TEST_CPA_CHILD=1", "MANAGEMENT_PASSWORD=ignored", "HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "NO_PROXY=localhost,127.0.0.1")
+	cmd.Env = append(os.Environ(), "AMKR_TEST_CPA_CHILD=1", "AMKR_TEST_CODEX_UPSTREAM="+upstream, "MANAGEMENT_PASSWORD=ignored", "HTTPS_PROXY=http://127.0.0.1:1", "HTTP_PROXY=http://127.0.0.1:1", "NO_PROXY=localhost,127.0.0.1")
 	var output bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &output, &output
 	pipe, err := cmd.StdinPipe()
@@ -67,7 +78,7 @@ func TestLoopbackAndParentEOF(t *testing.T) {
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	defer func() {
+	t.Cleanup(func() {
 		pipe.Close()
 		if err := cmd.Wait(); err != nil {
 			t.Errorf("工作进程未正常退出: %v", err)
@@ -75,7 +86,19 @@ func TestLoopbackAndParentEOF(t *testing.T) {
 		if strings.Contains(output.String(), p.APIKey) || strings.Contains(output.String(), p.ManagementKey) {
 			t.Error("不应输出密钥")
 		}
-	}()
+		// 等进程退出后再读缓冲区，确保 SDK 异步用量回调已排空。
+		if checkUsage != nil && !t.Failed() {
+			var events []usageEvent
+			for line := range strings.Lines(output.String()) {
+				data, ok := strings.CutPrefix(line, "AMKR_USAGE "+p.Proof+" ")
+				var frame usageFrame
+				if ok && json.Unmarshal([]byte(data), &frame) == nil && frame.Event != nil {
+					events = append(events, *frame.Event)
+				}
+			}
+			checkUsage(events)
+		}
+	})
 	if err := json.NewEncoder(pipe).Encode(p); err != nil {
 		t.Fatal(err)
 	}
@@ -108,6 +131,8 @@ func TestLoopbackAndParentEOF(t *testing.T) {
 		{"GET", "/v1/models", p.APIKey, 200},
 		{"GET", "/v1/models", p.ManagementKey, 401},
 		{"GET", "/v8/management/credentials", p.ManagementKey, 200},
+		{"GET", tierPath, p.APIKey, 401},
+		{"PATCH", tierPath, p.APIKey, 401},
 		{"GET", "/v8/management/config", p.ManagementKey, 200},
 		{"GET", "/v8/management/observability/usage/queue", p.ManagementKey, 403},
 		{"GET", "/v8/management/credentials", "ignored", 401},
@@ -152,4 +177,5 @@ func TestLoopbackAndParentEOF(t *testing.T) {
 	if err != nil || bytes.Contains(data, []byte(p.ManagementKey)) {
 		t.Error("未安全生成配置")
 	}
+	return p, "http://" + addr.String(), cmd.Dir
 }

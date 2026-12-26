@@ -58,10 +58,10 @@ func TestSDKUsageCallback(t *testing.T) {
 }
 
 func TestBillingDoesNotGuess(t *testing.T) {
-	r := usage.Record{ServiceTier: "priority", EffectiveServiceTier: "priority", Detail: usage.Detail{OutputTokens: 60, RequestedImageDetails: &usage.ImageDetails{Resolution: "1080p"}, MediaCounts: &usage.MediaCounts{AudioSeconds: usage.Float64Ptr(8), PromptMedia: usage.Int64Ptr(2)}}}
+	r := usage.Record{ServiceTier: "priority", EffectiveServiceTier: "ultrafast", Detail: usage.Detail{OutputTokens: 60, RequestedImageDetails: &usage.ImageDetails{Resolution: "1080p"}, MediaCounts: &usage.MediaCounts{AudioSeconds: usage.Float64Ptr(8), PromptMedia: usage.Int64Ptr(2)}}}
 	var e usageEvent
 	e.attachDetails(r)
-	if e.Tokens != nil || e.ResponseServiceTier != "" || e.ImageDetails != nil {
+	if e.Tokens != nil || e.ServiceTier != "priority" || e.EffectiveServiceTier != "ultrafast" || e.ResponseServiceTier != "" || e.ImageDetails != nil {
 		t.Fatal("不能将请求期望、媒体总数或文本补全用量当作已知图片或视频输出")
 	}
 }

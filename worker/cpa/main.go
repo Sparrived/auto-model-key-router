@@ -118,6 +118,8 @@ plugins:
 
 // 托管配置和插件不能通过 CPA 自身的管理路由改写；其余鉴权仍由 SDK 负责。
 func managedRoutes(c *gin.Context) {
+	// 档位标记只能由选中凭据后的进程内回调产生。
+	c.Request.Header.Del(tierHeader)
 	if credentialRoute(c) {
 		return
 	}
@@ -167,8 +169,11 @@ func run(ctx context.Context, cancel context.CancelFunc) error {
 			c.AbortWithStatus(204)
 		}
 	}
+	tiers := &tierHost{}
+	configureTierRules(cfg)
 	service, err := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath(path).
-		WithServerOptions(api.WithMiddleware(proof, managedRoutes)).
+		WithPluginInterceptorHost(tiers).
+		WithServerOptions(api.WithMiddleware(proof, managedRoutes), api.WithRouterConfigurator(tiers.register)).
 		// 禁止 SDK 从磁盘热载未经宿主验证的配置，凭据文件变更在重启时重新读取。
 		WithWatcherFactory(func(string, string, func(*config.Config)) (*cliproxy.WatcherWrapper, error) {
 			return &cliproxy.WatcherWrapper{}, nil
