@@ -330,6 +330,7 @@ var specCPAAccountFields = newModelSpec("CPAAccountFields",
 	req("auth_index", kindStr).minLenOf(1),
 	def("label", kindStr),
 	def("note", kindStr),
+	def("service_tier_policy", kindStr),
 )
 
 var specCPAAccountRoutingReset = newModelSpec("CPAAccountRoutingReset",

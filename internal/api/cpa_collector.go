@@ -198,6 +198,7 @@ func sumCPAUsage(rows []metrics.QuotaRequest) *accountUsage {
 			u.MissingRequests += r.Count
 		}
 		u.Usage = append(u.Usage, capacityUsage{Billing: r.Billed, Model: r.Model, Prompt: r.Prompt, Completion: r.Completion, CacheRead: r.CacheRead, CacheWrite: r.CacheWrite,
+			ServiceTier: r.Billing.RequestedServiceTier, EffectiveServiceTier: r.Billing.EffectiveServiceTier, ResponseServiceTier: r.Billing.ServiceTier,
 			Requests: r.Count, Incomplete: r.Incomplete, Failed: !r.Success})
 	}
 	return u

@@ -43,9 +43,10 @@ func TestCPAImageAccountingUpgrade(t *testing.T) {
 	}
 	totals, err := s.CPAUsageTotals(ctx, "i", at-5, at)
 	groups := totals["a"]
-	if err != nil || len(groups) != 3 || groups[0].ImageRequest || groups[0].Count != 1 || groups[0].ImageCount != nil ||
-		!groups[1].ImageRequest || groups[1].Count != 3 || groups[1].ImageCount == nil || *groups[1].ImageCount != 5 ||
-		!groups[2].ImageRequest || groups[2].Count != 1 || groups[2].ImageCount != nil {
+	if err != nil || len(groups) != 4 || groups[0].ImageRequest || groups[0].Count != 1 || groups[0].ImageCount != nil ||
+		!groups[1].ImageRequest || groups[1].Count != 2 || groups[1].ImageCount == nil || *groups[1].ImageCount != 3 ||
+		groups[2].Billing.ServiceTier != "priority" || groups[2].Count != 1 || groups[2].ImageCount == nil || *groups[2].ImageCount != 2 ||
+		!groups[3].ImageRequest || groups[3].Count != 1 || groups[3].ImageCount != nil {
 		t.Fatalf("生图标识和已知、未知张数应独立聚合: %+v %v", groups, err)
 	}
 }

@@ -11,21 +11,23 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 )
 
-// BillingDetails 仅含计价需要的响应事实。未上报的维度保留 nil，尤其不能把图像输入当成生成张数。
+// BillingDetails 保留计价事实和 CPA 请求档位。旧账本的 service_tier 始终表示上游响应。
 type BillingDetails struct {
-	ImageInput   *int64   `json:"image_input_tokens,omitempty"`
-	ImageOutput  *int64   `json:"image_output_tokens,omitempty"`
-	ImageCached  *int64   `json:"image_cached_tokens,omitempty"`
-	Images       *int64   `json:"images,omitempty"`
-	InputImages  *int64   `json:"input_images,omitempty"`
-	VideoSeconds *float64 `json:"video_seconds,omitempty"`
-	Resolution   string   `json:"resolution,omitempty"`
-	ServiceTier  string   `json:"service_tier,omitempty"`
+	ImageInput           *int64   `json:"image_input_tokens,omitempty"`
+	ImageOutput          *int64   `json:"image_output_tokens,omitempty"`
+	ImageCached          *int64   `json:"image_cached_tokens,omitempty"`
+	Images               *int64   `json:"images,omitempty"`
+	InputImages          *int64   `json:"input_images,omitempty"`
+	VideoSeconds         *float64 `json:"video_seconds,omitempty"`
+	Resolution           string   `json:"resolution,omitempty"`
+	ServiceTier          string   `json:"service_tier,omitempty"`
+	RequestedServiceTier string   `json:"requested_service_tier,omitempty"`
+	EffectiveServiceTier string   `json:"effective_service_tier,omitempty"`
 }
 
 var billingResolution = regexp.MustCompile(`^(?:[1-9][0-9]{1,4}p|[1-9][0-9]?(?:\.[0-9])?k|[1-9][0-9]{1,4}x[1-9][0-9]{1,4})$`)
 
-// 上游字符串不得直接进入账本或统计 API；服务等级只认实际返回的已知档位。
+// 上游字符串不得直接进入账本或统计 API。
 func (b BillingDetails) Clean() BillingDetails {
 	for _, v := range []**int64{&b.ImageInput, &b.ImageOutput, &b.ImageCached, &b.Images, &b.InputImages} {
 		if *v != nil && (**v < 0 || **v > 1<<40) {
@@ -39,11 +41,13 @@ func (b BillingDetails) Clean() BillingDetails {
 	if b.Resolution != "" && !billingResolution.MatchString(b.Resolution) {
 		b.Resolution = ""
 	}
-	b.ServiceTier = strings.ToLower(strings.TrimSpace(b.ServiceTier))
-	switch b.ServiceTier {
-	case "default", "standard", "priority", "flex", "batch", "fast", "scale":
-	default:
-		b.ServiceTier = ""
+	for _, tier := range []*string{&b.ServiceTier, &b.RequestedServiceTier, &b.EffectiveServiceTier} {
+		*tier = strings.ToLower(strings.TrimSpace(*tier))
+		switch *tier {
+		case "auto", "default", "standard", "priority", "flex", "batch", "fast", "ultrafast", "scale":
+		default:
+			*tier = ""
+		}
 	}
 	return b
 }

@@ -61,9 +61,11 @@ func collectCPAUsage(ctx context.Context, client cpaManagementClient, store *met
 
 // 仅解析归属、时间与计费所需的白名单字段；尤其不要保存 api_key、source 和 response_headers。
 type cpaUsageEvent struct {
-	ResponseServiceTier string `json:"response_service_tier"`
-	UpstreamServiceTier string `json:"upstream_service_tier"`
-	ImageDetails        struct {
+	ServiceTier          string `json:"service_tier"`
+	EffectiveServiceTier string `json:"effective_service_tier"`
+	ResponseServiceTier  string `json:"response_service_tier"`
+	UpstreamServiceTier  string `json:"upstream_service_tier"`
+	ImageDetails         struct {
 		Resolution string `json:"resolution"`
 		ImageSize  string `json:"image_size"`
 		Size       string `json:"size"`
@@ -142,6 +144,7 @@ func (e cpaUsageEvent) execution(instance string) (metrics.CPAExecution, bool) {
 	// token_breakdown 负责总量，tokens 负责互相重叠的模态维度。即使用量总数缺失，
 	// 已知的生成张数也有效。绝不能把 completion_tokens 或 prompt_media 当成输出图片。
 	b := metrics.BillingDetails{Images: r.ImageCount,
+		RequestedServiceTier: e.ServiceTier, EffectiveServiceTier: e.EffectiveServiceTier,
 		ServiceTier: firstNonEmpty(e.ResponseServiceTier, e.UpstreamServiceTier),
 		Resolution:  firstNonEmpty(e.ImageDetails.Resolution, e.ImageDetails.ImageSize, e.ImageDetails.Size)}
 	if e.Tokens != nil {

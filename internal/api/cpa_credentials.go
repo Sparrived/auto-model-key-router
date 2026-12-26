@@ -26,6 +26,14 @@ type credentialAction struct {
 var oauthStatePattern = regexp.MustCompile(`^[A-Za-z0-9_-]{16,128}$`)
 var credentialFilePattern = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_.@+-]{0,174}\.json$`)
 
+func (s *Server) runningWorkerClient(r *http.Request) (cpaManagementClient, error) {
+	spec, err := s.runningWorker(r)
+	if err != nil {
+		return cpaManagementClient{}, err
+	}
+	return cpaManagementClient{baseURL: "http://127.0.0.1:" + strconv.Itoa(spec.Port), http: s.Workers.Client(spec.ID, 10*time.Second), key: spec.ManagementKey}, nil
+}
+
 // 不能向外部实例、代理或跟随 30x 递交凭据。OAuth 授权地址仅返回给用户浏览器。
 func (s *Server) registerWorkerCredentials(mux *http.ServeMux) []string {
 	var patterns []string
@@ -35,7 +43,7 @@ func (s *Server) registerWorkerCredentials(mux *http.ServeMux) []string {
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-store")
 			s.run(w, http.StatusOK, func() (*canonical.Value, error) {
-				spec, err := s.runningWorker(r)
+				client, err := s.runningWorkerClient(r)
 				if err != nil {
 					return nil, err
 				}
@@ -45,7 +53,6 @@ func (s *Server) registerWorkerCredentials(mux *http.ServeMux) []string {
 				if d.Decode(&payload) != nil || d.Decode(new(any)) != io.EOF {
 					return nil, httpErrorf(422, "凭据参数无效或超过 256 KiB")
 				}
-				client := cpaManagementClient{baseURL: "http://127.0.0.1:" + strconv.Itoa(spec.Port), http: s.Workers.Client(spec.ID, 10*time.Second), key: spec.ManagementKey}
 				return runCredentialAction(r.Context(), client, action, payload)
 			})
 		})

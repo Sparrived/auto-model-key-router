@@ -136,15 +136,18 @@ func (c *quotaCapacity) reliable() bool {
 }
 
 type capacityUsage struct {
-	Billing    *pricing.Charge `json:"billing,omitempty"`
-	Requests   int64           `json:"requests,omitempty"`
-	Incomplete bool            `json:"incomplete,omitempty"`
-	Failed     bool            `json:"failed,omitempty"`
-	Model      string          `json:"upstream_model_id"`
-	Prompt     int64           `json:"prompt_tokens"`
-	Completion int64           `json:"completion_tokens"`
-	CacheRead  int64           `json:"cache_read_input_tokens"`
-	CacheWrite int64           `json:"cache_creation_input_tokens"`
+	ServiceTier          string          `json:"service_tier,omitempty"`
+	EffectiveServiceTier string          `json:"effective_service_tier,omitempty"`
+	ResponseServiceTier  string          `json:"response_service_tier,omitempty"`
+	Billing              *pricing.Charge `json:"billing,omitempty"`
+	Requests             int64           `json:"requests,omitempty"`
+	Incomplete           bool            `json:"incomplete,omitempty"`
+	Failed               bool            `json:"failed,omitempty"`
+	Model                string          `json:"upstream_model_id"`
+	Prompt               int64           `json:"prompt_tokens"`
+	Completion           int64           `json:"completion_tokens"`
+	CacheRead            int64           `json:"cache_read_input_tokens"`
+	CacheWrite           int64           `json:"cache_creation_input_tokens"`
 }
 
 func estimateCapacity(ctx context.Context, store *metrics.Store, scope quotaScope, samples []metrics.QuotaSample) *quotaCapacity {

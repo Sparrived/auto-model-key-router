@@ -10,6 +10,7 @@ type Details struct {
 	ImageInput, ImageOutput, ImageCached, Images, InputImages *int64
 	VideoSeconds                                              *float64
 	Resolution, ServiceTier                                   string
+	RequestedServiceTier, EffectiveServiceTier                string
 }
 
 type Usage struct {
@@ -41,6 +42,18 @@ func (c *Charge) Add(part Charge) {
 	c.Partial = c.Partial || part.Partial
 }
 
+// AllowsStandardRate 不用请求档位认定实际计价档位；特殊请求未获上游确认时也不套标准价。
+func (d Details) AllowsStandardRate() bool {
+	if d.ServiceTier != "" {
+		return d.ServiceTier == "default" || d.ServiceTier == "standard"
+	}
+	tier := d.EffectiveServiceTier
+	if tier == "" {
+		tier = d.RequestedServiceTier
+	}
+	return tier == "" || tier == "auto" || tier == "standard" || tier == "default"
+}
+
 func (e Entry) rates(u Usage) (Tier, bool) {
 	base := Tier{Input: e.Input, Output: e.Output, CacheRead: e.CacheRead, CacheWrite: e.CacheWrite, Tiers: e.Tiers, ImageInput: e.ImageInput, ImageOutput: e.ImageOutput, ImageCacheRead: e.ImageCacheRead}
 	switch u.ServiceTier {
@@ -54,7 +67,10 @@ func (e Entry) rates(u Usage) (Tier, bool) {
 			return Tier{}, false
 		}
 		base = *e.Priority
-	case "", "standard", "default":
+	default:
+		if !u.AllowsStandardRate() {
+			return Tier{}, false
+		}
 		if e.OffPeak != nil {
 			if u.At.IsZero() {
 				return Tier{}, false
@@ -73,8 +89,6 @@ func (e Entry) rates(u Usage) (Tier, bool) {
 				}
 			}
 		}
-	default:
-		return Tier{}, false
 	}
 	// 依据单次完整输入（含缓存）选档，整次请求使用同一费率，不按超额部分累进。
 	chosen := base

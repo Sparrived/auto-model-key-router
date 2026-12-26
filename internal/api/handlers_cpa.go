@@ -182,6 +182,8 @@ type cpaAccount struct {
 	UsageToday *accountUsage `json:"usage_today,omitempty"`
 	UsageMonth *accountUsage `json:"usage_month,omitempty"`
 
+	ServiceTierPolicy string `json:"service_tier_policy,omitempty"` // 缺省表示该凭据不支持账号级速度设置。
+
 	quotaObservedAt string // 取被动快照或现场探测的时间，不用清单读取时间代替。
 
 	AuthIndex     string            `json:"auth_index"`
@@ -299,6 +301,9 @@ func (s *Server) handleListCPAAccounts(w http.ResponseWriter, r *http.Request) {
 			for i := range report.Instances {
 				if report.Instances[i].Worker != nil {
 					report.Instances[i].Worker = &cpaworker.Status{State: "disabled"}
+					for j := range report.Instances[i].Accounts {
+						report.Instances[i].Accounts[j].ServiceTierPolicy = ""
+					}
 				}
 			}
 		}
@@ -520,6 +525,9 @@ func (s *Server) collectCPAInstance(ctx context.Context, instance configops.CPAI
 		// 被动信号先落成窗口：即使额度探测失败或对端没有额度插件，看板也有东西可显示。
 		account.Windows = passiveQuotaWindows(provider, signalsOf(file.Quota))
 		report.Accounts = append(report.Accounts, account)
+	}
+	if instance.Worker && len(report.Accounts) != 0 {
+		fillWorkerTierPolicies(ctx, client, report.Accounts)
 	}
 
 	s.fillQuotaWindows(ctx, client, report.Accounts)

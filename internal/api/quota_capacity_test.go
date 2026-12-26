@@ -26,6 +26,9 @@ func TestCodexPoolsAndProvisionalCapacity(t *testing.T) {
 	var rows []metrics.CPAExecution
 	for i, model := range []string{"text-a", "image", "text-b", "text-a"} {
 		r := metrics.QuotaRequest{At: now - 88000 + int64(i)*29000, Model: model, Success: true, Prompt: 100}
+		if i == 0 {
+			r.Billing.EffectiveServiceTier = "ultrafast"
+		}
 		if model == "image" {
 			r.Prompt = 9000
 		}
@@ -41,6 +44,9 @@ func TestCodexPoolsAndProvisionalCapacity(t *testing.T) {
 	c := estimateCapacity(t.Context(), store, scope, samples)
 	if !c.Provisional || c.reliable() || c.TotalTokens != 30000 || len(c.Usage) != 2 || c.Requests != 3 {
 		t.Fatalf("跨日周额度应只用两个文本模型：%+v", c)
+	}
+	if c.Usage[0].Billing == nil || !c.Usage[0].Billing.Partial || c.Usage[1].Billing != nil {
+		t.Fatalf("缺价时混有未确认高速请求的模型不能按标准价外推：%+v", c.Usage)
 	}
 	scope.since = now - 2000
 	if c := estimateCapacity(t.Context(), store, scope, samples); c.Status != "insufficient" {

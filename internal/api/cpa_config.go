@@ -195,6 +195,37 @@ func (s *Server) handlePatchCPARuntimeConfig(w http.ResponseWriter, r *http.Requ
 	})
 }
 
+const workerTierPath = "/amkr/service-tier-policies"
+
+type workerTierPolicy struct {
+	Name      string `json:"name"`
+	AuthIndex string `json:"auth_index"`
+	Policy    string `json:"service_tier_policy"`
+}
+
+func validTierPolicy(v string) bool {
+	return v == "follow" || v == "standard" || v == "fast" || v == "ultrafast"
+}
+
+// 旧版 Worker 没有此接口，不能把探测失败当成“跟随客户端”，也不影响原有账号清单。
+func fillWorkerTierPolicies(ctx context.Context, client cpaManagementClient, accounts []cpaAccount) {
+	var policies []workerTierPolicy
+	if err := client.do(ctx, http.MethodGet, workerTierPath, nil, &policies); err != nil {
+		return
+	}
+	byIndex := make(map[string]workerTierPolicy, len(policies))
+	for _, p := range policies {
+		if p.AuthIndex != "" && p.Name != "" && validTierPolicy(p.Policy) {
+			byIndex[p.AuthIndex] = p
+		}
+	}
+	for i, a := range accounts {
+		if p, ok := byIndex[a.AuthIndex]; ok && p.Name == a.Name && a.Provider == "codex" && a.AccountType == "oauth" {
+			accounts[i].ServiceTierPolicy = p.Policy
+		}
+	}
+}
+
 func (s *Server) handleCPAAccountAction(w http.ResponseWriter, r *http.Request, action string) {
 	s.run(w, http.StatusOK, func() (*canonical.Value, error) {
 		var spec *modelSpec
@@ -210,7 +241,16 @@ func (s *Server) handleCPAAccountAction(w http.ResponseWriter, r *http.Request, 
 		if err != nil {
 			return nil, err
 		}
-		client, err := s.cpaClientForInstance(r, r.PathValue("instance_id"))
+		var client cpaManagementClient
+		policy := optString(payload, "service_tier_policy")
+		if policy != nil {
+			if action != "fields" || !validTierPolicy(*policy) {
+				return nil, httpErrorf(422, "推理速度仅支持 follow、standard、fast、ultrafast")
+			}
+			client, err = s.runningWorkerClient(r)
+		} else {
+			client, err = s.cpaClientForInstance(r, r.PathValue("instance_id"))
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -230,7 +270,11 @@ func (s *Server) handleCPAAccountAction(w http.ResponseWriter, r *http.Request, 
 			path = "/v8/management/credentials/fields"
 			method = http.MethodPatch
 			body.SetKey("name", canonical.NewString(payload.Lookup("name").StringValue()))
-			updated := false
+			updated := policy != nil
+			if policy != nil {
+				path = workerTierPath
+				body.SetKey("service_tier_policy", canonical.NewString(*policy))
+			}
 			for _, field := range []string{"label", "note"} {
 				if value := optString(payload, field); value != nil {
 					body.SetKey(field, canonical.NewString(*value))
@@ -238,10 +282,17 @@ func (s *Server) handleCPAAccountAction(w http.ResponseWriter, r *http.Request, 
 				}
 			}
 			if !updated {
-				return nil, httpErrorf(http.StatusUnprocessableEntity, "至少需要提供 label 或 note")
+				return nil, httpErrorf(http.StatusUnprocessableEntity, "至少需要提供 label、note 或 service_tier_policy")
 			}
 		}
-		if err := client.do(r.Context(), method, path, json.RawMessage(canonical.DumpsOrdered(body)), nil); err != nil {
+		raw := json.RawMessage(canonical.DumpsOrdered(body))
+		if policy != nil {
+			// 和名称、备注一次提交；不支持策略时不能降级成只保存部分字段。
+			var saved workerTierPolicy
+			if err := client.do(r.Context(), method, path, raw, &saved); err != nil || saved.AuthIndex != authIndex || saved.Name != payload.Lookup("name").StringValue() || saved.Policy != *policy {
+				return nil, httpErrorf(502, "未能确认推理速度已保存，请刷新账号并确认托管 Worker 已升级且凭据可写")
+			}
+		} else if err := client.do(r.Context(), method, path, raw, nil); err != nil {
 			return nil, httpErrorf(http.StatusBadGateway, "CPA 账号操作失败: %s", err.Error())
 		}
 		return canonicalFromAny(cpaAccountActionResponse{

@@ -138,10 +138,13 @@ func (s *Store) CPAUsage(ctx context.Context, account string, start, end int64) 
 // CPAUsageTotals 按实例读取 (start,end]。单独保留未分类组，以免合计后掩盖缺失。
 func (s *Store) CPAUsageTotals(ctx context.Context, instance string, start, end int64) (map[string][]QuotaRequest, error) {
 	// SUM 会忽略 NULL，故必须先按张数是否已知拆组，不能让未知张数混入已知合计。
-	rows, err := s.readDB.QueryContext(ctx, `SELECT account,model,success,incomplete,COUNT(*),SUM(prompt),SUM(completion),SUM(cache_read),SUM(cache_write),image_request,SUM(image_count)
+	rows, err := s.readDB.QueryContext(ctx, `SELECT account,model,success,incomplete,COUNT(*),SUM(prompt),SUM(completion),SUM(cache_read),SUM(cache_write),image_request,SUM(image_count),
+		COALESCE(json_extract(billing_details,'$.requested_service_tier'),'') AS requested,
+		COALESCE(json_extract(billing_details,'$.effective_service_tier'),'') AS effective,
+		COALESCE(json_extract(billing_details,'$.service_tier'),'') AS response
 		FROM cpa_usage WHERE instance=? AND at>? AND at<=? AND at>=?
-		GROUP BY account,model,success,incomplete,image_request,image_count IS NULL
-		ORDER BY account,model,success,incomplete,image_request,image_count IS NULL`, instance, start, end, nowBeijing().Add(-cpaRetention).Unix())
+		GROUP BY account,model,success,incomplete,image_request,image_count IS NULL,requested,effective,response
+		ORDER BY account,model,success,incomplete,image_request,image_count IS NULL,requested,effective,response`, instance, start, end, nowBeijing().Add(-cpaRetention).Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -150,7 +153,8 @@ func (s *Store) CPAUsageTotals(ctx context.Context, instance string, start, end 
 	for rows.Next() {
 		var account string
 		var r QuotaRequest
-		if err := rows.Scan(&account, &r.Model, &r.Success, &r.Incomplete, &r.Count, &r.Prompt, &r.Completion, &r.CacheRead, &r.CacheWrite, &r.ImageRequest, &r.ImageCount); err != nil {
+		if err := rows.Scan(&account, &r.Model, &r.Success, &r.Incomplete, &r.Count, &r.Prompt, &r.Completion, &r.CacheRead, &r.CacheWrite, &r.ImageRequest, &r.ImageCount,
+			&r.Billing.RequestedServiceTier, &r.Billing.EffectiveServiceTier, &r.Billing.ServiceTier); err != nil {
 			return nil, err
 		}
 		out[account] = append(out[account], r)

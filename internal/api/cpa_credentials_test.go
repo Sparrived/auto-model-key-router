@@ -42,6 +42,43 @@ func TestCredentialValidationAndRedaction(t *testing.T) {
 	}
 }
 
+// 用停用的模拟凭据跨重启验证，确保能力探测和写入使用同一个托管实例。
+func TestRealWorkerTierPolicy(t *testing.T) {
+	bin := os.Getenv("AMKR_TEST_CPA_WORKER")
+	if bin == "" {
+		t.Skip("未指定独立构建的 Worker")
+	}
+	s, _ := workerFixture(t, bin)
+	s.StartCPAWorkers(t.Context())
+	const prefix = "/api/cpa-instances/demo/"
+	const body = `{"name":"local.json","credential":{"type":"codex","email":"test@example.invalid","access_token":"fixture","disabled":true}}`
+	if w := localWorkerCall(s, "POST", prefix+"credentials/import", body); w.Code != 200 {
+		t.Fatalf("导入模拟账号: %d", w.Code)
+	}
+	reload := func() cpaAccount {
+		t.Helper()
+		if workerRequest(s, prefix+"worker/restart").Code != 200 {
+			t.Fatal("重启失败")
+		}
+		list := listCPAAccounts(t, s).Instances[0].Accounts
+		if len(list) != 1 || list[0].Name != "local.json" || !list[0].Disabled {
+			t.Fatal("账号未加载或启停状态被改变")
+		}
+		return list[0]
+	}
+	a := reload()
+	if a.ServiceTierPolicy != "follow" {
+		t.Fatalf("默认策略不符: %q", a.ServiceTierPolicy)
+	}
+	patch := fmt.Sprintf(`{"name":"local.json","auth_index":%q,"service_tier_policy":"ultrafast","note":"test"}`, a.AuthIndex)
+	if w := localWorkerCall(s, "PATCH", prefix+"accounts/fields", patch); w.Code != 200 {
+		t.Fatalf("更新策略: %d %s", w.Code, w.Body.String())
+	}
+	if got := reload(); got.ServiceTierPolicy != "ultrafast" || got.Note != "test" || got.AuthIndex != a.AuthIndex {
+		t.Fatal("重启后应保留同一凭据的速度与备注")
+	}
+}
+
 // 仅生成本地授权地址，不打开浏览器、不换取令牌。占用固定回环端口，不能并行执行。
 func TestRealWorkerCredentials(t *testing.T) {
 	bin := os.Getenv("AMKR_TEST_CPA_WORKER")

@@ -97,7 +97,7 @@ func TestCPAQueueTokenSemantics(t *testing.T) {
 func TestCPABillingDimensions(t *testing.T) {
 	var event cpaUsageEvent
 	if err := json.Unmarshal([]byte(`{"auth_index":"a","execution_id":"x","timestamp":"2026-12-22T08:00:00Z","failed":false,
-		"model":"gpt-image-2.6-sunburst","image_count":3,"service_tier":"flex","response_service_tier":"priority",
+		"model":"gpt-image-2.6-sunburst","image_count":3,"service_tier":"flex","effective_service_tier":"ultrafast","response_service_tier":"priority",
 		"tokens":{"image_input_tokens":20,"cached_image_tokens":5,"image_output_tokens":15},
 		"image_details":{"size":"1024x1024"},"requested_image_details":{"size":"2048x2048"},
 		"token_breakdown":{"schema_version":2,"quality":"complete","total_tokens":70,
@@ -106,6 +106,9 @@ func TestCPABillingDimensions(t *testing.T) {
 	}
 	row, ok := event.execution("i")
 	b := row.Billing
+	if b.RequestedServiceTier != "flex" || b.EffectiveServiceTier != "ultrafast" || b.ServiceTier != "priority" {
+		t.Fatalf("三类档位不能混用: %+v", b)
+	}
 	if !ok || row.Incomplete || row.Prompt != 50 || row.Completion != 20 || b.ImageInput == nil || *b.ImageInput != 20 || b.ImageOutput == nil || *b.ImageOutput != 15 || b.ImageCached == nil || *b.ImageCached != 5 || b.Images == nil || *b.Images != 3 || b.ServiceTier != "priority" || b.Resolution != "1024x1024" {
 		t.Fatalf("模态应是总额的子项且仅取响应值：%+v", row)
 	}
@@ -113,7 +116,7 @@ func TestCPABillingDimensions(t *testing.T) {
 	if err := json.Unmarshal([]byte(`{"auth_index":"a","execution_id":"x","timestamp":"2026-12-22T08:00:00Z","failed":false,"model":"grok-imagine-video-1.5-lite","media_counts":{"audio_seconds":8,"prompt_media":3},"effective_service_tier":"priority","requested_image_details":{"resolution":"720p"}}`), &video); err != nil {
 		t.Fatal(err)
 	}
-	if row, ok := video.execution("i"); !ok || row.Billing != (metrics.BillingDetails{}) {
+	if row, ok := video.execution("i"); !ok || row.Billing != (metrics.BillingDetails{EffectiveServiceTier: "priority"}) {
 		t.Fatal("不可靠的请求档位、时长或分辨率被用于计价")
 	}
 }

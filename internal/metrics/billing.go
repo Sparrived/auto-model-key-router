@@ -49,10 +49,12 @@ func (r QuotaRequest) charge(prices pricing.Index) pricing.Charge {
 
 func (s *Store) PriceRequests(rows []QuotaRequest) {
 	prices := s.billingIndex()
-	if len(prices) == 0 {
-		return
-	}
 	for i := range rows {
+		// 容量校准按模型合并后将失去档位。特殊档位缺价时必须保留未计价标记，
+		// 否则前端可能用缓存的标准价反推整个窗口的金额。
+		if len(prices) == 0 && pricing.Details(rows[i].Billing).AllowsStandardRate() {
+			continue
+		}
 		c := rows[i].charge(prices)
 		rows[i].Billed = &c
 	}
@@ -77,6 +79,7 @@ func (s *Store) CPAUsagePeriods(ctx context.Context, instance string, month, day
 	type group struct {
 		account, model                    string
 		success, incomplete, image, known bool
+		requested, effective, response    string
 	}
 	type totals map[group]*QuotaRequest
 	today, all := totals{}, totals{}
@@ -84,6 +87,7 @@ func (s *Store) CPAUsagePeriods(ctx context.Context, instance string, month, day
 		v := m[k]
 		if v == nil {
 			v = &QuotaRequest{Model: k.model, Success: k.success, Incomplete: k.incomplete, ImageRequest: k.image, Billed: &pricing.Charge{}}
+			v.Billing = BillingDetails{RequestedServiceTier: k.requested, EffectiveServiceTier: k.effective, ServiceTier: k.response}
 			m[k] = v
 		}
 		v.Count++
@@ -105,7 +109,8 @@ func (s *Store) CPAUsagePeriods(ctx context.Context, instance string, month, day
 		if err := rows.Scan(&account, &r.At, &r.Model, &r.Success, &r.Incomplete, &r.Prompt, &r.Completion, &r.CacheRead, &r.CacheWrite, &r.ImageRequest, &r.ImageCount, &r.Billing); err != nil {
 			return nil, nil, err
 		}
-		k := group{account, r.Model, r.Success, r.Incomplete, r.ImageRequest, r.ImageCount != nil}
+		k := group{account, r.Model, r.Success, r.Incomplete, r.ImageRequest, r.ImageCount != nil,
+			r.Billing.RequestedServiceTier, r.Billing.EffectiveServiceTier, r.Billing.ServiceTier}
 		c := r.charge(prices)
 		add(all, k, r, c)
 		if r.At > day {
@@ -131,6 +136,15 @@ func (s *Store) CPAUsagePeriods(ctx context.Context, instance string, month, day
 				}
 				if a.ImageRequest != b.ImageRequest {
 					return a.ImageRequest
+				}
+				if a.Billing.RequestedServiceTier != b.Billing.RequestedServiceTier {
+					return a.Billing.RequestedServiceTier < b.Billing.RequestedServiceTier
+				}
+				if a.Billing.EffectiveServiceTier != b.Billing.EffectiveServiceTier {
+					return a.Billing.EffectiveServiceTier < b.Billing.EffectiveServiceTier
+				}
+				if a.Billing.ServiceTier != b.Billing.ServiceTier {
+					return a.Billing.ServiceTier < b.Billing.ServiceTier
 				}
 				return a.ImageCount != nil && b.ImageCount == nil
 			})

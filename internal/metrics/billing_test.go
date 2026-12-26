@@ -9,6 +9,20 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/pricing"
 )
 
+func TestCPAServiceTierBilling(t *testing.T) {
+	prices := pricing.Index{"gpt-5": {Input: 1, Priority: &pricing.Tier{Input: 2}}}
+	for _, tc := range []struct {
+		response string
+		cost     float64
+	}{{"default", 1}, {"priority", 2}, {"ultrafast", 0}, {"", 0}} {
+		r := QuotaRequest{Model: "gpt-5", Prompt: 1000000, Success: true,
+			Billing: BillingDetails{RequestedServiceTier: "standard", EffectiveServiceTier: "ultrafast", ServiceTier: tc.response}}
+		if c := r.charge(prices); c.Input != tc.cost || c.Partial != (tc.cost == 0) || (c.PricedRequests == 0) != c.Partial {
+			t.Errorf("上游档位 %q 不应按请求猜价: %+v", tc.response, c)
+		}
+	}
+}
+
 // 两次短请求合计已超过阈值，只有第三次请求应该按长上下文计价。
 func TestBillingAcrossViews(t *testing.T) {
 	store := tempStore(t)

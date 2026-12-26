@@ -9,6 +9,33 @@ import (
 	"testing"
 )
 
+func TestCPATierPolicyBoundary(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != workerTierPath {
+			t.Errorf("外部实例不应收到推理速度写入: %s %s", r.Method, r.URL.Path)
+		}
+		stubJSON(t, w, 200, []workerTierPolicy{{"a.json", "a", "fast"}, {"old.json", "b", "standard"}, {"c.json", "c", "unknown"}, {"d.json", "d", "fast"}})
+	}))
+	defer upstream.Close()
+	accounts := []cpaAccount{
+		{Provider: "codex", AccountType: "oauth", Name: "a.json", AuthIndex: "a"},
+		{Provider: "codex", AccountType: "oauth", Name: "b.json", AuthIndex: "b"},
+		{Provider: "codex", AccountType: "oauth", Name: "c.json", AuthIndex: "c"},
+		{Provider: "codex", AccountType: "api_key", Name: "d.json", AuthIndex: "d"},
+	}
+	fillWorkerTierPolicies(t.Context(), cpaManagementClient{baseURL: upstream.URL, http: upstream.Client()}, accounts)
+	if accounts[0].ServiceTierPolicy != "fast" || accounts[1].ServiceTierPolicy != "" || accounts[2].ServiceTierPolicy != "" || accounts[3].ServiceTierPolicy != "" {
+		t.Fatalf("档位能力必须和完整账号身份匹配: %+v", accounts)
+	}
+	server := cpaServer(t, `{"main":{"base_url":"`+upstream.URL+`","management_key":"mk-1"}}`)
+	for _, policy := range []string{"fast", "bogus"} {
+		res := callCPA(t, server, http.MethodPatch, "/api/cpa-instances/main/accounts/fields", `{"name":"a.json","auth_index":"a","note":"test","service_tier_policy":"`+policy+`"}`)
+		if res.Code < 400 || (policy == "bogus" && res.Code != 422) {
+			t.Fatalf("外部实例或无效档位不得写入: %s, %d", policy, res.Code)
+		}
+	}
+}
+
 // TestCPARuntimeConfigV8Contract 用本地 Mock CPA 钉住 v8 配置读写边界。
 func TestCPARuntimeConfigV8Contract(t *testing.T) {
 	type recordedCall struct {
