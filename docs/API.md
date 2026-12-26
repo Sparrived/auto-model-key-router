@@ -103,7 +103,7 @@ x-api-key: your-local-api-key
 | `POST` | `/api/cpa-workers` | 完整权限、非空主密钥 | 分配端口与密钥、保存托管实例，可同时新建同名供应商；不启动进程 |
 | `GET/PATCH` | `/api/cpa-instances/{instance_id}/runtime-config` | 仅本地 | 读取或差量更新 CPA 的受控运行配置；写操作要求 CPA ETag |
 | `PATCH` | `/api/cpa-instances/{instance_id}/accounts/status` | 仅本地 | 按 `name + auth_index` 启停 CPA 凭据 |
-| `PATCH` | `/api/cpa-instances/{instance_id}/accounts/fields` | 仅本地 | 修改 CPA 凭据的 `label` / `note`，不开放任意凭据字段 |
+| `PATCH` | `/api/cpa-instances/{instance_id}/accounts/fields` | 仅本地 | 修改 CPA 凭据的 `label` / `note`，支持的托管账号还可设置 `service_tier_policy` |
 | `POST` | `/api/cpa-instances/{instance_id}/accounts/routing-reset` | 仅本地 | 清除 CPA 的 quota/cooldown 路由状态，不解除 AMKR 冻结或恢复真实额度 |
 | `GET` | `/api/cpa-accounts` | 仅本地 | 服务端扇出各 CPA 实例的账号与额度读数（只读、不缓存） |
 | `GET` | `/api/cpa-reset-credits` | 仅本地 | 服务端扇出各 CPA 实例的 Claude / Codex 重置卡读数（只读、不缓存） |
@@ -1662,7 +1662,7 @@ curl -X PUT http://127.0.0.1:8000/api/cpa-instances \
 | `GET /api/cpa-instances/{id}/runtime-config` | 返回 `instance`、`etag`、`debug`、`request_retry`、`strategy`、`client_api_keys`；只含白名单字段 |
 | `PATCH /api/cpa-instances/{id}/runtime-config` | `etag` 必填，至少携带 `debug` / `request_retry` / `strategy` / `client_api_keys` 中一项；以 `If-Match` 调用 `PATCH /v8/management/config`，成功后重读实际配置 |
 | `PATCH /api/cpa-instances/{id}/accounts/status` | `name + auth_index + disabled`；启用或停用 CPA 凭据，与 AMKR 的额度冻结无关 |
-| `PATCH /api/cpa-instances/{id}/accounts/fields` | `name + auth_index`，以及至少一个 `label` / `note`；不开放 token、请求头等任意凭据字段 |
+| `PATCH /api/cpa-instances/{id}/accounts/fields` | `name + auth_index`，以及至少一个 `label` / `note` / `service_tier_policy`；不开放 token、请求头等任意凭据字段 |
 | `POST /api/cpa-instances/{id}/accounts/routing-reset` | `auth_index`；清除 CPA 的 quota/cooldown 路由状态，不代表恢复上游真实额度 |
 
 `request_retry` 是非负整数，`strategy` 支持 `round-robin` / `fill-first` / `weighted-round-robin`。
@@ -1671,6 +1671,12 @@ curl -X PUT http://127.0.0.1:8000/api/cpa-instances \
 配置写入分别落到 `observability.logs.debug`、`routing.retry.request-retry`、`routing.strategy` 与
 `access.api-keys`；账号操作对应 v8 的 `credentials/status`、`credentials/fields` 与
 `routing/cooldown/reset`。旧实例若不支持这些 v8 接口，会在对应弹层或操作中返回错误，不会静默降级到 v0 写入。
+
+例外：`GET /api/cpa-accounts` 中 `instances[].accounts[].service_tier_policy` 仅在托管 Worker 确认支持的
+Codex OAuth 凭据上出现。取值为 `follow`（默认，保留 CPA 原有行为）、`standard`（移除 `service_tier`）、
+`fast`（发送 `priority`）或 `ultrafast`（发送 `ultrafast`）。字段缺失不代表 `follow`，调用方应隐藏编辑入口。
+包含该字段的 PATCH 需要主密钥和已就绪的托管 Worker，走专用回环接口与可选名称、备注一并保存；不会向外部
+实例透传或降级成仅修改名称。省略该字段不改变已有策略。示例：`{"name":"a.json","auth_index":"abc","service_tier_policy":"fast"}`。
 
 `GET /api/cpa-accounts` 由 AMKR 的**服务端**替调用方去问各实例与各订阅端点，返回归一化后的账号与
 额度。账号资源与订阅管理复用这份响应。`instances[]` 是 CPA 实例，`subscriptions[]` 是直接订阅。
@@ -1812,6 +1818,10 @@ CPA 侧的口径与边界：
   `usage_today` / `usage_month`，按北京时间统计已采集的 `requests`（执行次数，含失败）、`failed`、
   `usage[]`、`incomplete` 和 `missing_requests`。每行 `requests` 表示执行数，`failed`、`incomplete` 分别标记失败与用量缺失。
   用量完整且有单价的行独立计价；不完整时只展示已知下限。时间按开始时间加 `latency_ms`。
+  `usage[]` 按档位组合分组，可含 `service_tier`（客户端）、`effective_service_tier`（实发）、`response_service_tier`
+  （上游返回）；缺失表示未指定或未上报。客户端档位按顶层 `service_tier` 记录，缺省通常为 `auto`，不展开 Claude
+  的 `speed` 等别名。请求和实发不能证明上游已加速。没有对应价格的档位或高速请求缺少
+  上游确认时不按标准价估算。旧记录不反推档位。
 - **生图数据**：`usage_today` / `usage_month` 可含 `image_requests`（执行次数）、`images`（确认的输出张数，缺失不等于 0）、
   `unknown_image_requests`（未确认张数的次数）。账号 `display_windows[]` 将原始 `windows` 和可识别的 Codex 逐模型窗口按限额池与时长合并，
   仅用于显示。`resource` 为 `text` 或 `image`，`observed_at` 是该窗观测时间。`image_quota` 的 `requests`、`images`、
