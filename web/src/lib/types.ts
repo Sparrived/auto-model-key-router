@@ -874,13 +874,22 @@ export interface CPAUsage {
   requests: number;
   failed: number;
   usage: Array<NonNullable<QuotaCapacity["usage"]>[number] & {
+    service_tier?: string;
+    effective_service_tier?: string;
+    response_service_tier?: string;
     requests?: number;
     incomplete?: boolean;
     failed?: boolean;
   }>;
 }
 
+export type CPAServiceTierPolicy = "follow" | "standard" | "fast" | "ultrafast";
+
+export type CPAAccountFields = { label?: string; note?: string; service_tier_policy?: CPAServiceTierPolicy };
+
 export interface CPAAccount {
+  /** 只有支持按凭据控制推理速度的托管 Worker 才会返回。 */
+  service_tier_policy?: CPAServiceTierPolicy;
   /** 分资源去重后的展示窗口，不替代 windows 的原始冻结读数。 */
   display_windows?: CPAQuotaWindow[];
   usage_today?: CPAUsage;

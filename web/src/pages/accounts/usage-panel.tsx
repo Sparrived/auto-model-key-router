@@ -86,7 +86,11 @@ export function summarizeUsage(records: CPAUsage[], prices?: PriceIndex | null):
         continue;
       }
       const entry = lookupPrice(prices, row.upstream_model_id);
-      const cost = estimateCost(entry, row);
+      // 后端暂时没有价表时，不能把特殊档位按前端目录的标准价补算。
+      const special = row.response_service_tier
+        ? !["standard", "default"].includes(row.response_service_tier)
+        : !["standard", "default", "auto", ""].includes(row.effective_service_tier || row.service_tier || "");
+      const cost = !row.billing && special ? null : estimateCost(entry, row);
       if (cost == null) {
         if (prices && !entry) unpriced.add(row.upstream_model_id || "未知模型");
         else partialBilling = true;
@@ -226,6 +230,32 @@ function TokenSplitBar({ freshInput, cacheRead, cacheWrite, output }: {
   );
 }
 
+function ServiceTierUsage({ records }: { records: CPAUsage[] }) {
+  const counts = new Map<string, number>();
+  for (const record of records) {
+    for (const row of record.usage ?? []) {
+      if (!row.service_tier && !row.effective_service_tier && !row.response_service_tier) continue;
+      const key = [row.service_tier, row.effective_service_tier, row.response_service_tier].map((v) => v || "—").join(" → ");
+      counts.set(key, (counts.get(key) ?? 0) + (row.requests ?? row.billing?.requests ?? 0));
+    }
+  }
+  if (!counts.size) return null;
+  return (
+    <details className="text-meta text-ink-2">
+      <summary className="cursor-pointer font-medium">推理档位明细</summary>
+      <div className="mt-2 space-y-1 border-t border-rule pt-2">
+        <p className="text-[11px] text-ink-3">客户端 → 实发 → 上游返回（— 表示未指定或未上报）</p>
+        {[...counts].map(([key, count]) => (
+          <div key={key} className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[11px]">{key}</span>
+            <span className="shrink-0 tabular-nums">{formatCount(count)} 次</span>
+          </div>
+        ))}
+      </div>
+    </details>
+  );
+}
+
 export const UsagePeriodCard = memo(function UsagePeriodCard({
   title,
   accounts,
@@ -303,6 +333,8 @@ export const UsagePeriodCard = memo(function UsagePeriodCard({
           output={summary.output}
         />
       ) : null}
+
+      {!pool ? <ServiceTierUsage records={records} /> : null}
 
       {summary.imageRequests > 0 ? (
         <div className="flex items-center gap-2 rounded-control border border-rule bg-sunken/40 px-2.5 py-1.5 text-meta text-ink-2">

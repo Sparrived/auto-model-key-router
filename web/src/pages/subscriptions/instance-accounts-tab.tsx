@@ -15,6 +15,7 @@ import { MetricCell, MetricStrip } from "@/components/ui/MetricStrip";
 import { Segmented } from "@/components/ui/Segmented";
 import { StatusDot } from "@/components/ui/StatusDot";
 import { QuotaBarList } from "../accounts/quota-bar";
+import { SpeedBadge } from "../accounts/cpa-account-config";
 import { dedupeAccounts, poolCapacityFor, summarizeUsage } from "../accounts/usage-panel";
 import {
   canUse,
@@ -216,6 +217,7 @@ export function InstanceAccountsTab({
                       <td className="border-b border-rule px-3 py-2.5 align-top">
                         <div className="flex flex-col items-start gap-1">
                           <StatusDot tone={status.tone} size="sm" label={status.text} />
+                          <SpeedBadge policy={account.service_tier_policy} />
                           {account.quota_exhausted ? <Badge tone="critical">额度用尽</Badge> : null}
                           {account.quota_below_floor ? <Badge tone="warn">低于底限</Badge> : null}
                         </div>

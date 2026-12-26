@@ -19,6 +19,7 @@ import type {
   SettingsData,
 } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
+import { SpeedBadge } from "./cpa-account-config";
 import { Button, IconButton } from "@/components/ui/Button";
 import { DropdownMenu, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/DropdownMenu";
 import { Panel } from "@/components/ui/Panel";
@@ -148,8 +149,9 @@ export function AccountCardGrid({
                     </div>
                   </div>
 
-                  {(account.quota_exhausted || account.quota_below_floor || (resetInfo && (resetInfo.available_count ?? 0) > 0)) ? (
+                  {((account.service_tier_policy && account.service_tier_policy !== "follow") || account.quota_exhausted || account.quota_below_floor || (resetInfo && (resetInfo.available_count ?? 0) > 0)) ? (
                     <div className="flex flex-wrap gap-1.5">
+                      <SpeedBadge policy={account.service_tier_policy} />
                       {account.quota_exhausted ? <Badge tone="critical">额度用尽</Badge> : null}
                       {account.quota_below_floor ? <Badge tone="warn">低于底限</Badge> : null}
                       {resetInfo && (resetInfo.available_count ?? 0) > 0 ? (

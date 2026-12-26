@@ -1,15 +1,10 @@
 // L3 账号详情抽屉：在「账号资源」与「订阅管理」两页共用，编辑与诊断不离开当前列表上下文。
 // CPA 账号分 3 页签（额度与预测 / 用量统计 / 运维与诊断）；直接订阅分 2 页签；普通 Key 单视图。
 
-import { useState } from "react";
-import { useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, RefreshCw, RotateCcw, Sparkles } from "lucide-react";
-import { toast } from "sonner";
 import { navigate } from "@/app/router";
-import { api } from "@/lib/api";
 import { ProviderIcon } from "@/lib/brand-icons";
-import { errorText, formatCount, formatDateTime, formatPercent } from "@/lib/format";
-import { queryKeys } from "@/lib/query-keys";
+import { formatCount, formatDateTime, formatPercent } from "@/lib/format";
 import { freezeLookupKey, freezeReasonText, freezeResetCountdown, freezeTriggerText } from "@/lib/quota-freeze";
 import type {
   CPAAccount,
@@ -25,11 +20,9 @@ import { Badge } from "@/components/ui/Badge";
 import { Banner } from "@/components/ui/Banner";
 import { Button } from "@/components/ui/Button";
 import { CopyChip } from "@/components/ui/CopyChip";
-import { Field } from "@/components/ui/Field";
-import { Input } from "@/components/ui/Input";
 import { Sheet } from "@/components/ui/Sheet";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/Tabs";
-import { Textarea } from "@/components/ui/Textarea";
+import { CPAAccountConfigSheet, SpeedBadge } from "./cpa-account-config";
 import { QuotaWindowDetailCard } from "./quota-forecast-detail";
 import { useUsagePrices } from "./quota-forecast";
 import { UsagePanel } from "./usage-panel";
@@ -111,62 +104,6 @@ function RecentBarsChart({ buckets }: { buckets: CPAAccount["recent_requests"] }
           );
         })}
       </div>
-    </div>
-  );
-}
-
-function InlineAccountFieldsForm({ instance, account }: { instance: CPAAccountInstance; account: CPAAccount }) {
-  const client = useQueryClient();
-  const initialLabel = account.label ?? "";
-  const initialNote = String(account.note ?? "");
-  const [label, setLabel] = useState(initialLabel);
-  const [note, setNote] = useState(initialNote);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const authIndex = String(account.auth_index ?? "");
-  const identifiable = Boolean(authIndex && account.name);
-  const dirty = label !== initialLabel || note !== initialNote;
-
-  async function save() {
-    if (saving || !identifiable || !dirty) return;
-    const fields: { label?: string; note?: string } = {};
-    if (label !== initialLabel) fields.label = label.trim();
-    if (note !== initialNote) fields.note = note.trim();
-    setSaving(true);
-    setError("");
-    try {
-      await api.updateCPAAccountFields(instance.id, authIndex, account.name || "", fields);
-      toast.success("CPA 账号信息已保存。");
-      await client.invalidateQueries({ queryKey: queryKeys.cpaAccounts() });
-    } catch (cause) {
-      setError(errorText(cause));
-    } finally {
-      setSaving(false);
-    }
-  }
-
-  return (
-    <div className="space-y-3 rounded-panel border border-rule bg-panel p-3.5">
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-dense font-semibold text-ink">账号名称与备注</span>
-        {dirty ? (
-          <Button size="sm" variant="primary" loading={saving} disabled={!identifiable} onClick={() => void save()}>
-            保存到 CPA
-          </Button>
-        ) : null}
-      </div>
-      {!identifiable ? (
-        <Banner tone="critical">账号缺少 name 或 auth_index，无法安全定位到 CPA 凭据。</Banner>
-      ) : null}
-      <div className="grid gap-3 sm:grid-cols-2">
-        <Field label="显示名称" hint="写入 CPA 凭据的 label；留空清除自定义名称。">
-          <Input value={label} disabled={saving || !identifiable} onChange={(e) => setLabel(e.target.value)} />
-        </Field>
-        <Field label="备注" hint="写入 CPA 凭据的 note，用于记录归属与用途。">
-          <Textarea className="min-h-16" value={note} disabled={saving || !identifiable} onChange={(e) => setNote(e.target.value)} />
-        </Field>
-      </div>
-      {error ? <Banner tone="critical" title="保存失败">{error}</Banner> : null}
     </div>
   );
 }
@@ -290,6 +227,7 @@ export function AccountDetailSheet({
         <div className="space-y-4">
           <div className="flex flex-wrap items-center gap-1.5">
             <Badge tone={status.tone} dot>{status.text}</Badge>
+            <SpeedBadge policy={account.service_tier_policy} />
             {account.quota_exhausted ? <Badge tone="critical">额度用尽</Badge> : null}
             {account.quota_below_floor ? <Badge tone="warn">低于底限</Badge> : null}
             {account.email && account.email !== title ? <span className="ml-1 text-meta text-ink-3">{account.email}</span> : null}
@@ -373,7 +311,7 @@ export function AccountDetailSheet({
             </TabsContent>
 
             <TabsContent value="ops" className="space-y-4">
-              <InlineAccountFieldsForm key={`${instance.id}:${authIndex}`} instance={instance} account={account} />
+              <CPAAccountConfigSheet key={`${instance.id}:${authIndex}:${account.name}`} instance={instance} account={account} />
 
               {/* 快捷控制 */}
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-panel border border-rule bg-panel p-3.5">

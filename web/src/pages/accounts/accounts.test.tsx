@@ -166,6 +166,7 @@ function installFetch(options: {
     if (url.pathname === "/api/cpa-workers" && method === "POST") return json({ id: "demo-1", base_url: "http://127.0.0.1:18317", worker: { state: "stopped" } });
     if (/^\/api\/providers\/[^/]+\/keys\/[^/]+$/.test(url.pathname) && method === "PUT") return json({ enabled: true });
     if (url.pathname === "/api/cpa-instances/cpa-broken/worker/start" && method === "POST") return json({ state: "running", pid: 8317 });
+    if (url.pathname === "/api/cpa-instances/cpa-main/accounts/fields" && method === "PATCH") return json({ action: "fields" });
     if (url.pathname === "/api/settings" && options.settings !== undefined) return json(options.settings);
     return json({ detail: "not found" }, 404);
   }));
@@ -862,6 +863,40 @@ describe("账号资源与订阅管理", () => {
     ).toBe(true));
   });
 
+  it("仅对支持的账号显示速度设置，保存时定位到单个凭据，用量区分实发与上游档位", async () => {
+    const user = userEvent.setup();
+    const data = structuredClone(report);
+    Object.assign(data.instances[0].accounts[0], {
+      service_tier_policy: "fast",
+      usage_today: { requests: 2, failed: 0, usage: [{
+        upstream_model_id: "a", prompt_tokens: 1000000, completion_tokens: 0, cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0, requests: 2, service_tier: "auto", effective_service_tier: "priority", response_service_tier: "ultrafast",
+      }] },
+    });
+    const calls = installFetch({ report: data });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    renderPage(client);
+    expect(await screen.findByText("强制 Fast")).toBeVisible();
+    await user.click(screen.getByText("codex-main.json"));
+    const sheet = within(await screen.findByRole("dialog", { name: /codex-main\.json/ }));
+    await user.click(sheet.getByRole("tab", { name: "用量统计" }));
+    await user.click(await sheet.findByText("推理档位明细"));
+    expect(sheet.getByText("auto → priority → ultrafast")).toBeVisible();
+    expect(sheet.queryByText("$2.00")).not.toBeInTheDocument();
+    await user.click(sheet.getByRole("tab", { name: "运维与诊断" }));
+    await user.selectOptions(sheet.getByLabelText("推理速度"), "standard");
+    await user.type(sheet.getByLabelText("备注"), "test");
+    act(() => { client.setQueryData(queryKeys.cpaAccounts(), report); });
+    await waitFor(() => expect(sheet.getByRole("button", { name: "保存到 CPA" })).toBeDisabled());
+    expect(sheet.getByLabelText("推理速度")).toHaveValue("standard");
+    act(() => { client.setQueryData(queryKeys.cpaAccounts(), data); });
+    await waitFor(() => expect(sheet.getByRole("button", { name: "保存到 CPA" })).toBeEnabled());
+    await user.click(sheet.getByRole("button", { name: "保存到 CPA" }));
+    await waitFor(() => expect(calls.find((c) => c.path.endsWith("/accounts/fields"))?.body).toEqual({
+      auth_index: "0", name: "codex-main.json", service_tier_policy: "standard", note: "test",
+    }));
+  });
+
   it("重置卡 404 时在 L3 抽屉隐藏重置卡区块", async () => {
     const user = userEvent.setup();
     installFetch({ resetStatus: 404 });
@@ -870,6 +905,7 @@ describe("账号资源与订阅管理", () => {
     await user.click(await screen.findByText("codex-main.json"));
     const sheet = within(await screen.findByRole("dialog", { name: /codex-main\.json/ }));
     await user.click(sheet.getByRole("tab", { name: "运维与诊断" }));
+    expect(sheet.queryByLabelText("推理速度")).not.toBeInTheDocument();
     await user.click(await sheet.findByRole("button", { name: "查询重置卡" }));
     await waitFor(() => expect(sheet.queryByRole("button", { name: "查询重置卡" })).not.toBeInTheDocument());
   });

@@ -24,6 +24,7 @@ import type {
   CPAWorkerAction,
   CPAWorkerStatus,
   CPAAccountActionResponse,
+  CPAAccountFields,
   CPARuntimeConfigPatch,
   CPARuntimeConfigResponse,
   CPAResetCreditUseResponse,
@@ -697,7 +698,7 @@ export const api = {
     instanceId: string,
     authIndex: string,
     name: string,
-    fields: { label?: string; note?: string },
+    fields: CPAAccountFields,
   ): Promise<CPAAccountActionResponse> =>
     request("/api/cpa-instances/" + encodeURIComponent(instanceId) + "/accounts/fields", {
       method: "PATCH", body: { auth_index: authIndex, name, ...fields },

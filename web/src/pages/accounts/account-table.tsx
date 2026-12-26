@@ -19,6 +19,7 @@ import type {
   SettingsData,
 } from "@/lib/types";
 import { Badge } from "@/components/ui/Badge";
+import { SpeedBadge } from "./cpa-account-config";
 import { Button, IconButton } from "@/components/ui/Button";
 import { DropdownMenu, DropdownMenuItem, DropdownMenuSeparator } from "@/components/ui/DropdownMenu";
 import { StatusDot } from "@/components/ui/StatusDot";
@@ -256,6 +257,7 @@ export function AccountTable({
                     <td className="border-b border-rule px-3 py-2.5 align-top">
                       <div className="flex flex-col items-start gap-1">
                         <StatusDot tone={status.tone} size="sm" label={status.text} />
+                        <SpeedBadge policy={account.service_tier_policy} />
                         {account.quota_exhausted ? <Badge tone="critical">额度用尽</Badge> : null}
                         {account.quota_below_floor ? <Badge tone="warn">低于底限</Badge> : null}
                       </div>
