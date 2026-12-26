@@ -32,6 +32,11 @@ type RequestContext struct {
 	OriginalRaw    []byte
 	geminiThoughts bool
 
+	// 仅一次请求及其备选共享，不进入配置、追踪或跨请求缓存。
+	redaction     *redactionRules
+	restoreValues map[string]string
+	trustedOnly   bool
+
 	RequestedModelID   string
 	RequestedModelName string
 	RequestedKeyName   *string

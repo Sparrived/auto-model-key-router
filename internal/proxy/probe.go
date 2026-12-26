@@ -122,7 +122,7 @@ func (h *Handler) runProbe(
 	response, err := client.Do(request)
 	if err != nil {
 		h.logger.Warn("原生端点探测失败，按不支持处理",
-			"upstream_url", target, "error", err.Error())
+			"upstream_url", logOrigin(target), "error", source.logReason(err.Error()))
 		return false, "error"
 	}
 	// 探测也是一次真实的上游调用：响应头里的额度信号同样要交给观察点。探测请求量
@@ -139,12 +139,12 @@ func (h *Handler) runProbe(
 		// 原生端点），不是故障。保留一行是为了让「为什么这个 key 没用原生端点」
 		// 事后可查；真正的探测失败（请求都没发出去）仍是上面那条 Warn。
 		h.logger.Info("原生端点不存在，按不支持处理",
-			"upstream_url", target, "status", statusCode)
+			"upstream_url", logOrigin(target), "status", statusCode)
 		return false, reason
 	}
 	// Debug 而不是 Info：每个 key × 每种端点都会探一次，是典型的周期性基础日志。
 	// 探测成功本身不携带异常信息，开了 Debug 才需要看。
-	h.logger.Debug("原生端点存在", "upstream_url", target, "status", statusCode)
+	h.logger.Debug("原生端点存在", "upstream_url", logOrigin(target), "status", statusCode)
 	return true, reason
 }
 

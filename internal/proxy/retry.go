@@ -83,6 +83,13 @@ func (h *Handler) handleSingleTarget(context *RequestContext) attempt {
 			return selectionError
 		}
 		key := *selected // 每轮独立副本，避免闭包捕获到下一轮的值
+		if context.trustedOnly && !context.trusts(key) {
+			context.pool().ReleaseKey(context.ModelID, key.Name)
+			if endpoint.IsGemini(context.Path) {
+				return geminiResult(http.StatusServiceUnavailable)
+			}
+			return jsonResult(http.StatusServiceUnavailable, jsonErrorResponse("所选供应商不受信任，请求未发送"))
+		}
 		result, retryError := h.runAttempt(context, key, attemptIndex, excluded)
 		if retryError != nil {
 			if !context.upstreamCalls.hasRemaining() && attemptIndex+1 < context.Attempts {
@@ -121,6 +128,7 @@ func (h *Handler) runAttempt(
 		trace.lastSend = nil
 	}
 	outcome := h.executeAttempt(context, key, attemptIndex)
+	outcome.restoreText(context.restoreValues)
 	if trace != nil {
 		outcome.response = trace.bind(outcome.response)
 		outcome.retryErr = trace.bind(outcome.retryErr)
@@ -791,9 +799,9 @@ func isUnsupportedEndpointStatus(statusCode int) bool {
 func (h *Handler) logNativeFallback(key config.KeyConfig, statusCode int, url, upstreamPath string) {
 	attributes := []any{
 		"status", statusCode,
-		"base_url", key.BaseURL,
-		"upstream_path", upstreamPath,
-		"upstream_url", url,
+		"base_url", logOrigin(key.BaseURL),
+		"upstream_path", strings.SplitN(upstreamPath, "?", 2)[0],
+		"upstream_url", logOrigin(url),
 	}
 	if statusCode >= 500 {
 		h.logger.Error("原生端点不支持，回退到 chat/completions", attributes...)
@@ -1072,7 +1080,7 @@ func (h *Handler) recordKeyHealthFromResponse(context *RequestContext, key confi
 		// 余额不足**不**走普通失败计数：它不是「这次不巧」，而是「这个账号现在一定
 		// 不行」。走那条路会让一次欠费既占掉失败名额，又只拿到普通冷却（上限 300 秒），
 		// 然后每 5 分钟重来一遍——这正是要修的行为。
-		reason := balanceReason(statusCode, content)
+		reason := context.logReason(balanceReason(statusCode, content))
 		window, attempts := context.pool().MarkBalanceExhausted(context.ModelID, key.Name, reason)
 		if window > 0 {
 			h.logBalanceExhausted(context, key, statusCode, reason, window, attempts)
@@ -1137,7 +1145,7 @@ func (h *Handler) logEmptyCompletion(
 		"requested_model_id", context.RequestedModelID,
 		"key_name", key.Name,
 		"provider", key.Provider,
-		"base_url", key.BaseURL,
+		"base_url", logOrigin(key.BaseURL),
 		"upstream_model", upstreamModelOr(context.ModelID, key.UpstreamModel),
 		"workspace", context.Workspace,
 		"path", "/v1/"+context.Path,
@@ -1164,7 +1172,7 @@ func (h *Handler) logBalanceExhausted(
 		"reason", reason,
 		"key_name", key.Name,
 		"provider", key.Provider,
-		"base_url", key.BaseURL,
+		"base_url", logOrigin(key.BaseURL),
 		"api_key_fingerprint", formatting.KeyFingerprint(key.APIKey),
 		"model_id", context.ModelID,
 		"requested_model_id", context.RequestedModelID,
@@ -1184,7 +1192,7 @@ func (h *Handler) logBalanceRecovered(context *RequestContext, key config.KeyCon
 		"attempts", state.Attempts,
 		"key_name", key.Name,
 		"provider", key.Provider,
-		"base_url", key.BaseURL,
+		"base_url", logOrigin(key.BaseURL),
 		"api_key_fingerprint", formatting.KeyFingerprint(key.APIKey),
 		"model_id", context.ModelID,
 		"workspace", context.Workspace)
@@ -1215,9 +1223,7 @@ const upstreamReasonLimit = 300
 //     不代表这是整次下游请求的最终结果——首选失败后仍可能切到统一模型/任务的备选
 //     （handler.go 的 runFallback），那时日志里会出现第二条。
 //
-// reason 取自上游响应体原文（与调用方拿到的错误体同源，见 upstreamReasonText），
-// **不做脱敏**：改写上游原话的风险大于收益，而这份日志落在本机、与配置里的上游
-// key 同属一个信任域。
+// 上游原因在压缩和截断前清洗；不改写参与重试判断或协议转换的响应正文。
 func (h *Handler) logUpstreamNotOK(
 	context *RequestContext,
 	key config.KeyConfig,
@@ -1228,12 +1234,12 @@ func (h *Handler) logUpstreamNotOK(
 ) {
 	h.logger.Warn("上游返回非 200 响应",
 		"status", statusCode,
-		"reason", reason,
+		"reason", context.logReason(reason),
 		"model_id", context.ModelID,
 		"requested_model_id", context.RequestedModelID,
 		"key_name", key.Name,
 		"provider", key.Provider,
-		"base_url", key.BaseURL,
+		"base_url", logOrigin(key.BaseURL),
 		"upstream_model", upstreamModelOr(context.ModelID, key.UpstreamModel),
 		"workspace", context.Workspace,
 		"path", "/v1/"+context.Path,
@@ -1266,13 +1272,13 @@ func upstreamReasonText(content []byte) string {
 			if !candidate.IsString() {
 				continue
 			}
-			if text := readableReason(candidate.Str); text != "" {
-				return text
+			if strings.TrimSpace(candidate.Str) != "" {
+				return candidate.Str
 			}
 		}
 	}
-	text := readableReason(strings.ToValidUTF8(string(content), "\uFFFD"))
-	if text == "" {
+	text := strings.ToValidUTF8(string(content), "\uFFFD")
+	if strings.TrimSpace(text) == "" {
 		return "响应体为空"
 	}
 	return text
@@ -1285,7 +1291,7 @@ func upstreamReasonText(content []byte) string {
 // 哪儿去了；其余只能说明体没有被读。
 func streamingNonOKReason(response *http.Response) string {
 	if location := response.Header.Get("location"); location != "" {
-		return readableReason("上游要求重定向到 " + location + "（AMKR 不跟随重定向）")
+		return "上游要求重定向到 " + logOrigin(location) + "（AMKR 不跟随重定向）"
 	}
 	return "流式响应未读取响应体，无法给出上游原文"
 }
@@ -1386,7 +1392,7 @@ func (h *Handler) logProbeNotSent(context *RequestContext, key config.KeyConfig,
 		"provider", key.Provider,
 		"path", "/v1/"+context.Path,
 		"workspace", context.Workspace,
-		"reason", reason)
+		"reason", context.logReason(reason))
 }
 
 // recordMetric 是 MetricsSink 的薄包装，顺带补齐上下文派生的字段。

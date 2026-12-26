@@ -259,6 +259,8 @@ export interface RouteTraceEvent {
   upstream_path?: string | null;
   downstream_path?: string | null;
   error_stage?: string | null;
+  /** kind="redaction" 时按类别统计的命中数（键为类别，如 api_key、custom）。 */
+  counts?: Record<string, number> | null;
 }
 
 export interface RouteTraceResponse {
@@ -1090,8 +1092,52 @@ export interface RouteTraceSettings {
   retention_hours: number;
 }
 
+/** 凭据脱敏命中后的处置动作。 */
+export type RedactionAction = "mask" | "warn" | "block" | "route";
+
+/** 自定义规则：命中内容统一归入 custom 类别。 */
+export interface CredentialRedactionRule {
+  name: string;
+  /** Go RE2 全匹配片段，由服务端解释。 */
+  pattern: string;
+}
+
+/** 工作空间覆盖：只覆盖动作，其余继承全局。 */
+export interface CredentialRedactionWorkspaceOverride {
+  action: RedactionAction;
+}
+
+/** GET/PUT /api/settings 的 credential_redaction：读写都是完整对象，不做局部合并。 */
+export interface CredentialRedactionSettings {
+  enabled: boolean;
+  action: RedactionAction;
+  restore: boolean;
+  /** 只控制内置类别，非空。 */
+  categories: string[];
+  rules: CredentialRedactionRule[];
+  /** 仅当命中值与例外项完全相同时豁免；受管凭据不可豁免。 */
+  exceptions: string[];
+  trusted_providers: string[];
+  trusted_model: string;
+  workspaces: Record<string, CredentialRedactionWorkspaceOverride>;
+}
+
+export interface CredentialRedactionPreviewRequest {
+  text: string;
+  credential_redaction: CredentialRedactionSettings;
+  workspace?: string;
+}
+
+/** 预览返回：text 一律是替换后的文本，不还原，也不回传明文命中项。 */
+export interface CredentialRedactionPreview {
+  text: string;
+  counts: Record<string, number>;
+  action: string;
+}
+
 export interface SettingsData {
   route_trace?: RouteTraceSettings;
+  credential_redaction?: CredentialRedactionSettings;
   host?: string;
   port?: number;
   max_retries?: number;

@@ -306,8 +306,16 @@ func UpdateSettings(data *canonical.Value, updates *canonical.Value) error {
 			data.SetKey("route_trace", cfg.Value())
 		}
 	}
+	// 规则、例外与信任目标是一个整体；逐字段合并可能复活管理员刚删除的例外。
+	if raw, present := updates.LookupOK("credential_redaction"); present {
+		policy, err := config.ParseCredentialRedactionConfig(raw)
+		if err != nil {
+			return opErr(422, err.Error())
+		}
+		data.SetKey("credential_redaction", policy.Value())
+	}
 	for _, pair := range objectItems(updates) {
-		if pair.Key != "route_trace" {
+		if pair.Key != "route_trace" && pair.Key != "credential_redaction" {
 			data.SetKey(pair.Key, pair.Value)
 		}
 	}

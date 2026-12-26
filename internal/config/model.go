@@ -366,6 +366,7 @@ type RouterConfig struct {
 	EndpointCapabilitiesPath string
 	MetricsDBPath            string
 	RouteTrace               RouteTraceConfig
+	CredentialRedaction      CredentialRedactionConfig
 	LogFilePath              string
 	// LogLevel 是日志级别，取值只可能是 debug / info / warning / error（缺省 info）。
 	//
@@ -581,6 +582,9 @@ func fromMigrated(raw *canonical.Value) (*RouterConfig, error) {
 	config.WebUIEnabled = boolOr(raw.Lookup("webui_enabled"), false)
 	config.OpsEnabled = boolOr(raw.Lookup("ops_enabled"), true)
 	if config.RouteTrace, err = ParseRouteTraceConfig(raw.Lookup("route_trace")); err != nil {
+		return nil, err
+	}
+	if config.CredentialRedaction, err = ParseCredentialRedactionConfig(raw.Lookup("credential_redaction")); err != nil {
 		return nil, err
 	}
 

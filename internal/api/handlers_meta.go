@@ -561,6 +561,7 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 func settingsWithRevision(data *canonical.Value, cfg *config.RouterConfig) (*canonical.Value, error) {
 	settings := settingsResponse(cfg)
 	settings.SetKey("route_trace", cfg.RouteTrace.Value())
+	settings.SetKey("credential_redaction", cfg.CredentialRedaction.Value())
 	return withRevision(data, objectOf(canonical.ObjectPair{Key: "settings", Value: settings}))
 }
 

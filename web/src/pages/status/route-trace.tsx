@@ -9,11 +9,12 @@ import { Input } from "@/components/ui/Input";
 import { Panel } from "@/components/ui/Panel";
 import { Sheet } from "@/components/ui/Sheet";
 import { api, ApiError } from "@/lib/api";
+import { describeHits, redactionActionLabel } from "@/lib/credential-redaction";
 import { formatDateTime, formatDuration } from "@/lib/format";
 import type { RouteTraceEvent, RouteTraceResponse, RouteTraceTarget } from "@/lib/types";
 
 const labels: Record<string, string> = {
-  resolve: "模型解析", candidate: "候选筛选", selection: "目标选取", probe: "原生端点探测",
+  redaction: "凭据脱敏", resolve: "模型解析", candidate: "候选筛选", selection: "目标选取", probe: "原生端点探测",
   attempt: "上游调用", fallback: "回退",
   request: "入站请求", primary: "主目标", prepare: "前置检查",
   direct: "直接调用", alias: "别名", task: "任务", unified: "统一模型",
@@ -79,7 +80,10 @@ function Timeline({ events, emptyText }: { events: RouteTraceEvent[]; emptyText:
           event.stage && describeStage(event.stage),
           event.mode && describe(event.mode),
           event.reason && describe(event.reason),
-          event.result && event.result !== event.reason && describe(event.result),
+          event.kind === "redaction"
+            ? event.result === "clean" ? "未命中" : event.result === "error" ? "保护失败，已停止发送" : redactionActionLabel(event.result)
+            : event.result && event.result !== event.reason && describe(event.result),
+          event.kind === "redaction" && describeHits(event.counts),
           event.protocol && `协议：${event.protocol}`,
           event.upstream_status != null && `上游 ${httpStatus(event.upstream_status)}`,
           event.duration_ms != null && `耗时 ${duration(event.duration_ms)}`,
@@ -104,7 +108,7 @@ function Timeline({ events, emptyText }: { events: RouteTraceEvent[]; emptyText:
 
 function TraceDetails({ trace }: { trace: RouteTraceResponse }) {
   const running = trace.status === "running";
-  const plan = trace.events.filter((event) => ["resolve", "candidate", "selection"].includes(event.kind));
+  const plan = trace.events.filter((event) => ["resolve", "candidate", "selection", "redaction"].includes(event.kind));
   const execution = trace.events.filter((event) => ["attempt", "probe", "fallback", "media"].includes(event.kind));
   const { request, final } = trace;
   const mediaEvent = trace.events.find((event) => event.adapter && event.downstream_path);

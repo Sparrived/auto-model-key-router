@@ -12,6 +12,8 @@ import { toast } from "sonner";
 import { api, ApiError, setKey } from "@/lib/api";
 import { copyText, errorText, formatCount, formatDateTime } from "@/lib/format";
 import { queryKeys } from "@/lib/query-keys";
+import { defaultRedaction, isRedactionDirty, redactionWarnings, validateRedaction } from "@/lib/credential-redaction";
+import { CredentialRedaction } from "./credential-redaction";
 import {
   ACCENT_OPTIONS, THEME_OPTIONS, getAccentPreference, getResolvedTheme, getThemePreference,
   onThemeChange, setAccentPreference, setThemePreference, type AccentPreference, type ThemePreference,
@@ -59,8 +61,8 @@ const RUNTIME_FIELDS = [
 ] as const;
 
 type RuntimeKey = (typeof RUNTIME_FIELDS)[number]["key"];
-type RuntimeDraft = Record<RuntimeKey, string> & { traceEnabled: boolean; traceRetention: string };
-type RuntimeErrors = Partial<Record<RuntimeKey | "traceRetention", string>>;
+type RuntimeDraft = Record<RuntimeKey, string> & { traceEnabled: boolean; traceRetention: string; redaction: ReturnType<typeof defaultRedaction> };
+type RuntimeErrors = Partial<Record<RuntimeKey | "traceRetention" | "redaction", string>>;
 
 const EMPTY_DRAFT: RuntimeDraft = {
   host: "",
@@ -71,6 +73,7 @@ const EMPTY_DRAFT: RuntimeDraft = {
   max_retries: "",
   traceEnabled: false,
   traceRetention: "24",
+  redaction: defaultRedaction(),
 };
 
 const SERVICE_GROUPS = [
@@ -112,6 +115,7 @@ function toDraft(settings: SettingsData | undefined): RuntimeDraft {
     max_retries: String(settings?.max_retries ?? ""),
     traceEnabled: settings?.route_trace?.enabled ?? false,
     traceRetention: String(settings?.route_trace?.retention_hours ?? 24),
+    redaction: settings?.credential_redaction ?? defaultRedaction(),
   };
 }
 
@@ -135,6 +139,8 @@ function validateRuntime(draft: RuntimeDraft): RuntimeErrors {
   if (!Number.isInteger(retention) || retention < 1 || retention > 168) {
     errors.traceRetention = "保留时长必须是 1–168 小时的整数。";
   }
+  const redactionError = validateRedaction(draft.redaction)[0];
+  if (redactionError) errors.redaction = redactionError;
   return errors;
 }
 
@@ -207,7 +213,8 @@ export default function SettingsPage() {
     .filter((key) => normalizeDraft(key, draft[key]) !== normalizeDraft(key, baseline[key])), [draft, baseline]);
   const traceEnabledChanged = draft.traceEnabled !== baseline.traceEnabled;
   const traceRetentionChanged = draft.traceRetention.trim() !== baseline.traceRetention.trim();
-  const dirtyCount = changedKeys.length + Number(traceEnabledChanged) + Number(traceRetentionChanged);
+  const redactionChanged = isRedactionDirty(draft.redaction, baseline.redaction);
+  const dirtyCount = changedKeys.length + Number(traceEnabledChanged) + Number(traceRetentionChanged) + Number(redactionChanged);
   const configRevision = settingsQuery.data?.config_revision;
 
   useEffect(() => {
@@ -250,6 +257,7 @@ export default function SettingsPage() {
       if (traceEnabledChanged) tracePatch.enabled = draft.traceEnabled;
       if (traceRetentionChanged) tracePatch.retention_hours = Number(draft.traceRetention);
       if (Object.keys(tracePatch).length) payload.route_trace = tracePatch;
+      if (redactionChanged) payload.credential_redaction = draft.redaction;
       if (!dirtyCount) return;
       const result = await api.updateSettings(baselineRevision.current ?? "", payload);
       baselineRevision.current = result.config_revision;
@@ -301,6 +309,15 @@ export default function SettingsPage() {
         title: "确认监听地址",
         message: "监听地址不是本机回环地址。远程客户端将可能访问 AMKR 管理 API，确定继续吗？",
         confirmLabel: "继续保存",
+        danger: true,
+      });
+      if (!ok) return;
+    }
+    if (redactionChanged && redactionWarnings(draft.redaction).length) {
+      const ok = await confirm({
+        title: "确认明文发送策略",
+        message: "告警放行和可信路由会把命中的凭据原文发给上游。请确认对应工作空间与目标供应商。",
+        confirmLabel: "确认保存",
         danger: true,
       });
       if (!ok) return;
@@ -716,6 +733,15 @@ export default function SettingsPage() {
                       />
                     </Field>
                   </div>
+                  {settings.credential_redaction && (
+                    <CredentialRedaction
+                      value={draft.redaction} disabled={saving} error={errors.redaction}
+                      onChange={(redaction) => {
+                        setDraft((current) => ({ ...current, redaction }));
+                        setErrors((current) => ({ ...current, redaction: undefined }));
+                      }}
+                    />
+                  )}
                   {runtimeError ? (
                     <Banner tone="critical">
                       {runtimeError}

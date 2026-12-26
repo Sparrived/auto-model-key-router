@@ -16,16 +16,14 @@ import (
 //     这是最可能误伤的一类判定（上游把 402 用作别的「需要付款」语义时正文才有线索），
 //     所以宁可多带一句原文；正文确实为空时退回状态码本身。
 //
-// 摘要复用 readableReason（上游非 200 日志那套归一：折叠空白 + 按码点截断），不另写一份：
-// 两处的用途与上限（WebUI 服务日志面板只取最近 64 KiB）完全相同。
-//
-// 上游原文保留在日志里，是为了让「真欠费」与「判定误伤」能一眼分开——判定是保守的
-// 字符串匹配，误伤概率不为零，而这条日志是事后唯一能查的证据。
+// 先返回完整摘要供上层清洗，再压缩和截断，避免落盘半截密钥。
 func balanceReason(statusCode int, content []byte) string {
 	if signal := keypool.BalanceBodySignal(content); signal != "" {
 		return signal
 	}
-	if excerpt := readableReason(strings.ToValidUTF8(string(content), "\uFFFD")); excerpt != "" {
+	// 与非 200 日志使用同一层解码后的消息，避免 JSON 转义掩盖 Cookie、带引号的密码等。
+	if strings.TrimSpace(string(content)) != "" {
+		excerpt := upstreamReasonText(content)
 		return strconv.Itoa(statusCode) + "：" + excerpt
 	}
 	return strconv.Itoa(statusCode)

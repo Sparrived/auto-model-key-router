@@ -18,6 +18,8 @@ import type {
   ChatUsage,
   ConfigExportResponse,
   ConfigRevisionResponse,
+  CredentialRedactionPreview,
+  CredentialRedactionPreviewRequest,
   CPAAccountsResponse,
   CPAInstancesResponse,
   CPACreateWorkerRequest,
@@ -412,6 +414,9 @@ export const api = {
   settings: (): Promise<SettingsResponse> => request("/api/settings"),
   updateSettings: (revision: string, settings: Record<string, unknown>): Promise<SettingsResponse> =>
     request("/api/settings", { method: "PUT", body: { config_revision: revision, ...settings } }),
+  // 脱敏预览：只在本 AMKR 内模拟草稿效果，不向任何上游发送；服务端要求完整管理权限。
+  previewCredentialRedaction: (body: CredentialRedactionPreviewRequest): Promise<CredentialRedactionPreview> =>
+    request("/api/settings/credential-redaction/preview", { method: "POST", body }),
   regenerateLocalKey: (revision: string): Promise<SettingsResponse> =>
     request("/api/settings/local-api-key", { method: "POST", body: { config_revision: revision } }),
   checkUpdate: (): Promise<UpdateStatusResponse> => request("/api/update/check", { method: "POST" }),

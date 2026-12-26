@@ -106,7 +106,7 @@ func (h *Handler) bufferedResponse(
 			// 状态码已经拿到了、只是体没读完：非 200 的口径仍要留痕。原因只能是读
 			// 失败本身——上游原文已经不可用（这就是本分支的处境）。
 			h.logUpstreamNotOK(context, key, response.StatusCode,
-				readableReason("读取上游响应体失败: "+readErr.Error()), durationMS, false)
+				"读取上游响应体失败: "+readErr.Error(), durationMS, false)
 		}
 		return jsonResult(http.StatusBadGateway,
 			jsonErrorResponse("上游请求失败: RemoteProtocolError")), nil
@@ -284,7 +284,7 @@ func (h *Handler) newLifecycle(
 		keyName:          key.Name,
 		statusCode:       response.StatusCode,
 		requestedModelID: context.RequestedModelID,
-		upstream:         upstreamURL,
+		upstream:         logOrigin(upstreamURL),
 		callerType:       context.CallerType,
 		providerID:       key.Provider,
 		poolName:         "",
@@ -526,6 +526,7 @@ func (h *Handler) pumpUpstream(
 			}
 		}
 		payload := lifecycle.ErrorPayload(logErr, mediaType)
+		payload["error"] = context.logReason(logErr.Error())
 		log := h.logger.Warn
 		message := "upstream stream error"
 		if downstreamEnded {

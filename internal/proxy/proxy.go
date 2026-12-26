@@ -351,6 +351,7 @@ type Handler struct {
 	// quotaObserver 见 QuotaObserver；nil 时额度观察点整体短路。
 	quotaObserver QuotaObserver
 	routeTraces   *routetrace.Store
+	redaction     redactionCache
 
 	mediaFetcherOnce sync.Once
 	mediaFetcherInst *mediaadapter.SafeFetcher

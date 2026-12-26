@@ -63,7 +63,7 @@ func (h *Handler) serveRuntime(w http.ResponseWriter, request *http.Request, pat
 	}
 	result := h.handleSingleTarget(prepared)
 	status := result.statusCode()
-	if downstreamCanceled(prepared) || prepared.upstreamCalls.blocked || prepared.mediaNoFallback || !retryableForPath(path, status) {
+	if downstreamCanceled(prepared) || prepared.upstreamCalls.blocked || prepared.trustedOnly || prepared.mediaNoFallback || !retryableForPath(path, status) {
 		result.writeTo(w)
 		return
 	}
@@ -516,19 +516,7 @@ func (h *Handler) prepare(w http.ResponseWriter, request *http.Request, path str
 		return nil
 	}
 
-	routingMode := pool.RoutingMode(modelID)
-	onlyFirst := routingMode == "only_first"
-	attempts := runtime.RetryPolicy{MaxRetries: resources.Config.MaxRetries}.Attempts(
-		keyCount, requestedKey, onlyFirst)
-	useNative := path == "messages" && resources.Config.NativeFirstForModel(modelID)
-	// 仅在 round_robin 多 Key 且未显式指定 Key 时粘滞映射才生效，避免对单 Key 或
-	// priority/only_first 请求做整包对话 JSON 序列化与 SHA-256。
-	var affinity *string
-	if routingMode == "round_robin" && keyCount > 1 && (requestedKey == nil || *requestedKey == "") {
-		affinity = cacheAffinityKey(path, payload, modelID)
-	}
-
-	return &RequestContext{
+	prepared := &RequestContext{
 		Path:               path,
 		Request:            request,
 		Runtime:            resources,
@@ -542,20 +530,31 @@ func (h *Handler) prepare(w http.ResponseWriter, request *http.Request, path str
 		RequestedKeyName:   requestedKey,
 		ModelID:            modelID,
 		Config:             resources.Config,
+		redaction:          h.redaction.forConfig(resources.Config),
 		KeyCount:           keyCount,
-		OnlyFirst:          onlyFirst,
-		Attempts:           attempts,
-		CacheAffinityKey:   affinity,
-		UseNative:          useNative,
 		Workspace:          workspace,
 		TaskName:           taskName,
 		TaskParams:         taskParams,
-		ReasoningEffort:    effectiveReasoningEffort(payload, modelID, resources.Config),
 		FlatPayload:        flat,
 		geminiThoughts:     thoughts,
 		now:                h.now,
 		upstreamCalls:      &upstreamCallCounter{max: h.maxCalls, logger: h.logger},
 	}
+	if resources.Config.CredentialRedaction.Enabled && !flat && !h.protectRequest(w, prepared, tr) {
+		return nil
+	}
+
+	// 只有经过保护的正文和最终目标才参与亲和计算。可信改道可能改变模型和候选数。
+	routingMode := pool.RoutingMode(prepared.ModelID)
+	prepared.OnlyFirst = routingMode == "only_first"
+	prepared.Attempts = runtime.RetryPolicy{MaxRetries: resources.Config.MaxRetries}.Attempts(
+		prepared.KeyCount, prepared.RequestedKeyName, prepared.OnlyFirst)
+	prepared.UseNative = path == "messages" && resources.Config.NativeFirstForModel(prepared.ModelID)
+	if routingMode == "round_robin" && prepared.KeyCount > 1 && (prepared.RequestedKeyName == nil || *prepared.RequestedKeyName == "") {
+		prepared.CacheAffinityKey = cacheAffinityKey(path, prepared.Payload, prepared.ModelID)
+	}
+	prepared.ReasoningEffort = effectiveReasoningEffort(prepared.Payload, prepared.ModelID, resources.Config)
+	return prepared
 }
 
 // authorize 走可替换的鉴权判定。

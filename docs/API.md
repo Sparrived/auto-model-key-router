@@ -47,6 +47,39 @@ x-api-key: your-local-api-key
 
 流输出为 `data: <GenerateContentResponse JSON>`，不发送 `[DONE]`。未提交响应前的错误使用 `{"error":{"code":400,"status":"INVALID_ARGUMENT","message":"…"}}`。提交后的失败以 SSE 的 `error` 项结束，不重放。详见[接入示例](USAGE.md#gemini-入站兼容)。
 
+## 凭据脱敏
+
+仅完整管理权限可读写和预览。`GET /api/settings` 读取 `settings.credential_redaction`。`PUT /api/settings` 与现有设置共用 `config_revision`，不传此字段组时保持原策略，传入时**整组替换**，省略的子字段恢复默认值。示例：
+
+```json
+{
+  "config_revision": "<读取设置时返回的版本>",
+  "credential_redaction": {
+    "enabled": true,
+    "action": "mask",
+    "restore": false,
+    "categories": ["managed", "api_key", "token", "password", "private_key"],
+    "rules": [{"name": "测试编号", "pattern": "DEMO-[0-9]{6}"}],
+    "exceptions": ["DEMO-000000"],
+    "trusted_providers": [],
+    "trusted_model": "",
+    "workspaces": {"ops": {"action": "block"}}
+  }
+}
+```
+
+旧配置默认为 `enabled: false`、`action: "mask"`、`restore: false`、五个内置类别全选，其他列表、映射与目标为空。`categories` 至少一项。`rules` 最多 32 条，名称唯一，`pattern` 是不匹配空串的 Go RE2 正则（最多 512 字符），按完整匹配替换。`exceptions` 最多 256 个精确值，不豁免 `managed`。`workspaces` 最多 64 个，只覆盖 `action`。全局或任一工作空间选择 `route` 时必须同时提供 `trusted_model`（具体模型 ID）和 `trusted_providers`（供应商 ID 列表）。
+
+`POST /api/settings/credential-redaction/preview` 无需保存或提供版本。JSON 请求示例：
+
+```json
+{"text":"DEMO-123456","workspace":"ops","credential_redaction":{"rules":[{"name":"测试编号","pattern":"DEMO-[0-9]{6}"}],"workspaces":{"ops":{"action":"block"}}}}
+```
+
+返回 `{"text":"{{AMKR_…}}","counts":{"custom":1},"action":"block"}`（占位符已简写）。`workspace` 缺省为 `default`。预览总是模拟遮蔽，同时告知对应动作，不执行真实改道或还原。请求体上限 1 MiB，文本上限 64 KiB，超限返回 413；参数非法或匹配过多返回 422。响应为 `Cache-Control: no-store`。
+
+代理侧 `mask` 遮蔽、`block` 拦截、`warn` 告警后原文放行、`route` 可信目标原文转发；后两者不会遮蔽正文。管理追踪事件 `kind: "redaction"` 的 `result` 为动作名、`clean`（无命中）或 `error`（保护失败），`counts` 只包含固定类别的命中次数，自定义规则统一计为 `custom`。详见[使用范围与还原限制](USAGE.md#凭据脱敏)。
+
 ## 单请求选路解释
 
 完整权限通过 `GET /api/settings` 的 `settings.route_trace` 读取开关与保留期；`PUT /api/settings` 传顶层 `route_trace: {"enabled":true,"retention_hours":24}` 及当前 `config_revision`。可只更新一个子字段；默认关闭，保留期为整数 1–168 小时。关闭只停止接纳新追踪；已接纳的请求仍可收尾，历史到期仍按入站时所选保留期计算。
@@ -111,7 +144,8 @@ x-api-key: your-local-api-key
 | `POST` | `/api/cpa-reset-credits/use` | 仅本地 | 消费一张重置卡；默认选**最快过期**的可用卡（会真实改变上游账号状态） |
 | `GET` | `/api/quota-freezes` | 仅本地 | 列出当前额度冻结（哪把上游 Key 因哪个额度窗口被摘出选路）与后台巡检状态 |
 | `DELETE` | `/api/quota-freezes/{provider_id}/{key_name}` | 仅本地 | 手工解除一把 Key 的额度冻结（附最短 10 分钟的抑制窗口） |
-| `GET/PUT` | `/api/settings` | 仅本地 | 查询或更新监听、超时、重试，以及 5h/7d 提前冻结阈值、模型白名单与账号级冻结策略 |
+| `GET/PUT` | `/api/settings` | 仅本地 | 查询或更新监听、超时、重试，凭据脱敏，以及 5h/7d 提前冻结阈值、模型白名单与账号级冻结策略 |
+| `POST` | `/api/settings/credential-redaction/preview` | 仅本地 | 使用策略草稿预览文本遮蔽，不调用上游或保存样本 |
 | `POST` | `/api/settings/local-api-key` | 仅本地 | 重置本地鉴权 Key；新 Key 仅在本次响应返回 |
 | `POST` | `/api/update/check` | 仅本地 | 复用 CLI 的 GitHub Releases 版本检查 |
 | `POST` | `/api/probes/keys` | 仅本地 | 异步探测指定 Provider 下 Key 的模型列表与各端点可用性（逐 Key 兼容接口） |

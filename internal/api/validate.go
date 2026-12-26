@@ -484,6 +484,7 @@ var specSettingsUpdate = newModelSpec("SettingsUpdate",
 	nul("quota_freeze_threshold_whitelist", kindStrList),
 	nul("quota_freeze_policies", kindNestedList).withNested(specQuotaFreezePolicy),
 	def("route_trace", kindNested).withNested(specRouteTraceSettings),
+	def("credential_redaction", kindAnyDict),
 )
 
 // validationError 是一条 Pydantic 校验错误，渲染顺序固定为

@@ -40,23 +40,24 @@ type Target struct {
 }
 
 type Event struct {
-	Seq            int     `json:"seq"`
-	OffsetMS       int64   `json:"offset_ms"`
-	Kind           string  `json:"kind"`
-	Stage          *string `json:"stage,omitempty"`
-	Reason         *string `json:"reason,omitempty"`
-	Mode           *string `json:"mode,omitempty"`
-	Protocol       *string `json:"protocol,omitempty"`
-	Result         *string `json:"result,omitempty"`
-	Target         *Target `json:"target,omitempty"`
-	FromTarget     *Target `json:"from,omitempty"`
-	ToTarget       *Target `json:"to,omitempty"`
-	AttemptNo      *int    `json:"attempt_no"`
-	UpstreamStatus *int    `json:"upstream_status"`
-	Sent           *bool   `json:"sent,omitempty"`
-	DurationMS     *int64  `json:"duration_ms"`
-	HTTPStatus     *int    `json:"http_status,omitempty"`
-	StreamEnd      *string `json:"stream_end,omitempty"`
+	Seq            int            `json:"seq"`
+	OffsetMS       int64          `json:"offset_ms"`
+	Kind           string         `json:"kind"`
+	Stage          *string        `json:"stage,omitempty"`
+	Reason         *string        `json:"reason,omitempty"`
+	Mode           *string        `json:"mode,omitempty"`
+	Protocol       *string        `json:"protocol,omitempty"`
+	Result         *string        `json:"result,omitempty"`
+	Counts         map[string]int `json:"counts,omitempty"`
+	Target         *Target        `json:"target,omitempty"`
+	FromTarget     *Target        `json:"from,omitempty"`
+	ToTarget       *Target        `json:"to,omitempty"`
+	AttemptNo      *int           `json:"attempt_no"`
+	UpstreamStatus *int           `json:"upstream_status"`
+	Sent           *bool          `json:"sent,omitempty"`
+	DurationMS     *int64         `json:"duration_ms"`
+	HTTPStatus     *int           `json:"http_status,omitempty"`
+	StreamEnd      *string        `json:"stream_end,omitempty"`
 	// 媒体协议适配观测字段（只含白名单标签与无 query 的路径，不含请求/响应正文）。
 	Adapter        *string `json:"adapter,omitempty"`
 	UpstreamPath   *string `json:"upstream_path,omitempty"`
@@ -220,13 +221,27 @@ func copyTarget(t *Target) *Target {
 }
 
 func (e Event) safe() (Event, bool) {
-	kind := enum(&e.Kind, "resolve", "candidate", "selection", "probe", "attempt", "fallback", "finish", "media")
+	kind := enum(&e.Kind, "resolve", "candidate", "selection", "probe", "attempt", "fallback", "finish", "media", "redaction")
 	if kind == nil {
 		return Event{}, false
 	}
 	safe := Event{Kind: *kind, Target: copyTarget(e.Target)}
 	safe.Stage = enum(e.Stage, "request", "primary", "fallback", "cooldown_soft_fallback", "specified", "only_first", "prepare", "primary/preflight", "fallback/preflight", "primary/specified", "fallback/specified", "primary/regular", "fallback/regular", "primary/cooldown_soft_fallback", "fallback/cooldown_soft_fallback", "media_adapter", "media_parse", "media_download", "media_response", "task_queue", "task_execute")
 	switch safe.Kind {
+	case "redaction":
+		// 计数键不能直接来自用户规则名；追踪只记录固定类别，不保留样本或占位符。
+		safe = Event{Kind: "redaction", Result: enum(e.Result, "clean", "mask", "warn", "block", "route", "error")}
+		if e.DurationMS != nil && *e.DurationMS >= 0 {
+			safe.DurationMS = copyPtr(e.DurationMS)
+		}
+		for _, name := range []string{"managed", "api_key", "token", "password", "private_key", "custom"} {
+			if n := e.Counts[name]; n > 0 {
+				if safe.Counts == nil {
+					safe.Counts = make(map[string]int)
+				}
+				safe.Counts[name] = n
+			}
+		}
 	case "resolve":
 		safe.Reason = enum(e.Reason, "direct", "alias", "task", "unified", "not_found", "model_not_allowed", "missing_model", "malformed_input", "local_rejection")
 		safe.Protocol = protocol(e.Protocol)

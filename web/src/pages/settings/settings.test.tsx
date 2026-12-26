@@ -6,11 +6,13 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ConfirmProvider } from "@/components/ui/ConfirmProvider";
 import { SecretProvider } from "@/components/ui/SecretDialog";
+import { defaultRedaction } from "@/lib/credential-redaction";
 import SettingsPage from "./index";
 
 interface Call { path: string; method: string; body: unknown }
 
 const SETTINGS = {
+  credential_redaction: defaultRedaction(),
   host: "127.0.0.1",
   port: 8000,
   request_timeout: 120,
@@ -34,6 +36,10 @@ function installFetch(automation?: (call: Call) => Response): Call[] {
     try { body = init?.body ? JSON.parse(String(init.body)) : null; } catch { body = init?.body; }
     calls.push({ path: url.pathname, method, body });
     if (automation && url.pathname.startsWith("/ui/update/automation")) return automation({ path: url.pathname, method, body });
+    if (url.pathname === "/api/workspaces") return json({ workspaces: [] });
+    if (url.pathname === "/api/settings/credential-redaction/preview") {
+      return json({ text: "{{AMKR_demo}}", counts: { password: 1 }, action: "mask" });
+    }
     if (url.pathname === "/api/settings" && method === "GET") return json({ config_revision: "rev-1", settings: SETTINGS });
     if (url.pathname === "/api/settings" && method === "PUT") {
       return json({ config_revision: "rev-2", settings: { ...SETTINGS, ...(body as object) } });
@@ -120,6 +126,30 @@ describe("设置页", () => {
     await waitFor(() => expect(save).toBeDisabled());
     await user.click(screen.getByRole("button", { name: "检查更新" }));
     expect(calls.filter(c => c.method === "POST")).toEqual([{ path: "/ui/update/automation/check", method: "POST", body: null }]);
+  });
+
+  it("以未保存的脱敏策略预览，关闭清空样本，保存只提交策略", async () => {
+    const user = userEvent.setup();
+    const calls = installFetch();
+    renderPage();
+    await user.click(await screen.findByRole("switch", { name: "凭据脱敏" }));
+    await user.click(screen.getByRole("button", { name: "脱敏预览" }));
+    const sample = await screen.findByPlaceholderText(/DATABASE_PASSWORD/);
+    await user.type(sample, "demo-secret");
+    await user.click(screen.getByRole("button", { name: "检查文本" }));
+    expect(await screen.findByLabelText("遮蔽结果")).toHaveValue("{{AMKR_demo}}");
+    expect(calls.find((c) => c.path.endsWith("/preview"))?.body).toMatchObject({
+      text: "demo-secret", credential_redaction: { enabled: true, action: "mask" },
+    });
+    expect(calls.some((c) => c.method === "PUT")).toBe(false);
+    await user.click(screen.getByRole("button", { name: "关闭并清空" }));
+    await user.click(screen.getByRole("button", { name: "脱敏预览" }));
+    expect(await screen.findByPlaceholderText(/DATABASE_PASSWORD/)).toHaveValue("");
+    await user.click(screen.getByRole("button", { name: "关闭并清空" }));
+    await user.click(screen.getByRole("button", { name: "保存运行设置" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+      config_revision: "rev-1", credential_redaction: { ...defaultRedaction(), enabled: true },
+    }));
   });
 
   it("只提交发生变化的运行设置，并在固定底栏显示脏项数", async () => {

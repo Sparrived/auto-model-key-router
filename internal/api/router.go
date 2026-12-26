@@ -83,6 +83,7 @@ func (s *Server) register(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/settings", s.handleGetSettings)
 	mux.HandleFunc("PUT /api/settings", s.handleUpdateSettings)
 	mux.HandleFunc("POST /api/settings/local-api-key", s.handleRegenerateLocalAPIKey)
+	mux.HandleFunc("POST /api/settings/credential-redaction/preview", s.handleCredentialPreview)
 	mux.HandleFunc("POST /api/update/check", s.handleCheckUpdate)
 
 	// —— 供应商 ——
@@ -203,6 +204,7 @@ func routePatterns() []string {
 // （见 internal/server 的 panel 处理器），刻意不在这份 /api 清单里。
 func workspacePatterns() []string {
 	return []string{
+		"POST /api/settings/credential-redaction/preview",
 		"GET /api/workspaces",
 		"POST /api/workspaces",
 		"PUT /api/workspaces/{workspace}",

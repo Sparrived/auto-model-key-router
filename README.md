@@ -122,6 +122,7 @@ curl -sS "$BASE/chat/completions" \
 - **固定任务参数**：用任务路由为摘要等任务指定模型、备选模型和参数。客户端把任务 ID（如 `TASK_000001`）填入 `model`。
 - **接入开发工具**：在「集成」预览 Claude Code、Codex 或 Pi Agent 的配置。支持的入口包括 `/v1/messages`、`/v1/responses` 和 `/v1/chat/completions`，实际可用性取决于目标能力。
 - **按项目查看用量**：为工作空间分配推理 Key，使用独立面板查看用量。在控制台结合状态监控、用量统计和成本页排查异常。
+- **保护对话中的凭据**：在设置中预览脱敏效果，遮蔽或拦截对话和工具记录里的密钥与密码。默认关闭，详见[凭据脱敏](docs/USAGE.md#凭据脱敏)。
 
 <details>
 <summary><b>配置与运维速查</b></summary>

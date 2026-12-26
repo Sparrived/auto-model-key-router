@@ -122,6 +122,7 @@ For example, if `north / main` returns `429`, priority routing can try `north / 
 - **Pin task settings.** Define a model, fallback and parameters for a task such as summarization. Pass the task ID (e.g. `TASK_000001`) as `model`.
 - **Connect coding tools.** Preview settings for Claude Code, Codex or Pi Agent under Integrations. Entry points include `/v1/messages`, `/v1/responses` and `/v1/chat/completions`. Availability depends on the target.
 - **Track projects separately.** Assign workspace inference keys and share a dedicated usage panel. Use the status, usage and cost pages to investigate changes.
+- **Protect credentials in prompts.** Preview how AMKR masks keys and passwords in messages and tool history, or block matching requests. [Credential redaction](docs/USAGE.md#凭据脱敏) is off by default.
 
 <details>
 <summary><b>Configuration and operations</b></summary>
