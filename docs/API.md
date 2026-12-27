@@ -712,9 +712,12 @@ Anthropic 的 `thinking`（`{type, budget_tokens}`）**不参与** `reasoning_ef
 
 请求明细的可选 `generation` 只记录单次上游尝试的测速依据，不参与用量、计价或健康评分。旧记录不回填。
 `first_text_ms` / `last_text_ms` 是从发起本次上游请求到首末有效正文增量到达的毫秒数，未观测到时为 `null`。
-`text_events` 是有效正文增量数，不是 Token 数。`reasoning_tokens` 仅在上游给出可信拆分时有值，未知为 `null`；
-`non_reasoning_tokens` 为总输出减推理，无法确认时省略。`estimated_first_tokens` 按首批正文占全部正文的 UTF-8
-字节比例估算，无法估算时为 `null`。`has_tool_calls` / `other_output` 标记混合工具、媒体、多候选等不适合估算的流。
+`text_events` 是正文增量数。可选的 `first_output_ms` / `last_output_ms` / `output_events` 则覆盖正文和客户端工具参数，
+包括并行调用的参数增量。纯工具流没有首字，`text_events` 为 0。两个增量计数都不是 Token 数。
+`has_tool_calls` 只表示检测到工具调用。旧记录、工具调用未采到参数增量或部分工具只有完整参数快照时，
+不提供上述三个输出字段；不能用正文时间替代工具调用的输出时间。`other_output` 标记参数采样不全、媒体、多候选、服务端执行等无法分离的情况。
+`reasoning_tokens` 仅在上游给出可信拆分时有值，未知为 `null`；`non_reasoning_tokens` 为总输出减推理，无法确认时省略。
+`estimated_first_tokens` 按首批有效输出占全部有效输出的 UTF-8 字节比例估算，无法估算时为 `null`。测速不保存正文或工具参数。
 `first_token_ms` 仍是原有的首包口径，非流式与 `duration_ms` 相同，不能据此反推首字或生成时长。
 
 当 `next_before_id` 为 `null` 时没有下一页。刷新第一页时不要携带 `before_id`。
