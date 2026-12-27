@@ -710,6 +710,13 @@ Anthropic 的 `thinking`（`{type, budget_tokens}`）**不参与** `reasoning_ef
 该对象只供展示，不改变 `billing_details.service_tier` 的响应口径及计价规则。旧记录、非托管请求或未收到有效
 执行报告时不带该对象，不根据当前账号设置回填。`/ui/filtered-metrics.json` 的请求明细沿用相同格式。
 
+请求明细的可选 `generation` 只记录单次上游尝试的测速依据，不参与用量、计价或健康评分。旧记录不回填。
+`first_text_ms` / `last_text_ms` 是从发起本次上游请求到首末有效正文增量到达的毫秒数，未观测到时为 `null`。
+`text_events` 是有效正文增量数，不是 Token 数。`reasoning_tokens` 仅在上游给出可信拆分时有值，未知为 `null`；
+`non_reasoning_tokens` 为总输出减推理，无法确认时省略。`estimated_first_tokens` 按首批正文占全部正文的 UTF-8
+字节比例估算，无法估算时为 `null`。`has_tool_calls` / `other_output` 标记混合工具、媒体、多候选等不适合估算的流。
+`first_token_ms` 仍是原有的首包口径，非流式与 `duration_ms` 相同，不能据此反推首字或生成时长。
+
 当 `next_before_id` 为 `null` 时没有下一页。刷新第一页时不要携带 `before_id`。
 
 ### `GET /metrics/series`
