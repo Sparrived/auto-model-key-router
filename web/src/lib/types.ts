@@ -91,7 +91,16 @@ export interface SeriesResponse {
 }
 
 export interface RequestItem extends MetricStats {
-  billing_details?: { service_tier?: string };
+  billing_details?: {
+    service_tier?: string;
+    /** 托管 Worker 的本次执行快照，仅展示，不参与价格计算。 */
+    codex_tier?: {
+      service_tier_policy: CPAServiceTierPolicy;
+      service_tier?: string;
+      effective_service_tier?: string;
+      response_service_tier?: string;
+    };
+  };
   id: number;
   created_at: string;
   model_id?: string | null;

@@ -208,11 +208,60 @@ describe("概览页", () => {
     expect(mainCalls()).toHaveLength(1);
     await user.hover(list);
     streamItems.pop();
+    streamItems[0] = { ...streamItems[0], id: 6, billing_details: { service_tier: "ultrafast" } };
     await act(async () => { await client.refetchQueries({ type: "active" }); });
     expect(mainCalls()).toHaveLength(2);
     expect(within(list).getAllByRole("button")).toHaveLength(5);
+    expect(within(list).queryByText("Ultrafast")).toBeNull();
     await user.unhover(list);
     await waitFor(() => expect(within(list).getAllByRole("button")).toHaveLength(4));
+    expect(within(list).getByText("Ultrafast")).toBeVisible();
+  });
+
+  it("托管 Codex 使用本次实发档位，回显 default 仍标 Fast，策略或客户端要求加速不等于实发", async () => {
+    const fast = { service_tier_policy: "fast", service_tier: "auto", effective_service_tier: "priority", response_service_tier: "default" } as const;
+    installFetch({ streamItems: [
+      { ...STREAM_ITEMS[0], billing_details: { service_tier: "default", codex_tier: fast } },
+      { ...STREAM_ITEMS[1], billing_details: { codex_tier: { ...fast, service_tier_policy: "follow", effective_service_tier: "ultrafast" } } },
+      { ...STREAM_ITEMS[2], billing_details: { service_tier: "priority", codex_tier: { service_tier_policy: "standard", service_tier: "priority" } } },
+      { ...STREAM_ITEMS[0], id: 4, billing_details: { codex_tier: { ...fast, effective_service_tier: "default" } } },
+    ] });
+    const user = userEvent.setup();
+    renderPage();
+    const list = await screen.findByRole("list", { name: "实时请求流" });
+    const rows = within(list).getAllByRole("button");
+    expect(rows[0]).toHaveAccessibleName(/实发 Fast/);
+    expect(within(rows[1]).getByText("Ultrafast")).toBeVisible();
+    for (const row of rows.slice(2)) expect(within(row).queryByText(/^(Fast|Ultrafast)$/)).toBeNull();
+    await user.click(within(rows[0]).getByText("Fast"));
+    const detail = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    for (const [label, value] of [["客户端请求档位", "auto"], ["账号速度策略", "强制 Fast"], ["实际发送档位", "priority"], ["上游返回档位", "default"]]) {
+      expect(detail.getByText(label).nextElementSibling).toHaveTextContent(value);
+    }
+    expect(detail.getByText("生成速度").nextElementSibling).toHaveTextContent("tok/s");
+  });
+
+  it("无托管快照的请求只标记上游返回的高速档位，详情保留原始档位", async () => {
+    installFetch({ streamItems: [
+      { ...STREAM_ITEMS[0], billing_details: { service_tier: "priority" } },
+      { ...STREAM_ITEMS[1], billing_details: { service_tier: "ultrafast" } },
+      { ...STREAM_ITEMS[2], billing_details: { service_tier: "fast" } },
+      { ...STREAM_ITEMS[0], id: 4, service_tier: "ultrafast", billing_details: { service_tier: "default" } },
+      { ...STREAM_ITEMS[0], id: 5, service_tier: "priority" },
+    ] });
+    const user = userEvent.setup();
+    renderPage();
+    const list = await screen.findByRole("list", { name: "实时请求流" });
+    const rows = within(list).getAllByRole("button");
+    expect(within(rows[0]).getByText("Fast")).toBeVisible();
+    expect(rows[0]).toHaveAccessibleName(/Fast/);
+    expect(within(rows[1]).getByText("Ultrafast")).toBeVisible();
+    expect(within(rows[2]).getByText("Fast")).toBeVisible();
+    for (const row of rows.slice(3)) expect(within(row).queryByText(/^(Fast|Ultrafast)$/)).toBeNull();
+    await user.click(within(rows[0]).getByText("Fast"));
+    const dialog = await screen.findByRole("dialog", { name: "请求详情" });
+    expect(within(dialog).getByText("上游返回档位").nextElementSibling).toHaveTextContent("Fast（priority）");
+    expect(within(dialog).queryByText("实际发送档位")).not.toBeInTheDocument();
   });
 
   it("空输出仅依据成功记录的显式标记，保留成功筛选与请求详情", async () => {

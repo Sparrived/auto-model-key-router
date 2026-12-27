@@ -5,7 +5,7 @@
 
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, keepPreviousData } from "@tanstack/react-query";
-import { ChevronLeft, ChevronRight, CircleAlert, RefreshCw } from "lucide-react";
+import { ChevronLeft, ChevronRight, CircleAlert, RefreshCw, Zap } from "lucide-react";
 import { navigate } from "@/app/router";
 import { useMetricFilters, useSelectFilter } from "@/lib/hooks/useMetricFilters";
 import {
@@ -19,6 +19,7 @@ import { api } from "@/lib/api";
 import { queryKeys } from "@/lib/query-keys";
 import type {
   BreakdownGroup,
+  CPAServiceTierPolicy,
   FilteredMetricsResponse,
   MetricStats,
   RequestItem,
@@ -235,6 +236,22 @@ function requestCostText(index: PriceIndex | null, item: RequestItem): string {
   return formatEstimate(cost, isPartial(item.billing));
 }
 
+const speedPolicyLabels: Record<CPAServiceTierPolicy, string> = {
+  follow: "跟随客户端",
+  standard: "强制标准",
+  fast: "强制 Fast",
+  ultrafast: "强制 Ultrafast",
+};
+
+function accelerationLabel(tier: string | undefined) {
+  switch (tier) {
+    case "priority":
+    case "fast": return "Fast";
+    case "ultrafast": return "Ultrafast";
+    default: return null;
+  }
+}
+
 function RequestRow({
   item,
   fresh,
@@ -249,13 +266,17 @@ function RequestRow({
   onOpen: (item: RequestItem) => void;
 }) {
   const speed = decodeSpeed(item);
+  // OAuth 即使实发 priority 也可能回显 default。无执行快照时只能展示上游返回值。
+  const codex = item.billing_details?.codex_tier;
+  const tier = codex ? codex.effective_service_tier : item.billing_details?.service_tier;
+  const acceleration = accelerationLabel(tier);
   const tone = !item.success ? "critical" : item.retried ? "warn" : "";
   const result = requestResultText(item);
   return (
     <div
       role="button"
       tabIndex={0}
-      aria-label={`${result}，${item.model_id || "未知模型"}，${formatDateTime(item.created_at)}`}
+      aria-label={[result, item.model_id || "未知模型", acceleration && `${codex ? "实发" : "上游返回"} ${acceleration}`, formatDateTime(item.created_at)].filter(Boolean).join("，")}
       onClick={() => onOpen(item)}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -280,7 +301,17 @@ function RequestRow({
         {formatClockSeconds(item.created_at)}
       </span>
       <div className="min-w-0 self-center py-1.5">
-        <div className="truncate font-mono text-[12px] font-medium text-ink" title={requestRouteTitle(item)}>{item.model_id || "—"}</div>
+        <div className="flex items-center gap-1.5">
+          <span className="truncate font-mono text-[12px] font-medium text-ink" title={requestRouteTitle(item)}>{item.model_id || "—"}</span>
+          {acceleration && (
+            <span className="inline-flex shrink-0" title={codex ? `Worker 实发：${tier}，上游返回：${codex.response_service_tier || "未上报"}。不代表上游已确认加速。` : `上游返回：${tier}，未记录实际发送档位。`}>
+              <Badge tone="accent" className={cn("h-4 gap-0.5 px-1 text-[10px]", acceleration === "Fast" && "bg-transparent")}>
+                <Zap aria-hidden className="size-2.5" fill={acceleration === "Ultrafast" ? "currentColor" : "none"} />
+                {acceleration}
+              </Badge>
+            </span>
+          )}
+        </div>
         <div className="mt-0.5 truncate font-mono text-[11px] text-ink-3" title={requestRouteTitle(item)}>{requestRouteText(item) || "—"}</div>
       </div>
       <div className="min-w-0 self-center py-1.5" title={shapeTitle(item)}>
@@ -342,6 +373,8 @@ function RequestDetailSheet({
 }) {
   if (!item) return null;
   const speed = decodeSpeed(item);
+  const tier = item.billing_details?.service_tier;
+  const codex = item.billing_details?.codex_tier;
   const price = lookupPrice(pricingIndex, item.upstream_model_id);
   return (
     <Sheet
@@ -409,6 +442,15 @@ function RequestDetailSheet({
           <DetailField label="思考强度" value={item.reasoning_effort ? String(item.reasoning_effort) : "未设置"} />
         </DetailSection>
 
+        {codex && (
+          <DetailSection title="推理档位 · 托管 Codex">
+            <DetailField label="客户端请求档位" value={codex.service_tier || "未记录"} mono />
+            <DetailField label="账号速度策略" value={speedPolicyLabels[codex.service_tier_policy]} />
+            <DetailField label="实际发送档位" value={codex.effective_service_tier || "未指定"} mono />
+            <DetailField label="上游返回档位" value={codex.response_service_tier || "未上报"} mono />
+          </DetailSection>
+        )}
+
         <DetailSection title="Token 与成本">
           <DetailField label="输入" value={formatCount(item.prompt_tokens)} />
           <DetailField label="输出" value={formatCount(item.completion_tokens)} />
@@ -417,7 +459,7 @@ function RequestDetailSheet({
           <DetailField label="生成速度" value={speed ? `${speed.tps.toFixed(1)} tok/s（生成阶段 ${formatDuration(speed.spanMS)}）` : "—"} />
           <DetailField label="估算成本" value={requestCostText(pricingIndex, item)} />
           {price && <DetailField label="单价" value={rateDescription(price, item.prompt_tokens)} />}
-          {item.billing_details?.service_tier && <DetailField label="服务档位" value={item.billing_details.service_tier} />}
+          {!codex && tier && <DetailField label="上游返回档位" value={tier === "priority" ? "Fast（priority）" : accelerationLabel(tier) ?? tier} />}
           {price && <DetailField label="价格来源" value={[priceSource(price), price.sourceUrl].filter(Boolean).join(" · ")} />}
           {isPartial(item.billing) && <DetailField label="计价范围" value="用量或单价不全，仅计已知部分" />}
         </DetailSection>
