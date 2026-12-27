@@ -604,6 +604,7 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		apiFormat, reasoningEffort                          sql.NullString
 		accessKeyID                                         sql.NullString
 		billing                                             sql.NullString
+		gen                                                 generationRow
 	)
 	if err := row.Scan(
 		&id, &createdAt, &callerType, &modelID, &requestedModelID,
@@ -615,6 +616,7 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		&workspace, &clientAddr, &userAgent,
 		&stream, &apiFormat, &reasoningEffort,
 		&accessKeyID, &billing,
+		&gen.first, &gen.last, &gen.events, &gen.reasoning, &gen.firstTokens, &gen.tools, &gen.other,
 	); err != nil {
 		return nil, err
 	}
@@ -662,6 +664,9 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		canonical.ObjectPair{Key: "access_key_id", Value: nullableString(accessKeyID)},
 	)
 	markEmptyOutput(item, success.Int64, emptyOutput)
+	if gen.events.Valid {
+		item.SetKey("generation", gen.value(completionTokens.Int64))
+	}
 	if billing.Valid {
 		details, err := canonical.ParseString(billing.String)
 		if err != nil {

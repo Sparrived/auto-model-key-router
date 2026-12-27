@@ -178,6 +178,7 @@ func (h *Handler) writeGeminiStream(w http.ResponseWriter, c *RequestContext, re
 			return contextOf(c.Request).Err()
 		}
 		if value != nil {
+			life.observeGemini(value)
 			if _, err := io.WriteString(w, "data: "+canonical.DumpsOrdered(value)+"\n\n"); err != nil {
 				return errDownstreamWrite
 			}

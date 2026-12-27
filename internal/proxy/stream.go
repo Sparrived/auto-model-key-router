@@ -86,11 +86,13 @@ func (h *Handler) bufferedResponse(
 	context *RequestContext,
 	key config.KeyConfig,
 	response *http.Response,
-	durationMS int64,
+	started time.Time,
 	nativeUpstream bool,
 	attemptIndex int,
 ) (*attemptResult, *attemptResult) {
 	content, readErr := readResponseBody(response)
+	// Client.Do 在响应头到达时就返回；平均吞吐还要包括等待完整响应体的时间。
+	durationMS := elapsedMS(started, context.now())
 	if downstreamCanceled(context) {
 		h.recordDownstreamCancellation(context, key, &response.StatusCode, content, durationMS)
 		return jsonResult(http.StatusBadGateway, jsonErrorResponse("下游请求已取消")), nil
@@ -397,8 +399,7 @@ func (h *Handler) pumpUpstream(
 	deliveredTerminal := false
 	forward := func(event []byte) error {
 		outcome.observe(event)
-		lifecycle.observeTier(outcome.payload)
-		lifecycle.SetUsage(mergeUsage(lifecycle.Usage(), protocol.ExtractUsage(outcome.payload)))
+		lifecycle.observePayload(outcome.payload, outcome)
 		if outcome.failure != nil {
 			// 原生错误事件只透传一次；转换流则由下面按入站协议发安全错误。
 			if rawStreamWriter {
@@ -472,8 +473,7 @@ func (h *Handler) pumpUpstream(
 	}
 	if err == nil && inspectJSON {
 		payload := parseJSONOrNil(jsonBody)
-		lifecycle.observeTier(payload)
-		lifecycle.SetUsage(mergeUsage(lifecycle.Usage(), protocol.ExtractUsage(payload)))
+		lifecycle.observePayload(payload, nil)
 		switch {
 		case jsonTooLarge:
 			err = errStreamConversion

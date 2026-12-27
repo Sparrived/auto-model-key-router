@@ -35,6 +35,7 @@ type streamOutcome struct {
 	neutralHealth  bool
 	choices        map[string]bool
 	payload        *canonical.Value
+	kind           string
 }
 
 func isChatPath(path string) bool {
@@ -69,6 +70,7 @@ func (s *streamOutcome) eofError() error {
 // observe 复用协议层的 choices/content 访问器；event 字段也参与失败判定，不能只看 data。
 func (s *streamOutcome) observe(event []byte) {
 	s.payload = nil
+	s.kind = ""
 	var name string
 	var data [][]byte
 	for _, line := range bytes.Split(event, []byte{'\n'}) {
@@ -93,6 +95,7 @@ func (s *streamOutcome) observe(event []byte) {
 	if kind == "" {
 		kind = name
 	}
+	s.kind = kind
 	response := payload.Lookup("response")
 	if kind == "response.incomplete" || name == "response.incomplete" || response.Lookup("status").PyStr() == "incomplete" {
 		reason := response.Lookup("incomplete_details").Lookup("reason").PyStr()

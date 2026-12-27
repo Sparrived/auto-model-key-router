@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
+	"github.com/Sparrived/auto-model-key-router/internal/generation"
 	"github.com/Sparrived/auto-model-key-router/internal/pricing"
 	// 纯 Go 的 SQLite 实现：不依赖 CGO，静态二进制在精简镜像里也能跑。
 	// 参照实现用 Python 标准库的 sqlite3（同样是嵌入的 C 库），这里换成
@@ -68,13 +69,14 @@ type Store struct {
 	stateMu sync.Mutex
 
 	// 写入热路径的预编译语句，仅在 writeMu 保护的单连接 writeDB 上使用。
-	stmtInsertMetric    *sql.Stmt
-	stmtInsertWorkspace *sql.Stmt
-	stmtInsertAccessKey *sql.Stmt
-	stmtInsertSource    *sql.Stmt
-	stmtInsertShape     *sql.Stmt
-	stmtInsertQuota     *sql.Stmt
-	stmtInsertMedia     *sql.Stmt
+	stmtInsertMetric     *sql.Stmt
+	stmtInsertWorkspace  *sql.Stmt
+	stmtInsertAccessKey  *sql.Stmt
+	stmtInsertSource     *sql.Stmt
+	stmtInsertShape      *sql.Stmt
+	stmtInsertGeneration *sql.Stmt
+	stmtInsertQuota      *sql.Stmt
+	stmtInsertMedia      *sql.Stmt
 
 	startedAt time.Time
 	active    int
@@ -95,6 +97,7 @@ type RecordParams struct {
 	KeyName          string
 	StatusCode       *int64
 	Usage            *canonical.Value
+	Generation       generation.Sample
 	WorkerTierReport string
 	Retried          bool
 	Failed           bool
@@ -247,6 +250,7 @@ func (s *Store) Close() error {
 		s.stmtInsertAccessKey,
 		s.stmtInsertSource,
 		s.stmtInsertShape,
+		s.stmtInsertGeneration,
 		s.stmtInsertQuota,
 		s.stmtInsertMedia,
 	} {
@@ -261,6 +265,7 @@ func (s *Store) Close() error {
 	s.stmtInsertAccessKey = nil
 	s.stmtInsertSource = nil
 	s.stmtInsertShape = nil
+	s.stmtInsertGeneration = nil
 	s.stmtInsertQuota = nil
 	s.stmtInsertMedia = nil
 	if s.writeDB != nil {
@@ -339,6 +344,9 @@ func (s *Store) initSchema() error {
 	if _, err := s.writeDB.Exec(createRequestShapeTableSQL); err != nil {
 		return err
 	}
+	if _, err := s.writeDB.Exec(createRequestGenerationSQL); err != nil {
+		return err
+	}
 	if _, err := s.writeDB.Exec(createEmptyOutputSQL); err != nil {
 		return err
 	}
@@ -375,6 +383,7 @@ func (s *Store) prepareWriteStatements() error {
 		{&s.stmtInsertAccessKey, insertAccessKeySQL},
 		{&s.stmtInsertSource, insertRequestSourceSQL},
 		{&s.stmtInsertShape, insertRequestShapeSQL},
+		{&s.stmtInsertGeneration, insertRequestGenerationSQL},
 		{&s.stmtInsertQuota, insertRequestQuotaSQL},
 		{&s.stmtInsertMedia, insertRequestMediaSQL},
 	}
@@ -590,6 +599,11 @@ func (s *Store) recordSync(
 			requestID, stream, params.APIFormat,
 			nullableText(params.ReasoningEffort)); err != nil {
 			return err
+		}
+		if !failure && !emptyOutput {
+			if err := s.recordGeneration(tx, requestID, params, usage.CompletionTokens); err != nil {
+				return err
+			}
 		}
 	}
 	if hasQuota {
@@ -993,8 +1007,10 @@ func (s *Store) requestHistorySync(params RequestHistoryParams, now time.Time) (
 		"                   EXISTS(SELECT 1 FROM request_empty_output WHERE request_id = request_metrics.id),\n" +
 		"                   w.workspace, s.client_addr, s.user_agent,\n" +
 		"                   sh.stream, sh.api_format, sh.reasoning_effort,\n" +
-		"                   ak.access_key_id, rb.billing_details\n" +
+		"                   ak.access_key_id, rb.billing_details, g.first_text_ms, g.last_text_ms, g.text_events,\n" +
+		"                   g.reasoning_tokens, g.estimated_first_tokens, g.has_tool_calls, g.other_output\n" +
 		"            FROM request_metrics\n" +
+		"            LEFT JOIN request_generation g ON g.request_id = request_metrics.id\n" +
 		"            LEFT JOIN request_billing rb ON rb.request_id = request_metrics.id\n" +
 		"            LEFT JOIN request_workspace w ON w.request_id = request_metrics.id\n" +
 		"            LEFT JOIN request_source s ON s.request_id = request_metrics.id\n" +

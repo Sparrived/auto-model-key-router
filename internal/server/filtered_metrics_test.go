@@ -71,6 +71,43 @@ func filteredMetricsAppWithConfig(t *testing.T, configText string) *App {
 	})
 }
 
+// 用真实 HTTP 验证合并帧、推理用量与转发隔离，不能从 usage 中信任上游自报的测速字段。
+func TestFilteredMetricsGeneration(t *testing.T) {
+	const stream = `data: {"choices":[{"delta":{"reasoning_content":"thinking"}}]}
+
+data: {"choices":[{"delta":{"content":"first"}}]}
+
+data: {"choices":[{"delta":{"content":"second"}}]}
+
+data: {"choices":[],"usage":{"completion_tokens":709,"completion_tokens_details":{"reasoning_tokens":689},"generation":{"text_events":999}}}
+
+data: [DONE]
+
+`
+	stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, stream)
+	}))
+	defer stub.Close()
+	app := filteredMetricsAppWithConfig(t, strings.Replace(filteredMetricsFixtureConfig, "https://a.example.test", stub.URL, 1))
+	r := httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(`{"model":"model-a","messages":[],"stream":true}`))
+	r.Header.Set("Authorization", fullAuthorization)
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	app.Handler().ServeHTTP(w, r)
+	if w.Code != 200 || w.Body.String() != stream {
+		t.Fatal("记录测速不应改变转发正文")
+	}
+	items := getOK(t, app, "/ui/filtered-metrics.json?hours=1&bucket_seconds=3600&limit=10").Lookup("requests").Lookup("items").Arr
+	if len(items) != 1 || items[0].Lookup("completion_tokens").PyStr() != "709" {
+		t.Fatal("不应为测速扣减计费输出")
+	}
+	g := items[0].Lookup("generation")
+	if g.Lookup("text_events").PyStr() != "2" || g.Lookup("reasoning_tokens").PyStr() != "689" || g.Lookup("non_reasoning_tokens").PyStr() != "20" || g.Lookup("first_text_ms").IsNull() || g.Lookup("last_text_ms").IsNull() {
+		t.Fatalf("未按实际正文计时或未拆分推理用量: %s", canonical.Dumps(g))
+	}
+}
+
 // 必须经过真实 HTTP 读到 EOF：普通响应头、客户端同名头和外部上游的尾部都不是托管执行证据。
 func TestFilteredMetricsWorkerTier(t *testing.T) {
 	const header = "X-Amkr-Codex-Report"
@@ -137,6 +174,9 @@ func TestFilteredMetricsWorkerTier(t *testing.T) {
 			items := getOK(t, app, "/ui/filtered-metrics.json?hours=1&bucket_seconds=3600&limit=10").Lookup("requests").Lookup("items").Arr
 			if len(items) != 1 || items[0].Lookup("success").Truthy() == tc.interrupted {
 				t.Fatalf("应按实际完成状态仅记录一次请求：%v", items)
+			}
+			if tc.interrupted && items[0].Obj.Has("generation") {
+				t.Fatal("中途断开的流不能作为完整生成样本")
 			}
 			details := items[0].Lookup("billing_details")
 			if details.Lookup("service_tier").StringValue() != "default" {

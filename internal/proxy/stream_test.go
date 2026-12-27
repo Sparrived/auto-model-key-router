@@ -7,6 +7,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/Sparrived/auto-model-key-router/internal/endpoint"
 )
 
 // breakingReader 先产出给定的字节，然后返回一个非 EOF 的错误。
@@ -143,6 +146,91 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 	chunk := r.chunks[r.index]
 	r.index++
 	return copy(p, chunk), nil
+}
+
+// 时钟随每次读取推进，复现首包只有元数据、正文跨块或合并、尾帧延迟的情况。
+func TestGenerationTimesOnlyText(t *testing.T) {
+	chat := `data: {"choices":[{"index":0,"delta":{"content":"abc"}}]}` + "\n\n"
+	done := "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		path, initial, first, last, end string
+		tools                           bool
+	}{
+		{"chat/completions", `data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"thinking"}}]}` + "\n\n",
+			chat + chat, chat, `data: {"choices":[],"usage":{"completion_tokens":60}}` + "\n\n" + done, false},
+		{"responses", `data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}` + "\n\n",
+			"event: response.output_text.delta\ndata: {\"delta\":\"abcdef\"}\n\n", `data: {"type":"response.output_text.delta","delta":"ghi"}` + "\n\n",
+			`data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"abcdefghi"}]}]}}` + "\n\n", false},
+		{"messages", `data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"thinking"}}` + "\n\n",
+			`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcdef"}}` + "\n\n", `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ghi"}}` + "\n\n",
+			`data: {"type":"content_block_start","content_block":{"type":"tool_use","name":"lookup"}}` + "\n\ndata: {\"type\":\"message_stop\"}\n\n", true},
+		{"gemini", `data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking"}}]}` + "\n\n",
+			chat + chat, chat, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" + done, false},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			now := time.Now()
+			cfg := simpleChatConfig()
+			cfg.Models[0].NativeFirst = true
+			env := newTestEnv(t, cfg, Options{Clock: func() time.Time { return now }})
+			path := "v1/" + tc.path
+			if tc.path == "gemini" {
+				path = "v1/chat/completions"
+			}
+			_ = env.pool.UpdateNativeEndpoint("https://upstream.test", true, path, "test")
+			chunks := &chunkedReader{chunks: []string{tc.initial, tc.first[:8], tc.first[8:], tc.last, tc.end}}
+			reader := responseReadFunc(func(p []byte) (int, error) {
+				now = now.Add(time.Second)
+				return chunks.Read(p)
+			})
+			env.route("/"+path, upstreamStep{Status: 200, Headers: map[string]string{"content-type": "text/event-stream"}, Reader: reader})
+			if tc.path == "gemini" {
+				r := httptest.NewRequest("POST", "/v1beta/models/vendor-model:streamGenerateContent?alt=sse", strings.NewReader(`{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`))
+				r.Header.Set("Content-Type", "application/json")
+				r.Header.Set("Authorization", "Bearer "+cfg.LocalAPIKey)
+				env.handler.Handle(httptest.NewRecorder(), r, endpoint.GeminiStream)
+			} else {
+				env.request("POST", tc.path, `{"model":"vendor-model","messages":[{"role":"user","content":"hi"}],"stream":true}`, nil)
+			}
+			rows := env.metrics.take()
+			if len(rows) != 1 || rows[0].Failed || rows[0].FirstTokenMS != 1000 || rows[0].DurationMS <= 4000 {
+				t.Fatalf("请求未完成或首包计时被覆盖: %+v", rows)
+			}
+			g := rows[0].Generation
+			if g.FirstMS != 3000 || g.LastMS != 4000 || g.FirstBytes != 6 || g.TextBytes != 9 || g.Events < 2 || g.Tools != tc.tools || g.Other {
+				t.Fatalf("正文观测不应含首包、思考、工具或尾帧: %+v", g)
+			}
+		})
+	}
+}
+
+func TestBufferedDurationIncludesBody(t *testing.T) {
+	now := time.Now()
+	env := newTestEnv(t, simpleChatConfig(), Options{Clock: func() time.Time { return now }})
+	body := strings.NewReader(`{"choices":[{"message":{"content":"ok"}}],"usage":{"completion_tokens":25}}`)
+	env.route("/v1/chat/completions", upstreamStep{Status: 200, Reader: responseReadFunc(func(p []byte) (int, error) {
+		if body.Len() > 0 {
+			now = now.Add(3053 * time.Millisecond)
+		}
+		return body.Read(p)
+	})})
+	env.request("POST", "chat/completions", `{"model":"vendor-model","messages":[]}`, nil)
+	if rows := env.metrics.take(); len(rows) != 1 || rows[0].DurationMS != 3053 || rows[0].Generation.Events != 0 {
+		t.Fatalf("非流式应计入响应体耗时，不虚构正文时间: %+v", rows)
+	}
+}
+
+func TestMultiChoiceDoesNotMeasureCombinedOutput(t *testing.T) {
+	env := newTestEnv(t, simpleChatConfig(), Options{})
+	env.route("/v1/chat/completions", sseStep(
+		`data: {"choices":[{"index":0,"delta":{"content":"a"}}]}`+"\n\n",
+		`data: {"choices":[{"index":1,"delta":{"content":"b"}}]}`+"\n\n",
+		`data: {"choices":[],"usage":{"completion_tokens":90,"completion_tokens_details":{"reasoning_tokens":0}}}`+"\n\ndata: [DONE]\n\n",
+	))
+	env.request("POST", "chat/completions", `{"model":"vendor-model","messages":[],"stream":true}`, nil)
+	rows := env.metrics.take()
+	if len(rows) != 1 || rows[0].Failed || !rows[0].Generation.Other || rows[0].Usage.Lookup("completion_tokens").PyStr() != "90" {
+		t.Fatalf("多候选按原用量入账，但不能当作单路正文测速: %+v", rows)
+	}
 }
 
 // TestRawStreamExtractsUsageFromSSE 锁定「原样转发流同样要抽取 usage」。

@@ -43,6 +43,7 @@ import (
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/config"
+	"github.com/Sparrived/auto-model-key-router/internal/generation"
 	"github.com/Sparrived/auto-model-key-router/internal/keypool"
 	"github.com/Sparrived/auto-model-key-router/internal/mediaadapter"
 	"github.com/Sparrived/auto-model-key-router/internal/mediatask"
@@ -201,6 +202,8 @@ type MetricsSink interface {
 // Workspace 是**有意增补**：参照实现没有工作空间概念。它不进入 request_metrics
 // 的列，而是单独落到 request_workspace 旁挂表（见 internal/metrics/schema.go）。
 type MetricRecord struct {
+	Generation generation.Sample `json:"-"` // 计时只取本次上游读取，不接受响应里的同名字段。
+
 	QuotaEndpoint, QuotaCredential string `json:"-"`
 	WorkerTierReport               string `json:"-"` // 与可由上游返回的 Usage 分开，不能让响应正文冒充宿主观测。
 

@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
+	"github.com/Sparrived/auto-model-key-router/internal/generation"
+	"github.com/Sparrived/auto-model-key-router/internal/protocol"
 	"github.com/Sparrived/auto-model-key-router/internal/runtime"
 )
 
@@ -47,6 +49,8 @@ type streamLifecycle struct {
 	chunkCount       int
 	byteCount        int
 	firstTokenMS     int64
+	chunkMS          int64
+	generation       generation.Sample
 	usage            *canonical.Value
 	serviceTier      string
 	workerTierReport string
@@ -54,17 +58,15 @@ type streamLifecycle struct {
 	emptyOutput      bool // 转发协程在最终收尾前设置，写失败时不标成功静默。
 }
 
-// ObserveChunk 记录一块已转发给下游的数据。
-//
-// first_token_ms 只在第一块时取一次，因此它记录的是**上游首字节**时间
-// （streaming.py:69）。
+// ObserveChunk 在读取时标记整块到达时间。首块可能在 0ms 内到达，不能用零值判断是否已记录。
 func (l *streamLifecycle) ObserveChunk(size int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	l.chunkCount++
 	l.byteCount += size
-	if l.firstTokenMS == 0 {
-		l.firstTokenMS = l.elapsedMSLocked()
+	l.chunkMS = l.elapsedMSLocked()
+	if l.chunkCount == 1 {
+		l.firstTokenMS = l.chunkMS
 	}
 }
 
@@ -75,16 +77,30 @@ func (l *streamLifecycle) SetUsage(usage *canonical.Value) {
 	l.usage = usage
 }
 
-func (l *streamLifecycle) observeTier(payload *canonical.Value) {
+// 复用已解析的上游载荷。协议转换可能补写内容，必须在转换前取样；JSON 回退没有增量时间。
+func (l *streamLifecycle) observePayload(payload *canonical.Value, event *streamOutcome) {
+	if !payload.IsObject() {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if event != nil {
+		l.generation.Observe(l.chunkMS, event.kind, payload)
+	}
+	l.usage = mergeUsage(l.usage, protocol.ExtractUsage(payload))
 	tier := payload.Lookup("service_tier")
 	if !tier.IsString() {
 		tier = payload.Lookup("response").Lookup("service_tier")
 	}
 	if tier.IsString() {
-		l.mu.Lock()
 		l.serviceTier = tier.Str
-		l.mu.Unlock()
 	}
+}
+
+func (l *streamLifecycle) observeGemini(frame *canonical.Value) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.generation.ObserveGemini(l.chunkMS, frame)
 }
 
 // Usage 返回已累积的 usage。
@@ -166,6 +182,7 @@ func (l *streamLifecycle) Finish(failed bool, responseBody io.Closer, neutralHea
 			usage.SetKey("billing_details", canonical.NewObjectOf(canonical.ObjectPair{Key: "service_tier", Value: canonical.NewString(l.serviceTier)}))
 		}
 		firstTokenMS := l.firstTokenMS
+		sample := l.generation
 		l.mu.Unlock()
 
 		statusCode := l.statusCode
@@ -174,6 +191,7 @@ func (l *streamLifecycle) Finish(failed bool, responseBody io.Closer, neutralHea
 			KeyName:          l.keyName,
 			StatusCode:       &statusCode,
 			Usage:            usage,
+			Generation:       sample,
 			WorkerTierReport: l.workerTierReport,
 			// 参照实现的 StreamLifecycle.finish 不传 retried（streaming.py:94），
 			// 而 record 的默认值是 False——这里显式写出来以免被误改。

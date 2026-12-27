@@ -608,7 +608,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 			context, key, response, upstreamURL, started, useNative)}
 	}
 	result, retryError := h.bufferedResponse(
-		context, key, response, durationMS, useNative, attemptIndex)
+		context, key, response, started, useNative, attemptIndex)
 	if retryError != nil {
 		// 2xx 空响应：重试有意义——上游账号的轮换发生在上游网关（CPA）内部，同一
 		// 把 key 的下一轮请求经常直接命中另一个账号（实测同一分钟内的空响应请求与
