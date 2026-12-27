@@ -2,14 +2,17 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"io/fs"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"testing/fstest"
 
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/metrics"
+	"github.com/Sparrived/auto-model-key-router/internal/upstream"
 )
 
 // 本文件固化 /ui/filtered-metrics.json（按供应商 / 访问密钥筛选的整页读数）与
@@ -51,16 +54,104 @@ const filteredMetricsFixtureConfig = `{
 // newFilteredMetricsApp 装配一个 /ui 真的挂载、且带访问密钥与工作空间凭据的 App。
 func newFilteredMetricsApp(t *testing.T) *App {
 	t.Helper()
+	return filteredMetricsAppWithConfig(t, filteredMetricsFixtureConfig)
+}
+
+func filteredMetricsAppWithConfig(t *testing.T, configText string) *App {
+	t.Helper()
 	return newTestAppWith(t, t.TempDir(), appFixture{
 		opsEnabled:   true,
 		webUIEnabled: true,
-		configText:   filteredMetricsFixtureConfig,
+		configText:   configText,
 		mutate: func(options *Options) {
 			options.WebUIAssets = fs.FS(fstest.MapFS{
 				"index.html": &fstest.MapFile{Data: []byte("<html>amkr</html>")},
 			})
 		},
 	})
+}
+
+// 必须经过真实 HTTP 读到 EOF：普通响应头、客户端同名头和外部上游的尾部都不是托管执行证据。
+func TestFilteredMetricsWorkerTier(t *testing.T) {
+	const header = "X-Amkr-Codex-Report"
+	const report = "fast;auto;priority;default"
+	const answer = `{"service_tier":"default","choices":[{"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":1}}`
+	for _, tc := range []struct {
+		name                     string
+		managed, stream          bool
+		trailer                  string
+		interrupted, fixedLength bool
+	}{
+		{name: "托管非流式", managed: true, trailer: report},
+		{name: "托管流式无用量", managed: true, stream: true, trailer: report},
+		{name: "旧版没有尾部", managed: true, stream: true},
+		{name: "外部伪造尾部", trailer: report},
+		{name: "托管流式在尾部前断开", managed: true, stream: true, trailer: report, interrupted: true},
+		{name: "固定长度响应仅有内部尾部声明", managed: true, fixedLength: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			stub := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if v := r.Header.Get(header); (tc.managed && v != "1") || (!tc.managed && v != "") {
+					t.Errorf("不应沿用客户端请求头：%q", v)
+				}
+				if tc.trailer != "" || tc.fixedLength {
+					w.Header().Add("Trailer", header)
+				} else {
+					w.Header().Set(header, report)
+				}
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					fmt.Fprint(w, `data: {"service_tier":"default","choices":[{"delta":{"content":"ok"}}]}`+"\n\n")
+					w.(http.Flusher).Flush()
+					if tc.interrupted {
+						// 已声明 Trailer 但尚未写出，模拟上游在正文中途断开真实套接字。
+						panic(http.ErrAbortHandler)
+					}
+					fmt.Fprint(w, "data: [DONE]\n\n")
+				} else {
+					w.Header().Set("Content-Type", "application/json")
+					if tc.fixedLength {
+						w.Header().Set("Content-Length", fmt.Sprint(len(answer)))
+					}
+					fmt.Fprint(w, answer)
+				}
+				if tc.trailer != "" {
+					w.Header().Set(header, tc.trailer)
+				}
+			}))
+			defer stub.Close()
+			app := filteredMetricsAppWithConfig(t, strings.Replace(filteredMetricsFixtureConfig, "https://a.example.test", stub.URL, 1))
+			app.Manager().Current().HTTPClient.(*upstream.Client).WrapTransport(func(tr http.RoundTripper) http.RoundTripper {
+				return app.managedTransport(tr, func(string) bool { return tc.managed })
+			})
+			body := fmt.Sprintf(`{"model":"model-a","messages":[{"role":"user","content":"hi"}],"stream":%t}`, tc.stream)
+			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+			req.Header.Set("Authorization", fullAuthorization)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(header, "forged")
+			res := httptest.NewRecorder()
+			app.Handler().ServeHTTP(res, req)
+			if res.Code != 200 || res.Header().Get(header) != "" || res.Header().Get("Trailer") != "" || strings.Contains(res.Body.String(), report) {
+				t.Fatalf("代理失败或内部档位报告外泄：%d %s", res.Code, res.Body)
+			}
+			items := getOK(t, app, "/ui/filtered-metrics.json?hours=1&bucket_seconds=3600&limit=10").Lookup("requests").Lookup("items").Arr
+			if len(items) != 1 || items[0].Lookup("success").Truthy() == tc.interrupted {
+				t.Fatalf("应按实际完成状态仅记录一次请求：%v", items)
+			}
+			details := items[0].Lookup("billing_details")
+			if details.Lookup("service_tier").StringValue() != "default" {
+				t.Fatalf("不应覆盖上游响应档位：%s", canonical.Dumps(details))
+			}
+			tier := details.Lookup("codex_tier")
+			if !tc.managed || tc.trailer == "" || tc.interrupted {
+				if tier != nil {
+					t.Fatal("缺少完整可信尾部时不能生成托管记录")
+				}
+			} else if tier.Lookup("service_tier_policy").StringValue() != "fast" || tier.Lookup("service_tier").StringValue() != "auto" || tier.Lookup("effective_service_tier").StringValue() != "priority" || tier.Lookup("response_service_tier").StringValue() != "default" {
+				t.Fatalf("请求明细丢失托管档位：%s", canonical.Dumps(details))
+			}
+		})
+	}
 }
 
 // seedFilteredMetrics 写入一组覆盖「两家供应商 × 两把访问密钥」的样本。

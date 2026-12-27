@@ -202,6 +202,7 @@ type MetricsSink interface {
 // 的列，而是单独落到 request_workspace 旁挂表（见 internal/metrics/schema.go）。
 type MetricRecord struct {
 	QuotaEndpoint, QuotaCredential string `json:"-"`
+	WorkerTierReport               string `json:"-"` // 与可由上游返回的 Usage 分开，不能让响应正文冒充宿主观测。
 
 	ModelID          string
 	KeyName          string

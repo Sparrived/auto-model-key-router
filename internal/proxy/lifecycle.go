@@ -43,14 +43,15 @@ type streamLifecycle struct {
 	retryAfter *float64
 	onFinish   func(record MetricRecord, failed bool)
 
-	mu           sync.Mutex
-	chunkCount   int
-	byteCount    int
-	firstTokenMS int64
-	usage        *canonical.Value
-	serviceTier  string
-	finishOnce   sync.Once
-	emptyOutput  bool // 转发协程在最终收尾前设置，写失败时不标成功静默。
+	mu               sync.Mutex
+	chunkCount       int
+	byteCount        int
+	firstTokenMS     int64
+	usage            *canonical.Value
+	serviceTier      string
+	workerTierReport string
+	finishOnce       sync.Once
+	emptyOutput      bool // 转发协程在最终收尾前设置，写失败时不标成功静默。
 }
 
 // ObserveChunk 记录一块已转发给下游的数据。
@@ -155,8 +156,13 @@ func (l *streamLifecycle) Finish(failed bool, responseBody io.Closer, neutralHea
 	l.finishOnce.Do(func() {
 		l.mu.Lock()
 		usage := l.usage
-		if l.serviceTier != "" && usage.IsObject() {
-			usage = usage.Clone()
+		// 有些流只在首帧报告档位，结束时不发 usage。只补指标副本，不改写下游响应。
+		if l.serviceTier != "" {
+			if usage.IsObject() {
+				usage = usage.Clone()
+			} else {
+				usage = canonical.NewObject()
+			}
 			usage.SetKey("billing_details", canonical.NewObjectOf(canonical.ObjectPair{Key: "service_tier", Value: canonical.NewString(l.serviceTier)}))
 		}
 		firstTokenMS := l.firstTokenMS
@@ -164,10 +170,11 @@ func (l *streamLifecycle) Finish(failed bool, responseBody io.Closer, neutralHea
 
 		statusCode := l.statusCode
 		record := MetricRecord{
-			ModelID:    l.modelID,
-			KeyName:    l.keyName,
-			StatusCode: &statusCode,
-			Usage:      usage,
+			ModelID:          l.modelID,
+			KeyName:          l.keyName,
+			StatusCode:       &statusCode,
+			Usage:            usage,
+			WorkerTierReport: l.workerTierReport,
 			// 参照实现的 StreamLifecycle.finish 不传 retried（streaming.py:94），
 			// 而 record 的默认值是 False——这里显式写出来以免被误改。
 			Retried:          false,

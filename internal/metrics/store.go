@@ -95,6 +95,7 @@ type RecordParams struct {
 	KeyName          string
 	StatusCode       *int64
 	Usage            *canonical.Value
+	WorkerTierReport string
 	Retried          bool
 	Failed           bool
 	EmptyOutput      bool
@@ -490,7 +491,7 @@ func (s *Store) recordSync(
 		billing.Images = nil
 		billing.VideoSeconds = nil
 	}
-	storedBilling := billing.stored()
+	storedBilling := billing.storedWithReport(params.WorkerTierReport)
 	hasSideTables := storedBilling != nil || emptyOutput || hasQuota || params.Workspace != "" || params.AccessKeyID != "" ||
 		params.ClientAddr != "" || params.APIFormat != "" || params.MediaAdapter != "" || params.UpstreamPath != ""
 

@@ -1,9 +1,36 @@
 package proxy
 
 import (
+	"context"
+	"net/http"
+
 	"github.com/Sparrived/auto-model-key-router/internal/canonical"
 	"github.com/Sparrived/auto-model-key-router/internal/endpoint"
 )
+
+const workerTierHeader = "X-Amkr-Codex-Report"
+
+type workerTierKey struct{}
+
+// WithWorkerTierReport 仅在经启动证明校验的托管连接上使用。信任标记留在本次请求的
+// Context，不依赖可伪造的 HTTP 头、供应商名或模型名。
+func WithWorkerTierReport(r *http.Request) *http.Request {
+	r = r.Clone(context.WithValue(r.Context(), workerTierKey{}, true))
+	r.Header.Set(workerTierHeader, "1")
+	return r
+}
+
+// 只在读到 EOF 后调用；流式超时或取消时读协程可能仍在填充 Trailer。
+func workerTierReport(response *http.Response) string {
+	if response.StatusCode/100 != 2 || response.Request == nil || response.Request.Context().Value(workerTierKey{}) != true {
+		return ""
+	}
+	values := response.Trailer.Values(workerTierHeader)
+	if len(values) != 1 || len(values[0]) > 64 {
+		return ""
+	}
+	return values[0]
+}
 
 // 只向指标副本追加响应中已确认的事实，绝不回写转换流或把请求期望值当成实际产出。
 func billingUsage(usage, payload *canonical.Value, path string) *canonical.Value {

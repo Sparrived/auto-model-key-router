@@ -53,14 +53,46 @@ func (b BillingDetails) Clean() BillingDetails {
 }
 
 func (b BillingDetails) stored() any {
-	if b == (BillingDetails{}) {
+	return b.storedWithReport("")
+}
+
+// 仅作为单次请求的显示信息；不并入 BillingDetails，避免影响响应计价、额度和旧记录。
+type codexTier struct {
+	Policy    string `json:"service_tier_policy"`
+	Requested string `json:"service_tier,omitempty"`
+	Effective string `json:"effective_service_tier,omitempty"`
+	Response  string `json:"response_service_tier,omitempty"`
+}
+
+func parseWorkerTierReport(report string) *codexTier {
+	if report == "" {
 		return nil
 	}
-	b = b.Clean()
-	if b == (BillingDetails{}) {
+	parts := strings.Split(report, ";")
+	if len(parts) != 4 {
 		return nil
 	}
-	data, _ := json.Marshal(b)
+	switch parts[0] {
+	case "follow", "standard", "fast", "ultrafast":
+	default:
+		return nil
+	}
+	tiers := BillingDetails{RequestedServiceTier: parts[1], EffectiveServiceTier: parts[2], ServiceTier: parts[3]}.Clean()
+	return &codexTier{parts[0], tiers.RequestedServiceTier, tiers.EffectiveServiceTier, tiers.ServiceTier}
+}
+
+func (b BillingDetails) storedWithReport(report string) any {
+	tier := parseWorkerTierReport(report)
+	if b != (BillingDetails{}) {
+		b = b.Clean()
+	}
+	if b == (BillingDetails{}) && tier == nil {
+		return nil
+	}
+	data, _ := json.Marshal(struct {
+		BillingDetails
+		CodexTier *codexTier `json:"codex_tier,omitempty"`
+	}{b, tier})
 	return string(data)
 }
 

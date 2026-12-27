@@ -167,15 +167,16 @@ func JoinURL(baseURL, path string) string {
 // 逗号合并），Go 侧由调用方在传入前完成合并；本函数按 Go 的 map 语义处理。
 func UpstreamHeaders(clientHeaders map[string][]string, apiKey string) map[string]string {
 	blocked := map[string]bool{
-		"authorization":     true,
-		"host":              true,
-		"content-length":    true,
-		"destination-addr":  true,
-		"accept-encoding":   true,
-		"x-api-key":         true,
-		"anthropic-version": true,
-		"anthropic-beta":    true,
-		"x-amkr-workspace":  true,
+		"authorization":       true,
+		"host":                true,
+		"content-length":      true,
+		"destination-addr":    true,
+		"accept-encoding":     true,
+		"x-api-key":           true,
+		"anthropic-version":   true,
+		"anthropic-beta":      true,
+		"x-amkr-workspace":    true,
+		"x-amkr-codex-report": true,
 	}
 	headers := make(map[string]string, len(clientHeaders)+2)
 	for key, values := range clientHeaders {
@@ -198,12 +199,15 @@ func UpstreamHeaders(clientHeaders map[string][]string, apiKey string) map[strin
 // 移植 proxy_support.py:329。剔除 content-encoding/content-length/transfer-encoding/
 // connection：这四个描述的是**上游这一跳**的传输方式，透传给下游会撒谎——尤其是
 // content-length，Go 的 ResponseWriter 会据此截断或报错。
+// 网关不转发上游尾部，也不能透传固定长度响应中可能残留的 Trailer 声明。
 func ResponseHeaders(upstreamHeaders map[string][]string) map[string]string {
 	blocked := map[string]bool{
-		"content-encoding":  true,
-		"content-length":    true,
-		"transfer-encoding": true,
-		"connection":        true,
+		"content-encoding":    true,
+		"content-length":      true,
+		"transfer-encoding":   true,
+		"trailer":             true,
+		"connection":          true,
+		"x-amkr-codex-report": true,
 	}
 	headers := make(map[string]string, len(upstreamHeaders))
 	for key, values := range upstreamHeaders {

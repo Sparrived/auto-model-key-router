@@ -39,7 +39,8 @@ func TestBillingAcrossViews(t *testing.T) {
 	installClock(t, now)
 	var batch []CPAExecution
 	for i, n := range []int64{100000, 200000, 300000} {
-		if err := store.Record(RecordParams{ModelID: "local", UpstreamModelID: &model, ProviderID: &provider, StatusCode: &status, AccessKeyID: "one", Usage: keyUsagePrompt(n)}); err != nil {
+		// 显示用的实发高速档位不应改写明细、汇总或访问密钥计价。
+		if err := store.Record(RecordParams{ModelID: "local", UpstreamModelID: &model, ProviderID: &provider, StatusCode: &status, AccessKeyID: "one", Usage: keyUsagePrompt(n), WorkerTierReport: "fast;auto;priority;default"}); err != nil {
 			t.Fatal(err)
 		}
 		batch = append(batch, CPAExecution{Execution: string(rune('a' + i)), Account: "a", QuotaRequest: QuotaRequest{At: now.Unix(), Model: model, Prompt: n, Success: true}})
@@ -77,6 +78,9 @@ func TestBillingAcrossViews(t *testing.T) {
 	}
 	check(guest.Lookup("dimensions").Lookup("upstream_model_id").Lookup(model).Lookup("billing"), 7.2)
 	items := historyItems(t, store, RequestHistoryParams{})
+	if items[1].Lookup("billing_details").Lookup("codex_tier").Lookup("effective_service_tier").StringValue() != "priority" {
+		t.Fatal("实发档位未独立保留在请求明细")
+	}
 	check(items[1].Lookup("billing"), 4.8)
 	today, month, err := store.CPAUsagePeriods(t.Context(), "i", now.Unix()-60, now.Unix()-15, now.Unix())
 	if err != nil {

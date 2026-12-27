@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/autoupdate"
+	"github.com/Sparrived/auto-model-key-router/internal/proxy"
 	"github.com/Sparrived/auto-model-key-router/internal/runtime"
 )
 
@@ -43,6 +44,9 @@ func (a *App) managedTransport(t http.RoundTripper, managed func(string) bool) h
 		release, ok := a.workerGate.Enter()
 		if !ok {
 			return nil, autoupdate.ErrBusy
+		}
+		if r.Method == http.MethodPost {
+			r = proxy.WithWorkerTierReport(r)
 		}
 		resp, e := t.RoundTrip(r)
 		if e != nil || resp.Body == nil {

@@ -398,7 +398,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 				response.StatusCode, content, context.Path == "messages")}
 		}
 		canFallback := context.upstreamCalls.hasRemaining()
-		h.recordUpstreamResponse(context, key, response.StatusCode, response.Header,
+		h.recordUpstreamResponse(context, key, response,
 			content, durationMS, canFallback, false)
 		if context.Path == "messages" || context.Path == "responses" {
 			_ = context.pool().UpdateNativeEndpoint(key.BaseURL, false, nativeRoutePath, "unsupported")
@@ -477,7 +477,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 			return attemptOutcome{response: errorResponseFromContent(
 				response.StatusCode, content, context.Path == "messages")}
 		}
-		h.recordUpstreamResponse(context, key, response.StatusCode, response.Header,
+		h.recordUpstreamResponse(context, key, response,
 			content, durationMS, true, false)
 		return attemptOutcome{
 			retryErr: errorResponseFromContent(response.StatusCode, content,
@@ -494,7 +494,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 			return attemptOutcome{response: errorResponseFromContent(
 				response.StatusCode, content, context.Path == "messages")}
 		}
-		h.recordUpstreamResponse(context, key, response.StatusCode, response.Header,
+		h.recordUpstreamResponse(context, key, response,
 			content, durationMS, false, false)
 		return attemptOutcome{response: errorResponseFromContent(
 			response.StatusCode, content, context.Path == "messages")}
@@ -519,12 +519,12 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 			if !context.upstreamCalls.hasRemaining() {
 				context.upstreamCalls.take()
 				_ = response.Body.Close()
-				h.recordUpstreamResponse(context, key, response.StatusCode, response.Header,
+				h.recordUpstreamResponse(context, key, response,
 					content, durationMS, false, false)
 				return attemptOutcome{response: errorResponseFromContent(
 					response.StatusCode, content, context.Path == "messages")}
 			}
-			h.recordUpstreamResponse(context, key, response.StatusCode, response.Header,
+			h.recordUpstreamResponse(context, key, response,
 				content, durationMS, true, false)
 			_ = response.Body.Close()
 			// FlatPayload（multipart）没有 tools 可过滤，仍按字节透传（model 那一个
@@ -579,8 +579,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 					return attemptOutcome{response: errorResponseFromContent(
 						response.StatusCode, content, context.Path == "messages")}
 				}
-				h.recordUpstreamResponse(context, key, retryResponse.StatusCode,
-					retryResponse.Header, retryContent, retryDuration, false, false)
+				h.recordUpstreamResponse(context, key, retryResponse, retryContent, retryDuration, false, false)
 				if firstSend != nil {
 					firstSend.lastSend = originalTrace
 				}
@@ -589,7 +588,7 @@ func (h *Handler) executeAttempt(context *RequestContext, key config.KeyConfig, 
 			}
 		} else {
 			_ = response.Body.Close()
-			h.recordUpstreamResponse(context, key, response.StatusCode, response.Header,
+			h.recordUpstreamResponse(context, key, response,
 				content, durationMS, false, false)
 			return attemptOutcome{response: errorResponseFromContent(
 				response.StatusCode, content, context.Path == "messages")}
@@ -1027,16 +1026,15 @@ func errorResponseFromContent(statusCode int, content []byte, anthropic bool) *a
 func (h *Handler) recordUpstreamResponse(
 	context *RequestContext,
 	key config.KeyConfig,
-	statusCode int,
-	headers http.Header,
+	response *http.Response,
 	content []byte,
 	durationMS int64,
 	retried bool,
 	failed bool,
 ) {
-	status := statusCode
+	statusCode := response.StatusCode
 	if downstreamCanceled(context) {
-		h.recordDownstreamCancellation(context, key, &status, content, durationMS)
+		h.recordDownstreamCancellation(context, key, &statusCode, content, durationMS)
 		return
 	}
 	payload := parseJSONOrNil(content)
@@ -1045,19 +1043,20 @@ func (h *Handler) recordUpstreamResponse(
 		path = "chat/completions"
 	}
 	h.recordMetric(context, key, MetricRecord{
-		StatusCode:   &status,
-		Usage:        billingUsage(h.extract(payload), payload, path),
-		EmptyOutput:  !failed && statusCode >= 200 && statusCode < 300 && isChatPath(path) && normalEmptyJSON(path, payload),
-		Retried:      retried,
-		Failed:       failed,
-		DurationMS:   durationMS,
-		FirstTokenMS: durationMS,
+		StatusCode:       &statusCode,
+		WorkerTierReport: workerTierReport(response),
+		Usage:            billingUsage(h.extract(payload), payload, path),
+		EmptyOutput:      !failed && statusCode >= 200 && statusCode < 300 && isChatPath(path) && normalEmptyJSON(path, payload),
+		Retried:          retried,
+		Failed:           failed,
+		DurationMS:       durationMS,
+		FirstTokenMS:     durationMS,
 	})
 	if statusCode != http.StatusOK {
 		h.logUpstreamNotOK(context, key, statusCode,
 			upstreamReasonText(content), durationMS, retried)
 	}
-	h.recordKeyHealthFromResponse(context, key, statusCode, headers, content)
+	h.recordKeyHealthFromResponse(context, key, statusCode, response.Header, content)
 }
 
 // recordKeyHealthFromResponse 是 recordUpstreamResponse 的 key 健康回写部分（单独抽出

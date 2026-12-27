@@ -125,7 +125,7 @@ func (h *Handler) bufferedResponse(
 		return jsonResult(http.StatusBadGateway,
 			jsonErrorResponse(emptyCompletionMessage)), nil
 	}
-	h.recordUpstreamResponse(context, key, response.StatusCode, response.Header,
+	h.recordUpstreamResponse(context, key, response,
 		content, durationMS, false, false)
 	headers := proxysupport.ResponseHeaders(map[string][]string(response.Header))
 
@@ -456,6 +456,9 @@ func (h *Handler) pumpUpstream(
 				}
 				return nil
 			})
+	}
+	if err == nil {
+		lifecycle.workerTierReport = workerTierReport(response)
 	}
 	if err == nil && outcome != nil {
 		if pending := outcome.splitter.pending(); len(pending) > 0 {
