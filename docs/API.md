@@ -703,6 +703,13 @@ Anthropic 的 `thinking`（`{type, budget_tokens}`）**不参与** `reasoning_ef
 请求**打到上游用的那把 Provider Key** 的名字，两者互不嵌套（一把访问密钥的流量会打到多把
 上游 Key 上，反之亦然）。WebUI 的概览请求流用这两项显示「谁在用这个实例」。
 
+托管 Codex OAuth 请求可带 `billing_details.codex_tier`，记录最终执行时的 `service_tier_policy`（账号策略）、
+`service_tier`（Worker 收到的客户端档位）、`effective_service_tier`（转换后发出的档位）和
+`response_service_tier`（上游回显）。后三项未指定或未记录时省略。例如强制 Fast 可能得到
+`{"service_tier_policy":"fast","service_tier":"auto","effective_service_tier":"priority","response_service_tier":"default"}`。
+该对象只供展示，不改变 `billing_details.service_tier` 的响应口径及计价规则。旧记录、非托管请求或未收到有效
+执行报告时不带该对象，不根据当前账号设置回填。`/ui/filtered-metrics.json` 的请求明细沿用相同格式。
+
 当 `next_before_id` 为 `null` 时没有下一页。刷新第一页时不要携带 `before_id`。
 
 ### `GET /metrics/series`
