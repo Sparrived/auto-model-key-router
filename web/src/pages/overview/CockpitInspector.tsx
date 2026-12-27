@@ -86,6 +86,9 @@ export function CockpitInspector({
 
   const selectedRequest =
     selection?.kind === "request" ? streamItems.find((item) => item.id === selection.id) ?? null : null;
+  const generation = selectedRequest?.stream ? selectedRequest.generation : undefined;
+  const showOutput = generation?.has_tool_calls && generation.output_events != null && generation.output_events > generation.text_events;
+  const first = showOutput ? generation.first_output_ms : generation?.first_text_ms;
 
   const matchedEntryRoute =
     selection?.kind === "entry"
@@ -306,9 +309,9 @@ export function CockpitInspector({
           <div className="space-y-3 p-3.5">
             <div className="grid grid-cols-2 divide-x divide-rule rounded-control border border-rule bg-sunken">
               <div className="p-2">
-                <div className="text-[10px] text-ink-3">首字延迟</div>
+                <div className="text-[10px] text-ink-3">{showOutput ? "首输出延迟" : "首字延迟"}</div>
                 <div className="mt-0.5 font-mono text-[12px] font-semibold text-ink">
-                  {selectedRequest.generation?.first_text_ms != null ? formatDuration(selectedRequest.generation.first_text_ms) : "—"}
+                  {first != null ? formatDuration(first) : "—"}
                 </div>
               </div>
               <div className="p-2">

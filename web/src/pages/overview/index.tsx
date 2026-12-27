@@ -185,7 +185,7 @@ function shapeTitle(item: RequestItem): string {
 
 const textFormats = new Set(["chat/completions", "messages", "responses", "gemini/generateContent", "gemini/streamGenerateContent"]);
 
-// 首包可能只是协议事件，不能用它推算正文的起点。旧请求只保留有依据的全程平均值。
+// 旧版工具请求只有正文采样，不能把包含参数的用量除以正文跨度。旧版纯正文样本仍然有效。
 function requestSpeed(item: RequestItem) {
   const g = item.generation;
   const output = item.completion_tokens ?? 0;
@@ -193,30 +193,33 @@ function requestSpeed(item: RequestItem) {
   const textual = !item.api_format || textFormats.has(item.api_format);
   const valid = item.success && !item.empty_output && textual && Number.isSafeInteger(output) && output > 0 && Number.isFinite(duration) && duration > 0;
   const average = valid ? `${(output * 1000 / duration).toFixed(1)} tok/s` : null;
-  const first = item.stream ? g?.first_text_ms : null;
-  const last = g?.last_text_ms;
+  const hasArgs = !!g?.has_tool_calls && g.output_events != null && g.output_events > g.text_events;
+  const first = item.stream ? (hasArgs ? g.first_output_ms : g?.first_text_ms) : null;
+  const last = hasArgs ? g.last_output_ms : g?.last_text_ms;
+  const events = hasArgs ? g.output_events : g?.text_events;
   const span = first != null && last != null && first >= 0 && last >= first && last <= duration ? last - first : null;
-  const text = g?.non_reasoning_tokens;
+  const nonReasoning = g?.non_reasoning_tokens;
   const initial = g?.estimated_first_tokens;
+  const timing = { first, span, average, hasArgs, spanLabel: hasArgs ? "输出跨度" : "正文跨度" };
   let reason = "";
   if (!textual) reason = "非文本接口";
   else if (!item.success) reason = "请求未成功";
   else if (item.empty_output) reason = "空输出";
-  else if (g?.has_tool_calls) reason = "包含工具调用";
-  else if (g?.other_output) reason = "无法分离正文用量";
+  else if (g?.other_output) reason = "无法分离有效输出";
   else if (!average) reason = "缺少输出或耗时";
   else if (item.stream === false) reason = "非流式请求";
   else if (!g || !item.stream) reason = "未记录正文时间";
-  else if (!g.text_events || span == null) reason = "无有效正文增量";
-  else if (g.text_events < 2 || span < 500 || output < 16) reason = "样本过短";
-  else if (g.reasoning_tokens == null || text == null || text + g.reasoning_tokens !== output || initial == null || initial < 1) reason = "缺少可靠的推理用量拆分";
-  else if (text - initial < 16) reason = "样本过短";
+  else if (g.has_tool_calls && !hasArgs) reason = "未记录工具参数增量";
+  else if (!events || span == null) reason = "无有效输出增量";
+  else if (events < 2 || span < 500 || output < 16) reason = "样本过短";
+  else if (g.reasoning_tokens == null || g.reasoning_tokens < 0 || nonReasoning == null || nonReasoning + g.reasoning_tokens !== output || initial == null || initial < 1) reason = "缺少可靠的推理用量拆分";
+  else if (nonReasoning - initial < 16) reason = "样本过短";
   else {
-    const rate = `≈${((text - initial) * 1000 / span).toFixed(1)} tok/s`;
-    return { first, span, average, rate, summary: `生成 ${rate}`, reason };
+    const rate = `≈${((nonReasoning - initial) * 1000 / span).toFixed(1)} tok/s`;
+    return { ...timing, rate, summary: `生成 ${rate}`, reason };
   }
   const summary = reason === "样本过短" ? "— 样本过短" : average ? `平均 ${average}` : null;
-  return { first, span, average, rate: null, summary, reason };
+  return { ...timing, rate: null, summary, reason };
 }
 
 function requestResultText(item: RequestItem): string {
@@ -252,9 +255,9 @@ function tokenTitle(item: RequestItem, speed: ReturnType<typeof requestSpeed>): 
     `缓存合计 ${formatCount(item.cached_tokens)}`,
     `总计 ${formatCount(item.total_tokens)}`,
     speed.rate
-      ? `生成速度 ${speed.rate}（非推理输出扣除首批估算量 ÷ 正文跨度 ${durationText(speed.span)}）`
+      ? `生成速度 ${speed.rate}（非推理输出扣除首批估算量 ÷ ${speed.spanLabel} ${durationText(speed.span)}${speed.hasArgs ? "，含工具参数" : ""}）`
       : `不估算生成速度：${speed.reason}`,
-    ...(speed.average ? [`平均吞吐 ${speed.average}（总输出 ÷ 总耗时，含等待）`] : []),
+    ...(speed.average ? [`平均吞吐 ${speed.average}（总输出 ÷ 本次请求总耗时）`] : []),
   ].join("\n");
 }
 
@@ -361,7 +364,7 @@ function RequestRow({
       <div className="min-w-0 self-center py-1.5">
         <div title={result} className={cn("truncate text-[11px]", !item.success ? "text-critical-ink" : item.retried ? "text-warn-ink" : "text-ink-2")}>{result}</div>
         <div className="mt-0.5 font-mono text-[11px] text-ink-3">
-          {durationText(item.duration_ms)}{speed.first != null ? ` · 首字 ${durationText(speed.first)}` : item.stream && item.first_token_ms != null ? ` · 首包 ${durationText(item.first_token_ms)}` : ""}
+          {durationText(item.duration_ms)}{speed.first != null ? ` · ${speed.hasArgs ? "首输出" : "首字"} ${durationText(speed.first)}` : item.stream && item.first_token_ms != null ? ` · 首包 ${durationText(item.first_token_ms)}` : ""}
         </div>
       </div>
       <span className="self-center text-right font-mono text-[11px] tabular-nums text-ink-2" title={requestCostTitle(item, pricingIndex)}>
@@ -484,12 +487,13 @@ function RequestDetailSheet({
         <DetailSection title="响应性能">
           <DetailField label="总耗时" value={durationText(item.duration_ms)} />
           {item.stream && <DetailField label="首包延迟" value={durationText(item.first_token_ms)} />}
-          <DetailField label="首字延迟" value={durationText(speed.first)} />
+          {speed.hasArgs && <DetailField label="首输出延迟" value={durationText(speed.first)} />}
+          {(!speed.hasArgs || generation?.first_text_ms != null) && <DetailField label="首字延迟" value={durationText(item.stream ? generation?.first_text_ms : null)} />}
           {speed.span != null && generation && (
-            <DetailField label="正文跨度" value={`${durationText(speed.span)} · ${formatCount(generation.text_events)} 个正文增量`} />
+            <DetailField label={speed.spanLabel} value={`${durationText(speed.span)} · ${formatCount(generation.text_events)} 个正文增量${speed.hasArgs ? ` · ${formatCount((generation.output_events ?? 0) - generation.text_events)} 个工具参数增量` : ""}`} />
           )}
           <DetailField label="生成速度" value={speed.rate ? `${speed.rate}（已扣除推理及首批约 ${formatCount(generation?.estimated_first_tokens)} 个 Token）` : `—（${speed.reason}）`} />
-          <DetailField label="平均吞吐" value={speed.average ? `${speed.average}（总输出 ÷ 总耗时，含等待）` : "—"} />
+          <DetailField label="平均吞吐" value={speed.average ? `${speed.average}（总输出 ÷ 本次请求总耗时）` : "—"} />
         </DetailSection>
 
         <DetailSection title="Token 与成本">

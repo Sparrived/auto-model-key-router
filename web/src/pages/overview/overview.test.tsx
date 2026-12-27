@@ -248,7 +248,41 @@ describe("概览页", () => {
     }
   });
 
-  it("没有可靠的正文用量、工具调用、媒体或失败请求不显示生成速度", async () => {
+  it("纯工具和正文混合流按首末有效输出测速，首字仍只指正文", async () => {
+    const generation = {
+      first_text_ms: null, last_text_ms: null, text_events: 0,
+      first_output_ms: 500, last_output_ms: 2500, output_events: 20,
+      reasoning_tokens: 50, non_reasoning_tokens: 100, estimated_first_tokens: 10,
+      has_tool_calls: true, other_output: false,
+    };
+    const base = { ...STREAM_ITEMS[0], duration_ms: 5000, completion_tokens: 150, total_tokens: 250, generation };
+    installFetch({ streamItems: [
+      base,
+      { ...base, id: 2, generation: { ...generation, first_text_ms: 1000, last_text_ms: 1500, text_events: 4 } },
+      { ...base, id: 3, generation: { ...generation, last_output_ms: 999 } },
+      { ...base, id: 4, generation: { ...generation, estimated_first_tokens: 85 } },
+      { ...base, id: 5, generation: { ...generation, reasoning_tokens: null, non_reasoning_tokens: undefined, estimated_first_tokens: null } },
+    ] });
+    const user = userEvent.setup();
+    renderPage();
+    const rows = within(await screen.findByRole("list", { name: "实时请求流" })).getAllByRole("button");
+    for (const row of rows.slice(0, 2)) {
+      expect(row).toHaveTextContent("生成 ≈45.0 tok/s");
+      expect(row).toHaveTextContent("首输出 500ms");
+    }
+    expect(rows[0]).not.toHaveTextContent("首字");
+    expect(rows[2]).toHaveTextContent("样本过短");
+    expect(rows[3]).toHaveTextContent("样本过短");
+    expect(rows[4]).toHaveTextContent("平均 30.0 tok/s");
+    await user.click(rows[1]);
+    const detail = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    expect(detail.getByText("首字延迟").nextElementSibling).toHaveTextContent("1.00s");
+    expect(detail.getByText("首输出延迟").nextElementSibling).toHaveTextContent("500ms");
+    expect(detail.getByText("输出跨度").nextElementSibling).toHaveTextContent("2.00s · 4 个正文增量 · 16 个工具参数增量");
+    expect(detail.getByText("平均吞吐").nextElementSibling).toHaveTextContent("30.0 tok/s");
+  });
+
+  it("没有可靠的用量、缺少参数采样的旧工具记录、媒体或失败请求不显示生成速度", async () => {
     const generation = { first_text_ms: 100, last_text_ms: 1100, text_events: 32, reasoning_tokens: 0, non_reasoning_tokens: 100, estimated_first_tokens: 1, has_tool_calls: false, other_output: false };
     const base = { ...STREAM_ITEMS[0], duration_ms: 2000, completion_tokens: 100, total_tokens: 200, generation };
     installFetch({ streamItems: [

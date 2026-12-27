@@ -93,11 +93,15 @@ export interface SeriesResponse {
 export interface RequestItem extends MetricStats {
   duration_ms?: number | null;
   first_token_ms?: number | null;
-  /** 网关按正文增量记录的单次观测。缺少推理细分不等于推理为零。 */
+  /** 网关按上游增量记录的单次观测。缺少推理细分不等于推理为零。 */
   generation?: {
     first_text_ms: number | null;
     last_text_ms: number | null;
     text_events: number;
+    /** 正文和工具参数共用的输出窗口，旧记录没有这三项。 */
+    first_output_ms?: number;
+    last_output_ms?: number;
+    output_events?: number;
     reasoning_tokens: number | null;
     non_reasoning_tokens?: number;
     estimated_first_tokens: number | null;
