@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/api/handlers"
@@ -24,7 +25,10 @@ const (
 	tierPath   = "/amkr/service-tier-policies"
 )
 
-type tierHost struct{ manager *auth.Manager }
+type tierHost struct {
+	manager  *auth.Manager
+	requests sync.Map // SDK 请求追踪号 → 仅在本次 HTTP 请求存活期间有效的档位记录
+}
 
 // 在翻译之后改最终请求，否则 Claude 的 speed=fast 会把标准或极速覆盖成 priority。
 func configureTierRules(cfg *config.Config) {
@@ -59,6 +63,11 @@ func tierPolicy(a *auth.Auth) string {
 
 func (h *tierHost) InterceptRequestAfterAuth(_ context.Context, req pluginapi.RequestInterceptRequest) pluginapi.RequestInterceptResponse {
 	var out pluginapi.RequestInterceptResponse
+	// 每次选号都使旧观察失效，包括改走非 Codex 执行器的重试。
+	slot := h.tierSlot(req.TraceID)
+	if slot != nil {
+		slot.Store(nil)
+	}
 	// 重试或同一 WebSocket 的后续轮次可能沿用上一轮请求头，不沿用其账号决策。
 	if req.Headers.Get(tierHeader) != "" {
 		out.ClearHeaders = []string{tierHeader}
@@ -73,7 +82,11 @@ func (h *tierHost) InterceptRequestAfterAuth(_ context.Context, req pluginapi.Re
 	if !ok || !tierEligible(a) || index == "" || a.EnsureIndex() != index {
 		return out
 	}
-	if policy := tierPolicy(a); policy != "follow" {
+	policy := tierPolicy(a)
+	if slot != nil {
+		slot.Store(newTierAttempt(index, policy))
+	}
+	if policy != "follow" {
 		out.Headers = http.Header{tierHeader: {policy}}
 	}
 	return out

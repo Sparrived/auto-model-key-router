@@ -173,7 +173,7 @@ func run(ctx context.Context, cancel context.CancelFunc) error {
 	configureTierRules(cfg)
 	service, err := cliproxy.NewBuilder().WithConfig(cfg).WithConfigPath(path).
 		WithPluginInterceptorHost(tiers).
-		WithServerOptions(api.WithMiddleware(proof, managedRoutes), api.WithRouterConfigurator(tiers.register)).
+		WithServerOptions(api.WithMiddleware(proof, managedRoutes, tiers.observeRequest), api.WithRouterConfigurator(tiers.register)).
 		// 禁止 SDK 从磁盘热载未经宿主验证的配置，凭据文件变更在重启时重新读取。
 		WithWatcherFactory(func(string, string, func(*config.Config)) (*cliproxy.WatcherWrapper, error) {
 			return &cliproxy.WatcherWrapper{}, nil
@@ -181,6 +181,7 @@ func run(ctx context.Context, cancel context.CancelFunc) error {
 	if err != nil {
 		return err
 	}
+	service.RegisterUsagePlugin(tiers)
 	stream := startUsage(service, os.Stdout, p.Proof)
 	defer stream.close()
 	// v8.1.35 的 Run 在返回前 defer Shutdown；不与 SDK 并发执行第二次关闭。

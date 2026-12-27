@@ -118,6 +118,66 @@ func TestCodexWebsocketSpeed(t *testing.T) {
 	}
 }
 
+// 同一账号、模型和客户端请求头并不唯一，交错完成的两次请求必须各自拿到本次实发档位。
+func TestConcurrentCodexTierReports(t *testing.T) {
+	first := make(chan struct{}, 1)
+	release := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Tier string `json:"service_tier"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+			return
+		}
+		if body.Tier == "priority" {
+			first <- struct{}{}
+			select {
+			case <-release:
+			case <-r.Context().Done():
+				return
+			}
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.completed","response":{"id":"resp_test","status":"completed","output":[],"service_tier":"default","usage":{"input_tokens":1,"output_tokens":1}}}`+"\n\n")
+	}))
+	t.Cleanup(upstream.Close)
+	p, base, _ := startLoopback(t, upstream.URL, map[string]string{
+		"a.json": `{"type":"codex","email":"a@example.invalid","access_token":"a"}`,
+	}, nil)
+	client := &http.Client{Timeout: 5 * time.Second}
+	defer client.CloseIdleConnections()
+	call := func(tier string) string {
+		body := fmt.Sprintf(`{"model":"gpt-6.3-astra","input":"hi","service_tier":%q}`, tier)
+		req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost, base+"/v1/responses", strings.NewReader(body))
+		req.Header.Set("Authorization", "Bearer "+p.APIKey)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Request-ID", "same")
+		req.Header.Set(tierReportHeader, "1")
+		res, err := client.Do(req)
+		if err != nil {
+			return err.Error()
+		}
+		defer res.Body.Close()
+		if _, err := io.Copy(io.Discard, res.Body); err != nil {
+			return err.Error()
+		}
+		return res.Trailer.Get(tierReportHeader)
+	}
+	result := make(chan string, 1)
+	go func() { result <- call("fast") }()
+	select {
+	case <-first:
+	case got := <-result:
+		t.Fatalf("第一个请求未抵达模拟上游：%q", got)
+	}
+	second := call("ultrafast")
+	close(release)
+	if got := <-result; got != "follow;fast;priority;default" || second != "follow;ultrafast;ultrafast;default" {
+		t.Fatalf("并发请求档位不符：%q、%q", got, second)
+	}
+}
+
 func TestCodexAccountSpeed(t *testing.T) {
 	type outbound struct{ account, tier, marker string }
 	requests := make(chan outbound, 16)
@@ -127,6 +187,9 @@ func TestCodexAccountSpeed(t *testing.T) {
 			t.Error(err)
 		}
 		account := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		if r.Header.Get(tierReportHeader) != "" {
+			t.Error("宿主的档位报告请求头不应转发到上游")
+		}
 		tier, _ := body["service_tier"].(string)
 		requests <- outbound{account, tier, r.Header.Get(tierHeader)}
 		if account == "a" && body["instructions"] == "retry" {
@@ -156,6 +219,7 @@ func TestCodexAccountSpeed(t *testing.T) {
 	})
 	client := &http.Client{Timeout: 5 * time.Second}
 	defer client.CloseIdleConnections()
+	var report string
 	call := func(method, path, key, body string, status int) []byte {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), method, base+path, strings.NewReader(body))
@@ -165,6 +229,9 @@ func TestCodexAccountSpeed(t *testing.T) {
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer "+key)
 		req.Header.Set(tierHeader, "ultrafast")
+		if method == "POST" {
+			req.Header.Set(tierReportHeader, "1")
+		}
 		res, err := client.Do(req)
 		if err != nil {
 			t.Fatal(err)
@@ -174,6 +241,7 @@ func TestCodexAccountSpeed(t *testing.T) {
 		if err != nil || res.StatusCode != status {
 			t.Fatalf("%s %s: %d %s %v", method, path, res.StatusCode, data, err)
 		}
+		report = res.Trailer.Get(tierReportHeader)
 		return data
 	}
 	var page struct {
@@ -206,19 +274,23 @@ func TestCodexAccountSpeed(t *testing.T) {
 	}
 	patch("b.json", "fast", 404)
 	patch("a.json", "priority", 422)
-	for _, tc := range []struct{ policy, path, extra, want string }{
-		{"", "/v1/responses", `"service_tier":"priority"`, "priority"},
-		{"standard", "/v1/messages", `"speed":"fast","max_tokens":32,"messages":[{"role":"user","content":"hi"}]`, ""},
-		{"ultrafast", "/v1/messages", `"speed":"fast","max_tokens":32,"messages":[{"role":"user","content":"hi"}]`, "ultrafast"},
-		{"", "/v1/responses/compact", `"service_tier":"priority"`, "ultrafast"},
-		{"follow", "/v1/responses", `"service_tier":"fast"`, "priority"},
-		{"fast", "/v1/responses", `"stream":true,"service_tier":"ultrafast"`, "priority"},
-		{"", "/v1/responses", `"instructions":"retry","service_tier":"ultrafast"`, "priority"},
+	for _, tc := range []struct{ policy, path, extra, want, report string }{
+		{"", "/v1/responses", `"service_tier":"priority"`, "priority", "follow;priority;priority;default"},
+		{"standard", "/v1/messages", `"speed":"fast","max_tokens":32,"messages":[{"role":"user","content":"hi"}]`, "", "standard;auto;;default"},
+		{"ultrafast", "/v1/messages", `"speed":"fast","max_tokens":32,"messages":[{"role":"user","content":"hi"}]`, "ultrafast", "ultrafast;auto;ultrafast;default"},
+		{"", "/v1/responses/compact", `"service_tier":"priority"`, "ultrafast", "ultrafast;priority;ultrafast;"},
+		{"follow", "/v1/responses", `"service_tier":"fast"`, "priority", "follow;fast;priority;default"},
+		{"fast", "/v1/responses", `"stream":true,"service_tier":"ultrafast"`, "priority", "fast;ultrafast;priority;default"},
+		{"", "/v1/chat/completions", `"stream":true,"messages":[{"role":"user","content":"hi"}]`, "priority", "fast;auto;priority;default"},
+		{"", "/v1/responses", `"instructions":"retry","service_tier":"ultrafast"`, "priority", "standard;ultrafast;;default"},
 	} {
 		if tc.policy != "" {
 			patch("a.json", tc.policy, 200)
 		}
 		call("POST", tc.path, p.APIKey, `{"model":"gpt-6.3-astra","input":"hi",`+tc.extra+`}`, 200)
+		if report != tc.report {
+			t.Errorf("%s %s: 报告 %q，期望 %q", tc.policy, tc.path, report, tc.report)
+		}
 		select {
 		case got := <-requests:
 			if got != (outbound{"a", tc.want, ""}) {
