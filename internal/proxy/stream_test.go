@@ -148,26 +148,42 @@ func (r *chunkedReader) Read(p []byte) (int, error) {
 	return copy(p, chunk), nil
 }
 
-// 时钟随每次读取推进，复现首包只有元数据、正文跨块或合并、尾帧延迟的情况。
-func TestGenerationTimesOnlyText(t *testing.T) {
+// 时钟随每次读取推进，复现首包只有元数据、增量跨块或合并、尾帧延迟的情况。
+func TestGenerationTimesOnlyDeltas(t *testing.T) {
 	chat := `data: {"choices":[{"index":0,"delta":{"content":"abc"}}]}` + "\n\n"
 	done := "data: [DONE]\n\n"
+	toolStart := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"type":"function","function":{"name":"lookup","arguments":""}}]}}]}` + "\n\n"
+	toolFirst := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":\""}}]}}]}` + "\n\n"
+	toolLast := `data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"x\"}"}}]}}]}` + "\n\n"
+	toolEnd := `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n" + done
 	for _, tc := range []struct {
 		path, initial, first, last, end string
-		tools                           bool
+		tools, argsOnly                 bool
 	}{
 		{"chat/completions", `data: {"choices":[{"delta":{"role":"assistant","reasoning_content":"thinking"}}]}` + "\n\n",
-			chat + chat, chat, `data: {"choices":[],"usage":{"completion_tokens":60}}` + "\n\n" + done, false},
+			chat + chat, chat, `data: {"choices":[],"usage":{"completion_tokens":60}}` + "\n\n" + done, false, false},
 		{"responses", `data: {"type":"response.reasoning_summary_text.delta","delta":"thinking"}` + "\n\n",
 			"event: response.output_text.delta\ndata: {\"delta\":\"abcdef\"}\n\n", `data: {"type":"response.output_text.delta","delta":"ghi"}` + "\n\n",
-			`data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"abcdefghi"}]}]}}` + "\n\n", false},
+			`data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"abcdefghi"}]}]}}` + "\n\n", false, false},
 		{"messages", `data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"thinking"}}` + "\n\n",
 			`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcdef"}}` + "\n\n", `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"ghi"}}` + "\n\n",
-			`data: {"type":"content_block_start","content_block":{"type":"tool_use","name":"lookup"}}` + "\n\ndata: {\"type\":\"message_stop\"}\n\n", true},
+			`data: {"type":"content_block_start","content_block":{"type":"tool_use","name":"lookup"}}` + "\n\ndata: {\"type\":\"message_stop\"}\n\n", true, false},
 		{"gemini", `data: {"choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"thinking"}}]}` + "\n\n",
-			chat + chat, chat, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" + done, false},
+			chat + chat, chat, `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" + done, false, false},
+		{"chat/completions", toolStart, toolFirst, toolLast, toolEnd, true, true},
+		{"gemini", toolStart, toolFirst, toolLast, toolEnd, true, true},
+		{"responses", `data: {"type":"response.output_item.added","item":{"type":"function_call","name":"lookup"}}` + "\n\n",
+			`data: {"type":"response.function_call_arguments.delta","delta":"{\"q\":\""}` + "\n\n", `data: {"type":"response.function_call_arguments.delta","delta":"x\"}"}` + "\n\n",
+			`data: {"type":"response.function_call_arguments.done","arguments":"{\"q\":\"x\"}"}` + "\n\n" + `data: {"type":"response.completed","response":{"output":[{"type":"function_call","arguments":"{\"q\":\"x\"}"}]}}` + "\n\n", true, true},
+		{"messages", `data: {"type":"content_block_start","content_block":{"type":"tool_use","input":{}}}` + "\n\n",
+			`data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"{\"q\":\""}}` + "\n\n", `data: {"type":"content_block_delta","delta":{"type":"input_json_delta","partial_json":"x\"}"}}` + "\n\n",
+			`data: {"type":"message_delta","delta":{"stop_reason":"tool_use"}}` + "\n\ndata: {\"type\":\"message_stop\"}\n\n", true, true},
 	} {
-		t.Run(tc.path, func(t *testing.T) {
+		name := tc.path
+		if tc.argsOnly {
+			name += "/arguments"
+		}
+		t.Run(name, func(t *testing.T) {
 			now := time.Now()
 			cfg := simpleChatConfig()
 			cfg.Models[0].NativeFirst = true
@@ -196,8 +212,11 @@ func TestGenerationTimesOnlyText(t *testing.T) {
 				t.Fatalf("请求未完成或首包计时被覆盖: %+v", rows)
 			}
 			g := rows[0].Generation
-			if g.FirstMS != 3000 || g.LastMS != 4000 || g.FirstBytes != 6 || g.TextBytes != 9 || g.Events < 2 || g.Tools != tc.tools || g.Other {
-				t.Fatalf("正文观测不应含首包、思考、工具或尾帧: %+v", g)
+			if g.Output.FirstMS != 3000 || g.Output.LastMS != 4000 || g.FirstBytes != 6 || g.OutputBytes != 9 || g.Output.Events < 2 || g.Tools != tc.tools || g.Other {
+				t.Fatalf("有效输出不应含首包、思考、工具声明或尾帧: %+v", g)
+			}
+			if (tc.argsOnly && g.Text.Events != 0) || (!tc.argsOnly && g.Text != g.Output) {
+				t.Fatalf("工具参数不得覆盖首字和正文统计: %+v", g)
 			}
 		})
 	}
@@ -214,7 +233,7 @@ func TestBufferedDurationIncludesBody(t *testing.T) {
 		return body.Read(p)
 	})})
 	env.request("POST", "chat/completions", `{"model":"vendor-model","messages":[]}`, nil)
-	if rows := env.metrics.take(); len(rows) != 1 || rows[0].DurationMS != 3053 || rows[0].Generation.Events != 0 {
+	if rows := env.metrics.take(); len(rows) != 1 || rows[0].DurationMS != 3053 || rows[0].Generation.Output.Events != 0 {
 		t.Fatalf("非流式应计入响应体耗时，不虚构正文时间: %+v", rows)
 	}
 }

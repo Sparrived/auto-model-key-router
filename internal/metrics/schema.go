@@ -235,13 +235,14 @@ CREATE TRIGGER IF NOT EXISTS delete_request_billing AFTER DELETE ON request_metr
     DELETE FROM request_billing WHERE request_id = OLD.id;
 END;`
 
-// 测速与计费独立：只留计时、数量及输出类型，不存正文，也不从旧首包时间回填。
+// 测速与计费独立：只留计时、数量及输出类型，不存正文或参数，不从旧首包时间回填。
 const createRequestGenerationSQL = `
 CREATE TABLE IF NOT EXISTS request_generation (
     request_id INTEGER PRIMARY KEY,
     first_text_ms INTEGER, last_text_ms INTEGER, text_events INTEGER NOT NULL,
     reasoning_tokens INTEGER, estimated_first_tokens INTEGER,
-    has_tool_calls INTEGER NOT NULL, other_output INTEGER NOT NULL
+    has_tool_calls INTEGER NOT NULL, other_output INTEGER NOT NULL,
+    first_output_ms INTEGER, last_output_ms INTEGER, output_events INTEGER
 );
 CREATE TRIGGER IF NOT EXISTS delete_request_generation AFTER DELETE ON request_metrics BEGIN
     DELETE FROM request_generation WHERE request_id = OLD.id;
@@ -250,8 +251,8 @@ END;`
 const insertRequestGenerationSQL = `
 INSERT INTO request_generation (
     request_id, first_text_ms, last_text_ms, text_events, reasoning_tokens,
-    estimated_first_tokens, has_tool_calls, other_output
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    estimated_first_tokens, has_tool_calls, other_output, first_output_ms, last_output_ms, output_events
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
 
 // 仅记录已明确正常结束的空输出。旧行及普通请求不写标记，不改主表，也不按 Token 数回填。
 const createEmptyOutputSQL = `

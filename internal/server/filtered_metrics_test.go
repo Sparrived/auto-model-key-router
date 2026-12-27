@@ -79,7 +79,11 @@ data: {"choices":[{"delta":{"content":"first"}}]}
 
 data: {"choices":[{"delta":{"content":"second"}}]}
 
-data: {"choices":[],"usage":{"completion_tokens":709,"completion_tokens_details":{"reasoning_tokens":689},"generation":{"text_events":999}}}
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"lookup","arguments":"{\"q\":\""}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"private-argument\"}"}}]},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"completion_tokens":709,"completion_tokens_details":{"reasoning_tokens":689},"generation":{"text_events":999,"output_events":999}}}
 
 data: [DONE]
 
@@ -105,6 +109,10 @@ data: [DONE]
 	g := items[0].Lookup("generation")
 	if g.Lookup("text_events").PyStr() != "2" || g.Lookup("reasoning_tokens").PyStr() != "689" || g.Lookup("non_reasoning_tokens").PyStr() != "20" || g.Lookup("first_text_ms").IsNull() || g.Lookup("last_text_ms").IsNull() {
 		t.Fatalf("未按实际正文计时或未拆分推理用量: %s", canonical.Dumps(g))
+	}
+	if !g.Lookup("has_tool_calls").Truthy() || g.Lookup("output_events").PyStr() != "4" || g.Lookup("first_output_ms").IsNull() || g.Lookup("last_output_ms").IsNull() ||
+		g.Lookup("estimated_first_tokens").IsNull() || strings.Contains(canonical.Dumps(items[0]), "private-argument") {
+		t.Fatalf("工具参数应参与测速，但不返回参数内容: %s", canonical.Dumps(g))
 	}
 }
 

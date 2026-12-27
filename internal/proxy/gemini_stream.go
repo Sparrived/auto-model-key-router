@@ -131,8 +131,8 @@ func geminiReasoningIncluded(c *RequestContext, key config.KeyConfig) bool {
 
 func (h *Handler) geminiStreamAttempt(c *RequestContext, key config.KeyConfig, resp *http.Response, started time.Time, index int) attemptOutcome {
 	typ, params, err := mime.ParseMediaType(resp.Header.Get("Content-Type"))
-	state := protocol.GeminiStream{IncludeThoughts: c.geminiThoughts, ReasoningIncluded: geminiReasoningIncluded(c, key)}
 	life := h.newLifecycle(c, key, resp, "", geminiSSE, started)
+	state := protocol.GeminiStream{IncludeThoughts: c.geminiThoughts, ReasoningIncluded: geminiReasoningIncluded(c, key), ObservePayload: life.observeGemini}
 	src := &geminiTimedReader{ctx: contextOf(c.Request), body: resp.Body, deadline: started.Add(secondsToDuration(c.Config.StreamFirstByteTimeout)), idle: secondsToDuration(c.Config.StreamIdleTimeout), observe: life.ObserveChunk}
 	reader := bufio.NewReaderSize(src, 32<<10)
 	var frame *canonical.Value
@@ -178,7 +178,6 @@ func (h *Handler) writeGeminiStream(w http.ResponseWriter, c *RequestContext, re
 			return contextOf(c.Request).Err()
 		}
 		if value != nil {
-			life.observeGemini(value)
 			if _, err := io.WriteString(w, "data: "+canonical.DumpsOrdered(value)+"\n\n"); err != nil {
 				return errDownstreamWrite
 			}

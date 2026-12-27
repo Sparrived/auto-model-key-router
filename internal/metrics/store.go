@@ -344,7 +344,7 @@ func (s *Store) initSchema() error {
 	if _, err := s.writeDB.Exec(createRequestShapeTableSQL); err != nil {
 		return err
 	}
-	if _, err := s.writeDB.Exec(createRequestGenerationSQL); err != nil {
+	if err := s.initRequestGeneration(); err != nil {
 		return err
 	}
 	if _, err := s.writeDB.Exec(createEmptyOutputSQL); err != nil {
@@ -1008,7 +1008,8 @@ func (s *Store) requestHistorySync(params RequestHistoryParams, now time.Time) (
 		"                   w.workspace, s.client_addr, s.user_agent,\n" +
 		"                   sh.stream, sh.api_format, sh.reasoning_effort,\n" +
 		"                   ak.access_key_id, rb.billing_details, g.first_text_ms, g.last_text_ms, g.text_events,\n" +
-		"                   g.reasoning_tokens, g.estimated_first_tokens, g.has_tool_calls, g.other_output\n" +
+		"                   g.reasoning_tokens, g.estimated_first_tokens, g.has_tool_calls, g.other_output,\n" +
+		"                   g.first_output_ms, g.last_output_ms, g.output_events\n" +
 		"            FROM request_metrics\n" +
 		"            LEFT JOIN request_generation g ON g.request_id = request_metrics.id\n" +
 		"            LEFT JOIN request_billing rb ON rb.request_id = request_metrics.id\n" +

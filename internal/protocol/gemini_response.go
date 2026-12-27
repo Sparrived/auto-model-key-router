@@ -229,9 +229,11 @@ func (c *gemOutputCall) add(tool *canonical.Value, streamed bool) error {
 // GeminiStream holds one upstream attempt. No partial tool argument is sent downstream.
 type GeminiStream struct {
 	IncludeThoughts, ReasoningIncluded bool
-	calls                              []*gemOutputCall
-	finish, rawFinish                  string
-	usage                              *canonical.Value
+	// 下游只在 Finish 收到完整调用，测速必须在这里观察实际到达的上游增量。
+	ObservePayload    func(*canonical.Value)
+	calls             []*gemOutputCall
+	finish, rawFinish string
+	usage             *canonical.Value
 }
 
 func (s *GeminiStream) Usage() *canonical.Value { return s.usage }
@@ -312,6 +314,9 @@ func (s *GeminiStream) Update(raw []byte) (frame *canonical.Value, ready bool, e
 	}
 	if stop != "" {
 		s.finish, s.rawFinish = stop, choice.Lookup("finish_reason").Str
+	}
+	if s.ObservePayload != nil {
+		s.ObservePayload(root)
 	}
 	if len(parts) > 0 {
 		frame = gemResponse(parts, "", nil)

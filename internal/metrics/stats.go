@@ -617,6 +617,7 @@ func requestItem(row *sql.Rows) (*canonical.Value, error) {
 		&stream, &apiFormat, &reasoningEffort,
 		&accessKeyID, &billing,
 		&gen.first, &gen.last, &gen.events, &gen.reasoning, &gen.firstTokens, &gen.tools, &gen.other,
+		&gen.firstOutput, &gen.lastOutput, &gen.outputEvents,
 	); err != nil {
 		return nil, err
 	}

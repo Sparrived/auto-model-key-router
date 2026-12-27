@@ -97,10 +97,10 @@ func (l *streamLifecycle) observePayload(payload *canonical.Value, event *stream
 	}
 }
 
-func (l *streamLifecycle) observeGemini(frame *canonical.Value) {
+func (l *streamLifecycle) observeGemini(payload *canonical.Value) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.generation.ObserveGemini(l.chunkMS, frame)
+	l.generation.Observe(l.chunkMS, "", payload)
 }
 
 // Usage 返回已累积的 usage。
