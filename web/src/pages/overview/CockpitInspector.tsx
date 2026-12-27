@@ -306,9 +306,9 @@ export function CockpitInspector({
           <div className="space-y-3 p-3.5">
             <div className="grid grid-cols-2 divide-x divide-rule rounded-control border border-rule bg-sunken">
               <div className="p-2">
-                <div className="text-[10px] text-ink-3">首字延迟 TTFT</div>
+                <div className="text-[10px] text-ink-3">首字延迟</div>
                 <div className="mt-0.5 font-mono text-[12px] font-semibold text-ink">
-                  {selectedRequest.first_token_ms != null ? formatDuration(Number(selectedRequest.first_token_ms)) : "—"}
+                  {selectedRequest.generation?.first_text_ms != null ? formatDuration(selectedRequest.generation.first_text_ms) : "—"}
                 </div>
               </div>
               <div className="p-2">

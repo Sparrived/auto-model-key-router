@@ -91,6 +91,19 @@ export interface SeriesResponse {
 }
 
 export interface RequestItem extends MetricStats {
+  duration_ms?: number | null;
+  first_token_ms?: number | null;
+  /** 网关按正文增量记录的单次观测。缺少推理细分不等于推理为零。 */
+  generation?: {
+    first_text_ms: number | null;
+    last_text_ms: number | null;
+    text_events: number;
+    reasoning_tokens: number | null;
+    non_reasoning_tokens?: number;
+    estimated_first_tokens: number | null;
+    has_tool_calls: boolean;
+    other_output: boolean;
+  };
   billing_details?: {
     service_tier?: string;
     /** 托管 Worker 的本次执行快照，仅展示，不参与价格计算。 */

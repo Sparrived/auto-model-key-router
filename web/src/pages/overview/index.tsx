@@ -183,13 +183,40 @@ function shapeTitle(item: RequestItem): string {
   ].join("\n");
 }
 
-function decodeSpeed(item: RequestItem): { tps: number; spanMS: number } | null {
-  const output = Number(item.completion_tokens || 0);
-  const duration = Number(item.duration_ms || 0);
-  const decode = duration - Number(item.first_token_ms || 0);
-  const spanMS = decode > 0 ? decode : duration;
-  if (!(output > 0) || !(spanMS > 0)) return null;
-  return { tps: Math.round((output * 1000) / spanMS * 10) / 10, spanMS };
+const textFormats = new Set(["chat/completions", "messages", "responses", "gemini/generateContent", "gemini/streamGenerateContent"]);
+
+// 首包可能只是协议事件，不能用它推算正文的起点。旧请求只保留有依据的全程平均值。
+function requestSpeed(item: RequestItem) {
+  const g = item.generation;
+  const output = item.completion_tokens ?? 0;
+  const duration = item.duration_ms ?? 0;
+  const textual = !item.api_format || textFormats.has(item.api_format);
+  const valid = item.success && !item.empty_output && textual && Number.isSafeInteger(output) && output > 0 && Number.isFinite(duration) && duration > 0;
+  const average = valid ? `${(output * 1000 / duration).toFixed(1)} tok/s` : null;
+  const first = item.stream ? g?.first_text_ms : null;
+  const last = g?.last_text_ms;
+  const span = first != null && last != null && first >= 0 && last >= first && last <= duration ? last - first : null;
+  const text = g?.non_reasoning_tokens;
+  const initial = g?.estimated_first_tokens;
+  let reason = "";
+  if (!textual) reason = "非文本接口";
+  else if (!item.success) reason = "请求未成功";
+  else if (item.empty_output) reason = "空输出";
+  else if (g?.has_tool_calls) reason = "包含工具调用";
+  else if (g?.other_output) reason = "无法分离正文用量";
+  else if (!average) reason = "缺少输出或耗时";
+  else if (item.stream === false) reason = "非流式请求";
+  else if (!g || !item.stream) reason = "未记录正文时间";
+  else if (!g.text_events || span == null) reason = "无有效正文增量";
+  else if (g.text_events < 2 || span < 500 || output < 16) reason = "样本过短";
+  else if (g.reasoning_tokens == null || text == null || text + g.reasoning_tokens !== output || initial == null || initial < 1) reason = "缺少可靠的推理用量拆分";
+  else if (text - initial < 16) reason = "样本过短";
+  else {
+    const rate = `≈${((text - initial) * 1000 / span).toFixed(1)} tok/s`;
+    return { first, span, average, rate, summary: `生成 ${rate}`, reason };
+  }
+  const summary = reason === "样本过短" ? "— 样本过短" : average ? `平均 ${average}` : null;
+  return { first, span, average, rate: null, summary, reason };
 }
 
 function requestResultText(item: RequestItem): string {
@@ -216,8 +243,7 @@ function cacheReadTokens(item: RequestItem): number | null | undefined {
   return explicit != null && explicit > 0 ? explicit : item.cached_tokens ?? explicit;
 }
 
-function tokenTitle(item: RequestItem): string {
-  const speed = decodeSpeed(item);
+function tokenTitle(item: RequestItem, speed: ReturnType<typeof requestSpeed>): string {
   return [
     `输入 ${formatCount(item.prompt_tokens)}（未缓存 ${formatCount(item.uncached_prompt_tokens as number | undefined)}）`,
     `输出 ${formatCount(item.completion_tokens)}`,
@@ -225,9 +251,10 @@ function tokenTitle(item: RequestItem): string {
     `缓存写 ${formatCount(item.cache_creation_input_tokens as number | undefined)}`,
     `缓存合计 ${formatCount(item.cached_tokens)}`,
     `总计 ${formatCount(item.total_tokens)}`,
-    speed
-      ? `生成速度 ${speed.tps.toFixed(1)} tok/s = 输出 ÷ 生成阶段 ${formatDuration(speed.spanMS)}`
-      : "生成速度 无读数（缺输出 Token 或耗时）",
+    speed.rate
+      ? `生成速度 ${speed.rate}（非推理输出扣除首批估算量 ÷ 正文跨度 ${durationText(speed.span)}）`
+      : `不估算生成速度：${speed.reason}`,
+    ...(speed.average ? [`平均吞吐 ${speed.average}（总输出 ÷ 总耗时，含等待）`] : []),
   ].join("\n");
 }
 
@@ -265,7 +292,7 @@ function RequestRow({
   pricingIndex: PriceIndex | null;
   onOpen: (item: RequestItem) => void;
 }) {
-  const speed = decodeSpeed(item);
+  const speed = requestSpeed(item);
   // OAuth 即使实发 priority 也可能回显 default。无执行快照时只能展示上游返回值。
   const codex = item.billing_details?.codex_tier;
   const tier = codex ? codex.effective_service_tier : item.billing_details?.service_tier;
@@ -276,7 +303,7 @@ function RequestRow({
     <div
       role="button"
       tabIndex={0}
-      aria-label={[result, item.model_id || "未知模型", acceleration && `${codex ? "实发" : "上游返回"} ${acceleration}`, formatDateTime(item.created_at)].filter(Boolean).join("，")}
+      aria-label={[result, item.model_id || "未知模型", acceleration && `${codex ? "实发" : "上游返回"} ${acceleration}`, speed.summary, formatDateTime(item.created_at)].filter(Boolean).join("，")}
       onClick={() => onOpen(item)}
       onKeyDown={(event) => {
         if (event.key === "Enter" || event.key === " ") {
@@ -322,18 +349,20 @@ function RequestRow({
         <div className="truncate text-ink-2">{sourceText(item)}</div>
         <div className="mt-0.5 truncate font-mono text-[11px] text-ink-3">{clientAddress(item.client_addr)}</div>
       </div>
-      <div className="min-w-0 self-center py-1.5 text-[11px] leading-[1.45] text-ink-2" title={tokenTitle(item)}>
+      <div className="min-w-0 self-center py-1.5 text-[11px] leading-[1.45] text-ink-2" title={tokenTitle(item, speed)}>
         {item.total_tokens ? (
           <>
             <div>输入 {formatCompact(item.prompt_tokens)} · 输出 {formatCompact(item.completion_tokens)}</div>
             <div className="text-ink-3">缓存读 {formatCompact(cacheReadTokens(item))} · 缓存写 {formatCompact(item.cache_creation_input_tokens as number | undefined)}</div>
-            <div className="text-ink-3">合计 {formatCompact(item.total_tokens)} · {speed ? `${formatCompact(speed.tps)} tok/s` : "— tok/s"}</div>
+            <div className="text-ink-3">合计 {formatCompact(item.total_tokens)}{speed.summary && <> · <span className="tabular-nums text-ink-2">{speed.summary}</span></>}</div>
           </>
         ) : <div className="text-ink-3">无 Token 读数</div>}
       </div>
       <div className="min-w-0 self-center py-1.5">
         <div title={result} className={cn("truncate text-[11px]", !item.success ? "text-critical-ink" : item.retried ? "text-warn-ink" : "text-ink-2")}>{result}</div>
-        <div className="mt-0.5 font-mono text-[11px] text-ink-3">{durationText(item.duration_ms)} · 首字 {durationText(item.first_token_ms)}</div>
+        <div className="mt-0.5 font-mono text-[11px] text-ink-3">
+          {durationText(item.duration_ms)}{speed.first != null ? ` · 首字 ${durationText(speed.first)}` : item.stream && item.first_token_ms != null ? ` · 首包 ${durationText(item.first_token_ms)}` : ""}
+        </div>
       </div>
       <span className="self-center text-right font-mono text-[11px] tabular-nums text-ink-2" title={requestCostTitle(item, pricingIndex)}>
         {requestCostText(pricingIndex, item)}
@@ -372,7 +401,8 @@ function RequestDetailSheet({
   pricingIndex: PriceIndex | null;
 }) {
   if (!item) return null;
-  const speed = decodeSpeed(item);
+  const speed = requestSpeed(item);
+  const generation = item.generation;
   const tier = item.billing_details?.service_tier;
   const codex = item.billing_details?.codex_tier;
   const price = lookupPrice(pricingIndex, item.upstream_model_id);
@@ -451,12 +481,24 @@ function RequestDetailSheet({
           </DetailSection>
         )}
 
+        <DetailSection title="响应性能">
+          <DetailField label="总耗时" value={durationText(item.duration_ms)} />
+          {item.stream && <DetailField label="首包延迟" value={durationText(item.first_token_ms)} />}
+          <DetailField label="首字延迟" value={durationText(speed.first)} />
+          {speed.span != null && generation && (
+            <DetailField label="正文跨度" value={`${durationText(speed.span)} · ${formatCount(generation.text_events)} 个正文增量`} />
+          )}
+          <DetailField label="生成速度" value={speed.rate ? `${speed.rate}（已扣除推理及首批约 ${formatCount(generation?.estimated_first_tokens)} 个 Token）` : `—（${speed.reason}）`} />
+          <DetailField label="平均吞吐" value={speed.average ? `${speed.average}（总输出 ÷ 总耗时，含等待）` : "—"} />
+        </DetailSection>
+
         <DetailSection title="Token 与成本">
           <DetailField label="输入" value={formatCount(item.prompt_tokens)} />
           <DetailField label="输出" value={formatCount(item.completion_tokens)} />
+          {generation && <DetailField label="其中推理" value={generation.reasoning_tokens == null ? "未知" : formatCount(generation.reasoning_tokens)} />}
+          {generation?.non_reasoning_tokens != null && <DetailField label="非推理输出" value={formatCount(generation.non_reasoning_tokens)} />}
           <DetailField label="缓存读 / 写" value={`${formatCount(cacheReadTokens(item))} / ${formatCount(item.cache_creation_input_tokens as number | undefined)}`} />
           <DetailField label="合计" value={formatCount(item.total_tokens)} />
-          <DetailField label="生成速度" value={speed ? `${speed.tps.toFixed(1)} tok/s（生成阶段 ${formatDuration(speed.spanMS)}）` : "—"} />
           <DetailField label="估算成本" value={requestCostText(pricingIndex, item)} />
           {price && <DetailField label="单价" value={rateDescription(price, item.prompt_tokens)} />}
           {!codex && tier && <DetailField label="上游返回档位" value={tier === "priority" ? "Fast（priority）" : accelerationLabel(tier) ?? tier} />}
@@ -466,8 +508,6 @@ function RequestDetailSheet({
 
         <DetailSection title="结果">
           <DetailField label="结果" value={requestResultText(item)} />
-          <DetailField label="耗时" value={durationText(item.duration_ms)} />
-          <DetailField label="首字" value={durationText(item.first_token_ms)} />
           <DetailField label="重试" value={item.retried ? "是" : "否"} />
         </DetailSection>
 
@@ -812,9 +852,9 @@ function OverviewPage() {
           hint={total ? `${formatCount(total.successes ?? 0)} 成功 · ${formatCount(total.failures ?? 0)} 失败 · ${rangeLabel(state.range)}` : `窗口 ${rangeLabel(state.range)}`}
         />
         <MetricCell
-          label="平均首字"
+          label="平均首包"
           value={avgTtft === null ? "—" : formatDurationValue(avgTtft)}
-          hint={`窗口 ${rangeLabel(state.range)}`}
+          hint="流式计首包，非流式计总耗时"
         />
         <MetricCell
           label="估算成本"
@@ -886,7 +926,7 @@ function OverviewPage() {
               footer={
                 <div className="space-y-1.5">
                   <p className="text-[11px] leading-4 text-ink-3">
-                    健康分综合成功率、首字延迟与缓存命中；点击渠道可在右侧检查。
+                    健康分综合成功率、首包延迟与缓存命中；点击渠道可在右侧检查。
                   </p>
                   <button
                     type="button"

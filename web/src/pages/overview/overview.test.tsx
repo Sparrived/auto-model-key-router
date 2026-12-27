@@ -218,6 +218,55 @@ describe("概览页", () => {
     expect(within(list).getByText("Ultrafast")).toBeVisible();
   });
 
+  it("推理和首批正文不计入生成速度，尾部等待只影响全程吞吐", async () => {
+    const generation = {
+      first_text_ms: 3210, last_text_ms: 8210, text_events: 94,
+      reasoning_tokens: 633, non_reasoning_tokens: 391, estimated_first_tokens: 16,
+      has_tool_calls: false, other_output: false,
+    };
+    installFetch({ streamItems: [
+      { ...STREAM_ITEMS[0], duration_ms: 8420, first_token_ms: 130, completion_tokens: 1024, total_tokens: 1124, generation },
+      { ...STREAM_ITEMS[0], id: 2, duration_ms: 18344, first_token_ms: 18328, completion_tokens: 709, total_tokens: 809,
+        generation: { ...generation, first_text_ms: 18328, last_text_ms: 18344, reasoning_tokens: 0, non_reasoning_tokens: 709 } },
+      { ...STREAM_ITEMS[0], id: 3, duration_ms: 18344, first_token_ms: 18328, completion_tokens: 709, total_tokens: 809 },
+      { ...STREAM_ITEMS[1], id: 4, duration_ms: 3053, first_token_ms: 3053, completion_tokens: 25, total_tokens: 225 },
+    ] });
+    const user = userEvent.setup();
+    renderPage();
+    const list = within(await screen.findByRole("list", { name: "实时请求流" }));
+    const rows = list.getAllByRole("button");
+    expect(rows[0]).toHaveTextContent("生成 ≈75.0 tok/s");
+    expect(rows[0]).toHaveTextContent("首字 3.21s");
+    expect(rows[1]).toHaveTextContent("样本过短");
+    expect(rows[2]).toHaveTextContent("平均 38.7 tok/s");
+    expect(rows[3]).toHaveTextContent("平均 8.2 tok/s");
+    expect(rows[3]).not.toHaveTextContent("首字");
+    await user.click(rows[0]);
+    const detail = within(await screen.findByRole("dialog", { name: "请求详情" }));
+    for (const [label, value] of [["首包延迟", "130ms"], ["首字延迟", "3.21s"], ["正文跨度", "5.00s"], ["其中推理", "633"], ["非推理输出", "391"], ["生成速度", "≈75.0 tok/s"], ["平均吞吐", "121.6 tok/s"]]) {
+      expect(detail.getByText(label).nextElementSibling).toHaveTextContent(value);
+    }
+  });
+
+  it("没有可靠的正文用量、工具调用、媒体或失败请求不显示生成速度", async () => {
+    const generation = { first_text_ms: 100, last_text_ms: 1100, text_events: 32, reasoning_tokens: 0, non_reasoning_tokens: 100, estimated_first_tokens: 1, has_tool_calls: false, other_output: false };
+    const base = { ...STREAM_ITEMS[0], duration_ms: 2000, completion_tokens: 100, total_tokens: 200, generation };
+    installFetch({ streamItems: [
+      { ...base, generation: { ...generation, reasoning_tokens: null, non_reasoning_tokens: undefined, estimated_first_tokens: null } },
+      { ...base, id: 2, generation: { ...generation, has_tool_calls: true } },
+      { ...base, id: 3, api_format: "images/generations" },
+      { ...base, id: 4, success: false },
+      { ...base, id: 5, duration_ms: 0 },
+    ] });
+    renderPage();
+    const list = within(await screen.findByRole("list", { name: "实时请求流" }));
+    const rows = list.getAllByRole("button");
+    expect(list.queryByText(/生成 ≈/)).toBeNull();
+    expect(rows[0]).toHaveTextContent("平均 50.0 tok/s");
+    expect(rows[1]).toHaveTextContent("平均 50.0 tok/s");
+    for (const row of rows.slice(2)) expect(row).not.toHaveTextContent("tok/s");
+  });
+
   it("托管 Codex 使用本次实发档位，回显 default 仍标 Fast，策略或客户端要求加速不等于实发", async () => {
     const fast = { service_tier_policy: "fast", service_tier: "auto", effective_service_tier: "priority", response_service_tier: "default" } as const;
     installFetch({ streamItems: [
@@ -238,7 +287,8 @@ describe("概览页", () => {
     for (const [label, value] of [["客户端请求档位", "auto"], ["账号速度策略", "强制 Fast"], ["实际发送档位", "priority"], ["上游返回档位", "default"]]) {
       expect(detail.getByText(label).nextElementSibling).toHaveTextContent(value);
     }
-    expect(detail.getByText("生成速度").nextElementSibling).toHaveTextContent("tok/s");
+    expect(detail.getByText("生成速度").nextElementSibling).toHaveTextContent("未记录正文时间");
+    expect(detail.getByText("平均吞吐").nextElementSibling).toHaveTextContent("40.0 tok/s");
   });
 
   it("无托管快照的请求只标记上游返回的高速档位，详情保留原始档位", async () => {
