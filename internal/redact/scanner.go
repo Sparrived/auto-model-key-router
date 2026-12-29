@@ -1,8 +1,8 @@
 // Package redact 提供出站请求的凭据脱敏扫描。
 //
 // 扫描器只负责「发现并替换」：命中值一律换成占位符，是否把原文发给上游由代理
-// 按动作（mask / warn / block / route）决定；占位符与原值的对应关系只保留在当前
-// 请求的 Scanner 里，供 internal/restore 在响应里还原，不存在全局明文表。
+// 按动作（mask / warn / block / route）决定。扫描器只处理当前请求；可由代理提供
+// 限于同一已授权会话的历史快照，本包不维护跨请求明文表。
 //
 // 只改文本载体（消息正文、系统指令、输入、工具结果与工具参数），协议控制字段、
 // 工具定义、签名块与多媒体一律不动；无法安全处理时返回不含原文的错误。
@@ -55,7 +55,7 @@ type match struct {
 
 // compiled 仅保存不可变匹配规则；同一代并发请求可以共享，不能放进程级缓存。
 type compiled struct {
-	key []byte // 进程级随机 HMAC 密钥
+	key []byte // 本机或进程随机 HMAC 密钥
 	// rules 是启用的内置规则加自定义规则；managed 单独编译成一条字面量交替。
 	rules      []rule
 	managed    *regexp.Regexp
@@ -71,11 +71,14 @@ type Scanner struct {
 	counts map[string]int
 	total  int
 	// mapping 是占位符 => 原值，byValue 是它的反向索引，用于同一请求内稳定去重。
-	mapping map[string]string
-	byValue map[string]string
+	mapping     map[string]string
+	byValue     map[string]string
+	history     map[string]string
+	known       map[string][]knownValue
+	replayBytes int
 }
 
-// 进程密钥：占位符是带密钥的 HMAC，进程外无法预测，也无法反推原值。
+// 预览、日志及无法使用持久密钥的部署共享进程随机密钥。
 var (
 	keyOnce sync.Once
 	procKey []byte
@@ -98,7 +101,18 @@ func processKey() ([]byte, error) {
 type Factory func(scope string) (*Scanner, error)
 
 func NewFactory(cfg *config.RouterConfig, policy config.CredentialRedactionConfig) Factory {
-	load := sync.OnceValues(func() (*compiled, error) { return compile(cfg, policy) })
+	return NewKeyedFactory(cfg, policy, nil)
+}
+
+// NewKeyedFactory 只注入占位符生成密钥，不共享任何请求内容或还原映射。
+func NewKeyedFactory(cfg *config.RouterConfig, policy config.CredentialRedactionConfig, key func() *[sha256.Size]byte) Factory {
+	load := sync.OnceValues(func() (*compiled, error) {
+		var seed *[sha256.Size]byte
+		if key != nil {
+			seed = key()
+		}
+		return compile(cfg, policy, seed)
+	})
 	return func(scope string) (*Scanner, error) {
 		rules, err := load()
 		if err != nil {
@@ -114,10 +128,16 @@ func New(cfg *config.RouterConfig, policy config.CredentialRedactionConfig, scop
 	return NewFactory(cfg, policy)(scope)
 }
 
-func compile(cfg *config.RouterConfig, policy config.CredentialRedactionConfig) (*compiled, error) {
-	key, err := processKey()
-	if err != nil {
-		return nil, err
+func compile(cfg *config.RouterConfig, policy config.CredentialRedactionConfig, seed *[sha256.Size]byte) (*compiled, error) {
+	var key []byte
+	if seed != nil {
+		key = seed[:]
+	} else {
+		var err error
+		key, err = processKey()
+		if err != nil {
+			return nil, err
+		}
 	}
 	cats, err := categorySet(policy.Categories)
 	if err != nil {
@@ -258,6 +278,12 @@ func (s *Scanner) Apply(payload *canonical.Value) error {
 	return s.err
 }
 
+// WithHistory 接收本次授权会话的只读快照。只把实际出现在当前文本载体里的
+// 旧占位符加入返回映射；不能由模型在输出中自行指定其他历史值。
+func (s *Scanner) WithHistory(values map[string]string) {
+	s.history = values
+}
+
 // Counts 返回按类别统计的命中次数（每次替换记一次），返回副本。
 func (s *Scanner) Counts() map[string]int {
 	out := make(map[string]int, len(s.counts))
@@ -294,8 +320,77 @@ func mergeMatches(ms []match) []match {
 	return merged
 }
 
+// 同一请求中，前文按字段名识别的凭据，可能在后续助手回复或工具参数中只剩值。
+// 按前 8 字节索引；更短的值只匹配整个字段，避免把一位口令扩散到普通数字。
+const replayPrefix = 8
+
+type knownValue struct {
+	value, category string
+}
+
+func (s *Scanner) remember(value, category string) {
+	if value == "" || category == CategoryManaged || strings.HasPrefix(value, placeholderPrefix) {
+		return
+	}
+	if s.known == nil {
+		s.known = make(map[string][]knownValue)
+	}
+	key := value[:min(len(value), replayPrefix)]
+	s.known[key] = append(s.known[key], knownValue{value, category})
+}
+
+func (s *Scanner) appendKnown(dst []match, text string) []match {
+	if len(s.known) == 0 && len(s.history) == 0 {
+		return dst
+	}
+	const size = len(placeholderPrefix) + placeholderHexLen + 2
+	width := min(len(text), replayPrefix)
+	limit := len(dst) + maxMatches
+	for i := 0; i+width <= len(text); i++ {
+		// 只有当前请求实际引用了旧占位符，才能回填，并从此处开始复用原值。
+		// 不预先装载会话的所有值，否则既会改变前缀，也会放大模型的回填权限。
+		if len(text)-i >= size && strings.HasPrefix(text[i:], placeholderPrefix) {
+			tag := text[i : i+size]
+			if value, ok := s.history[tag]; ok {
+				s.mapping[tag] = value
+				if _, seen := s.byValue[value]; !seen {
+					s.byValue[value] = tag
+					s.remember(value, CategoryToken)
+				}
+			}
+			if _, ok := s.mapping[tag]; ok {
+				i += size - 1
+				continue
+			}
+		}
+		var longest knownValue
+		for _, v := range s.known[text[i:i+width]] {
+			if len(v.value) <= len(longest.value) || len(v.value) > len(text)-i {
+				continue
+			}
+			// 对大量相同前缀设置请求级比较上限，不能退化为无界的逐值全量扫描。
+			s.replayBytes += len(v.value)
+			if s.replayBytes > 128<<20 {
+				s.err = errTooMany
+				return nil
+			}
+			if strings.HasPrefix(text[i:], v.value) {
+				longest = v
+			}
+		}
+		if longest.value != "" {
+			dst = append(dst, match{start: i, end: i + len(longest.value), category: longest.category, priority: prioPassword + 1, value: longest.value})
+			if len(dst) > limit {
+				s.err = errTooMany
+				return nil
+			}
+		}
+	}
+	return dst
+}
+
 // 返回已通过例外和媒体过滤的原始区间，不在匹配时写入计数或还原表。
-func (s *Scanner) matches(text string) []match {
+func (s *Scanner) matches(text string, replay bool) []match {
 	if s.err != nil || text == "" {
 		return nil
 	}
@@ -318,6 +413,9 @@ func (s *Scanner) matches(text string) []match {
 	if len(ms) > maxMatches {
 		s.err = errTooMany
 		return nil
+	}
+	if replay {
+		ms = s.appendKnown(ms, text)
 	}
 	if len(ms) == 0 {
 		return nil
@@ -350,11 +448,11 @@ func (s *Scanner) mask(text string, m match, lookalike bool) string {
 	}
 	s.total++
 	s.counts[m.category]++
-	return s.placeholder(text[m.start:m.end], text, lookalike)
+	return s.placeholder(text[m.start:m.end], text, lookalike, m.category)
 }
 
 func (s *Scanner) scan(text string) string {
-	merged := mergeMatches(s.matches(text))
+	merged := mergeMatches(s.matches(text, true))
 	if s.err != nil {
 		return ""
 	}
@@ -386,7 +484,8 @@ func (s *Scanner) scanRun(fields []*canonical.Value) {
 	var joined strings.Builder
 	var hits []match
 	for _, field := range fields {
-		for _, m := range s.matches(field.Str) {
+		// 旧值只在拼接后按文本顺序识别一次，后段的引用不能影响前段。
+		for _, m := range s.matches(field.Str, false) {
 			m.start += joined.Len()
 			m.end += joined.Len()
 			hits = append(hits, m)
@@ -398,7 +497,7 @@ func (s *Scanner) scanRun(fields []*canonical.Value) {
 		joined.WriteString(field.Str)
 	}
 	text := joined.String()
-	hits = append(hits, s.matches(text)...)
+	hits = append(hits, s.matches(text, true)...)
 	if s.err != nil || len(hits) == 0 {
 		return
 	}
@@ -431,6 +530,12 @@ func (s *Scanner) Err() error { return s.err }
 
 // exempt 报告命中值是否被例外或文档假值放行。managed 不查：真实密钥不允许豁免。
 func (s *Scanner) exempt(value string) bool {
+	if _, known := s.mapping[value]; known {
+		return true
+	}
+	if _, known := s.history[value]; known {
+		return true
+	}
 	if _, ok := s.exceptions[value]; ok {
 		return true
 	}
@@ -589,10 +694,10 @@ func dataURISpans(text string) []span {
 	return out
 }
 
-// placeholder 返回 value 的占位符：HMAC-SHA256(进程密钥, scope || 0 || value) 的前
+// placeholder 返回 value 的占位符：HMAC-SHA256(本机密钥, scope || 0 || value) 的前
 // 16 字节。同一请求内同一原值永远得到同一个占位符；万一撞上已映射到别的值、或
 // 原文里本来就出现过的占位符，就换一个计数器重算。
-func (s *Scanner) placeholder(value, text string, lookalike bool) string {
+func (s *Scanner) placeholder(value, text string, lookalike bool, category string) string {
 	if ph, ok := s.byValue[value]; ok {
 		return ph
 	}
@@ -615,6 +720,7 @@ func (s *Scanner) placeholder(value, text string, lookalike bool) string {
 		}
 		s.mapping[ph] = value
 		s.byValue[value] = ph
+		s.remember(value, category)
 		return ph
 	}
 }

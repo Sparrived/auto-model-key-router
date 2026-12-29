@@ -17,14 +17,16 @@ type textField struct {
 	value *canonical.Value
 	// stream 标记该字段是增量字段：占位符可能跨事件，需要按通道拼接后再还原。
 	stream bool
+	// argument 表示工具参数。它可能是原生对象，或跨事件拼接后才能解码的内层 JSON。
+	argument bool
 	// resolved 标记增量字段是否已经完成还原（跨事件拼接或收尾时置位）。
 	resolved bool
 	// owner 指向字段所属事件，用于标记需要重新序列化。
 	owner *sseEvent
 }
 
-// 只还原助手的普通文本，不触碰用户/工具回显、错误信封或带签名的内容块。
-func visible(v *canonical.Value) bool {
+// 入口统一排除用户/工具回显、错误信封与签名块。只处理协议定义的工具参数字段。
+func eligible(v *canonical.Value) bool {
 	if !v.IsObject() || v.Lookup("signature") != nil || v.Lookup("thoughtSignature") != nil || v.Lookup("thought_signature") != nil || v.Lookup("error").Truthy() {
 		return false
 	}
@@ -32,10 +34,19 @@ func visible(v *canonical.Value) bool {
 		return false
 	}
 	switch v.Lookup("type").StringValue() {
-	case "error", "response.failed", "response.incomplete", "reasoning", "thinking", "function_call", "tool_use":
+	case "error", "response.failed", "response.incomplete", "reasoning", "thinking", "redacted_thinking":
 		return false
 	}
-	return v.Lookup("status").StringValue() != "failed"
+	status := v.Lookup("status").StringValue()
+	return status != "failed" && status != "incomplete" && !v.Lookup("thought").Truthy()
+}
+
+func visible(v *canonical.Value) bool {
+	if !eligible(v) {
+		return false
+	}
+	typ := v.Lookup("type").StringValue()
+	return typ != "function_call" && typ != "tool_use"
 }
 
 func channelIndex(v *canonical.Value, fallback int) string {
@@ -69,11 +80,12 @@ func collectInto(v *canonical.Value, out *[]*textField, depth int) {
 	collectResponses(v, out)
 	collectAnthropic(v, out)
 	collectStreamEvents(v, out)
+	collectToolFields(v, out)
 }
 
 // collectGemini 处理 Gemini 形态：candidates[].content.parts[].text。
 //
-// thought 标记的思考内容、functionCall 参数、thoughtSignature 一律跳过。
+// 这里只处理正文，跳过思考和签名，工具参数在 collectToolFields 中处理。
 func collectGemini(v *canonical.Value, out *[]*textField) {
 	candidates := v.Lookup("candidates")
 	if !candidates.IsArray() {
@@ -207,7 +219,7 @@ func collectAnthropic(v *canonical.Value, out *[]*textField) {
 // collectStreamEvents 处理带 type 的增量事件。
 //
 // 只还原文本增量：Anthropic 的 text_delta 与 Responses 的 output_text.delta。
-// 签名增量、思考增量、工具参数增量与错误事件一律原样保留。
+// 工具参数增量另行处理；签名增量、思考增量与错误事件原样保留。
 func collectStreamEvents(v *canonical.Value, out *[]*textField) {
 	typ, ok := v.Lookup("type").AsString()
 	if !ok {

@@ -65,7 +65,19 @@ var fieldRules = []rule{
 	{category: CategoryPassword, re: regexp.MustCompile(`(?:` + keyPrefix + passNames + `)|密码|口令)$`)},
 }
 
-func (s *Scanner) fieldCategory(key string) string {
+// PTY 的编号是客户端再次操作终端所需的句柄，不是登录令牌。只跳过这条
+// 字段名推断，值本身仍需经过受管密钥、自定义规则和 Cookie 等独立检测。
+var ptyHandle = regexp.MustCompile(`^pty-[0-9]{1,19}$`)
+
+func terminalHandle(key, value string) bool {
+	return (strings.EqualFold(key, "sessionId") || strings.EqualFold(key, "session_id") ||
+		strings.EqualFold(key, "session-id")) && ptyHandle.MatchString(value)
+}
+
+func (s *Scanner) fieldCategory(key, value string) string {
+	if terminalHandle(key, value) {
+		return ""
+	}
 	for _, r := range fieldRules {
 		if s.categories[r.category] && r.re.MatchString(key) {
 			return r.category
@@ -134,6 +146,9 @@ func schemeProse(before, prefix, value string) bool {
 }
 
 func nonLiteral(before, prefix, value, after string) bool {
+	if terminalHandle(strings.TrimRight(prefix, "\"' \t\r\n=:："), value) {
+		return true
+	}
 	if templateRef.MatchString(value) || strings.Trim(value, "*•") == "" {
 		return true
 	}

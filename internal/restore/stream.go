@@ -2,6 +2,7 @@ package restore
 
 import (
 	"bytes"
+	"encoding/json"
 	"io"
 	"net/http"
 	"strings"
@@ -12,8 +13,10 @@ import (
 const (
 	// maxEventBytes 是单个 SSE 事件的缓冲上限。超过后该事件原样透传，避免无界缓冲。
 	maxEventBytes = 1 << 20
-	// maxQueueBytes 是待输出事件队列的字节上限。超过后强制输出队首事件。
-	maxQueueBytes = 4 << 20
+	// 整个流共用同一个字节上限。正文只等一个占位符的尾部，工具需等完整 JSON。
+	maxQueueBytes     = 4 << 20
+	maxTextEvents     = 128
+	maxArgumentEvents = 4096
 )
 
 // Writer 是包在 http.ResponseWriter 外层的 SSE 还原器。
@@ -28,6 +31,9 @@ type Writer struct {
 	w http.ResponseWriter
 	restoreContext
 	links map[string]*linkState
+	// nil 表示该通道已截断，不能把后续残片误当成独立参数。
+	arguments        map[string]*pendingArguments
+	stopNewArguments bool
 
 	buf         []byte
 	queue       []*sseEvent
@@ -116,7 +122,7 @@ func (w *Writer) Close() error {
 		return nil
 	}
 	w.closed = true
-	defer func() { w.mapping, w.links, w.buf, w.queue = nil, nil, nil, nil }()
+	defer func() { w.mapping, w.links, w.buf, w.queue, w.arguments = nil, nil, nil, nil, nil }()
 	if w.err != nil {
 		return w.err
 	}
@@ -127,6 +133,9 @@ func (w *Writer) Close() error {
 }
 
 func (w *Writer) drain() error {
+	for id := range w.arguments {
+		w.abandonArgument(id)
+	}
 	for len(w.queue) > 0 {
 		w.finalizeEvent(w.queue[0])
 		if err := w.emit(w.queue[0]); err != nil {
@@ -154,7 +163,7 @@ func (w *Writer) push(block []byte) error {
 		}
 		w.pop()
 	}
-	if w.queuedBytes > maxQueueBytes || len(w.queue) > 128 {
+	if w.queuedBytes > maxQueueBytes || len(w.queue) > maxArgumentEvents {
 		return w.drain()
 	}
 	return nil
@@ -165,6 +174,15 @@ func (w *Writer) resolveHead() bool {
 	head := w.queue[0]
 	for _, f := range head.fields {
 		if !f.stream || f.resolved {
+			continue
+		}
+		if f.argument {
+			return false
+		}
+		if len(w.queue) > maxTextEvents {
+			// 超长等待时只结束当前正文尾片，不能因此停用其它工具通道。
+			w.setText(f, w.segments([]string{f.value.Str}, f.channel)[0])
+			f.resolved = true
 			continue
 		}
 		segs := []string{f.value.Str}
@@ -195,9 +213,82 @@ func (w *Writer) resolveHead() bool {
 	return true
 }
 
-// restoreComplete 还原事件里的完整字段；它们不参与跨事件拼接。
+// 只在完整的 JSON 参数对象到达后才回填。一个增量可能落在转义序列、键名或
+// 占位符内部；按调用位置分流，不能把并行工具的半截参数拼到一起。
+type pendingArguments struct {
+	data  strings.Builder
+	parts []*textField
+}
+
+func (w *Writer) pushArgument(f *textField) {
+	p, seen := w.arguments[f.channel]
+	// JSON 前后的独立空白可以直接发送，字符串内部的空白则必须原样拼接。
+	if len(f.channel) > 512 || f.value.Str == "" || (seen && p == nil) || (!seen && strings.TrimSpace(f.value.Str) == "") {
+		f.resolved = true
+		return
+	}
+	if !seen {
+		// 限制同时等待及已截断的通道数。触顶后不再接收新通道，已有的仍可完成。
+		if w.stopNewArguments || len(w.arguments) >= 256 {
+			w.stopNewArguments = true
+			f.resolved = true
+			return
+		}
+		if w.arguments == nil {
+			w.arguments = make(map[string]*pendingArguments)
+		}
+		p = &pendingArguments{}
+		w.arguments[f.channel] = p
+	}
+	p.parts = append(p.parts, f)
+	if p.data.Len()+len(f.value.Str) > maxEventBytes {
+		w.abandonArgument(f.channel)
+		return
+	}
+	p.data.WriteString(f.value.Str)
+	last := strings.TrimRight(f.value.Str, " \r\n\t")
+	if !strings.HasSuffix(last, "}") && !strings.HasSuffix(last, "]") {
+		return
+	}
+	if !json.Valid([]byte(p.data.String())) {
+		return
+	}
+	delete(w.arguments, f.channel)
+	value := canonical.NewString(p.data.String())
+	changed := w.argument(value)
+	for _, part := range p.parts {
+		part.resolved = true
+		if changed {
+			// 保留原事件及顺序；只在最后一个增量交付一次重编码后的完整参数。
+			w.setText(part, "")
+		}
+	}
+	if changed {
+		w.setText(f, value.Str)
+	}
+}
+
+// 仅降级截断的通道，其他并行调用和后续调用仍独立还原。
+func (w *Writer) abandonArgument(id string) {
+	if pending := w.arguments[id]; pending != nil {
+		for _, part := range pending.parts {
+			part.resolved = true
+		}
+		w.arguments[id] = nil
+	}
+}
+
+// 完整字段当场还原；工具参数增量先收集，不占用正文的拼接状态。
 func (w *Writer) restoreComplete(ev *sseEvent) {
 	for _, f := range ev.fields {
+		if f.argument {
+			if f.stream {
+				w.pushArgument(f)
+			} else if w.argument(f.value) {
+				ev.dirty = true
+			}
+			continue
+		}
 		if f.stream {
 			continue
 		}
@@ -209,7 +300,7 @@ func (w *Writer) restoreComplete(ev *sseEvent) {
 // finalizeEvent 在收尾或强制输出时，把仍未拼接的增量字段按单事件独立还原。
 func (w *Writer) finalizeEvent(ev *sseEvent) {
 	for _, f := range ev.fields {
-		if f.resolved || !f.stream {
+		if f.resolved || !f.stream || f.argument {
 			continue
 		}
 		w.setText(f, w.segments([]string{f.value.Str}, f.channel)[0])

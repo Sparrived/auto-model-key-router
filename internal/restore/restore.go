@@ -1,8 +1,7 @@
 // Package restore 把脱敏占位符还原成原始凭据。
 //
-// 还原范围严格限定为「普通模型可见文本」：Chat、Responses、Anthropic、Gemini 四种
-// 协议里承载助手正文的字段。工具参数、URL、签名块、思考内容、错误对象与元数据
-// 一律不还原；未知占位符保持原样。
+// 遮蔽后自动还原 Chat、Responses、Anthropic、Gemini 的普通助手正文和工具参数值。
+// 识别出的链接、签名块、思考内容、错误对象、协议元数据和未知占位符不回填。
 //
 // 占位符格式固定为 {{AMKR_ + 32 位小写十六进制 + }}，总长 41。
 //
@@ -12,7 +11,7 @@
 //   - Stream：还原已完成协议转换的 SSE 流，占位符允许被任意分块切开，也可以跨
 //     多个增量事件。
 //
-// 明文只来自调用方传入的 mapping（仅当前请求有效），本包不保留任何全局明文表；
+// 明文只来自调用方提供的映射，本包不保留任何全局明文表；
 // 任何解析或还原失败都退回「原样输出」，绝不会因为尽力还原而吐出多余明文。
 package restore
 
@@ -216,6 +215,10 @@ func JSON(body []byte, mapping map[string]string) []byte {
 	changed := false
 	ctx := restoreContext{mapping: mapping}
 	for _, f := range collectFields(root) {
+		if f.argument {
+			changed = ctx.argument(f.value) || changed
+			continue
+		}
 		if f.value == nil || !f.value.IsString() {
 			continue
 		}

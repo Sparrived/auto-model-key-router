@@ -32,9 +32,8 @@ func lookupPath(root *canonical.Value, path string) *canonical.Value {
 	return cur
 }
 
-// TestJSONRestoresOnlyVisibleText 覆盖四种协议：只有普通模型可见文本被还原，
-// 工具参数、思考、签名与元数据保持占位符。
-func TestJSONRestoresOnlyVisibleText(t *testing.T) {
+// 正文和工具参数透明回填，思考和签名仍必须按供应商原样透传。
+func TestJSONRestoresTextAndToolArguments(t *testing.T) {
 	secretA, secretB := "sk-live-A", "sk-live-B"
 	mapping := map[string]string{ph(hexA): secretA, ph(hexB): secretB}
 	cases := []struct {
@@ -49,7 +48,7 @@ func TestJSONRestoresOnlyVisibleText(t *testing.T) {
 				`"reasoning_content":"` + ph(hexA) + `",` +
 				`"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{\"k\":\"` + ph(hexB) + `\"}"}}]}}]}`,
 			restored: []string{"choices/0/message/content"},
-			kept:     []string{"choices/0/message/reasoning_content", "choices/0/message/tool_calls/0/function/arguments"},
+			kept:     []string{"choices/0/message/reasoning_content"},
 		},
 		{
 			name: "anthropic",
@@ -58,7 +57,7 @@ func TestJSONRestoresOnlyVisibleText(t *testing.T) {
 				`{"type":"thinking","thinking":"` + ph(hexA) + `","signature":"` + ph(hexB) + `"},` +
 				`{"type":"tool_use","id":"t1","name":"f","input":{"key":"` + ph(hexB) + `"}}]}`,
 			restored: []string{"content/0/text"},
-			kept:     []string{"content/1/thinking", "content/1/signature", "content/2/input/key"},
+			kept:     []string{"content/1/thinking", "content/1/signature"},
 		},
 		{
 			name: "responses",
@@ -67,7 +66,7 @@ func TestJSONRestoresOnlyVisibleText(t *testing.T) {
 				`{"type":"function_call","name":"f","arguments":"{\"k\":\"` + ph(hexB) + `\"}"},` +
 				`{"type":"reasoning","summary":[{"type":"summary_text","text":"` + ph(hexA) + `"}]}]}`,
 			restored: []string{"output/0/content/0/text"},
-			kept:     []string{"output/1/arguments", "output/2/summary/0/text"},
+			kept:     []string{"output/2/summary/0/text"},
 		},
 		{
 			name: "gemini",
@@ -76,12 +75,15 @@ func TestJSONRestoresOnlyVisibleText(t *testing.T) {
 				`{"text":"` + ph(hexB) + `","thought":true},` +
 				`{"functionCall":{"name":"f","args":{"key":"` + ph(hexB) + `"}}}]}}]}`,
 			restored: []string{"candidates/0/content/parts/0/text"},
-			kept:     []string{"candidates/0/content/parts/1/text", "candidates/0/content/parts/2/functionCall/args/key"},
+			kept:     []string{"candidates/0/content/parts/1/text"},
 		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			out := JSON([]byte(tc.body), mapping)
+			if strings.Count(string(out), secretB) != 1 {
+				t.Fatalf("工具参数未正确还原：%s", out)
+			}
 			root, err := canonical.Parse(out)
 			if err != nil {
 				t.Fatalf("输出不是合法 JSON：%v（%s）", err, out)

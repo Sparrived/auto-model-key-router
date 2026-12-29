@@ -73,6 +73,64 @@ func TestProtocolHistoryAndSignedParts(t *testing.T) {
 	}
 }
 
+func TestPTYSessionIDInToolHistory(t *testing.T) {
+	// 短编号会命中结构化字段规则；三位及以上编号还会命中正文赋值规则。
+	for _, id := range []string{"pty-1", "pty-1234"} {
+		root, err := canonical.ParseString(strings.ReplaceAll(`{
+		  "messages":[
+		    {"role":"tool","tool_call_id":"a","content":"{\"sessionId\":\"HANDLE\"}"},
+		    {"role":"assistant","tool_calls":[{"function":{"name":"terminal_send","arguments":"{\"sessionId\":\"HANDLE\",\"text\":\"echo ok\"}"}}]},
+		    {"role":"assistant","content":[{"type":"tool_use","name":"terminal_read","input":{"sessionId":"HANDLE"}}]},
+		    {"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":"{\"sessionId\":\"HANDLE\"}"}]}]}
+		  ],
+		  "input":[{"type":"function_call_output","output":"[{\"session_id\":\"HANDLE\"}]"}],
+		  "contents":[{"parts":[{"functionResponse":{"response":{"session-id":"HANDLE"}}}]}]
+		}`, "HANDLE", id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		before := canonical.DumpsOrdered(root)
+		s, err := New(nil, config.CredentialRedactionConfig{}, "local")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.Apply(root); err != nil {
+			t.Fatal(err)
+		}
+		if canonical.DumpsOrdered(root) != before || len(s.Counts()) != 0 || len(s.Mapping()) != 0 {
+			t.Errorf("工具历史中的 %s 不应被当成认证凭据：%v", id, s.Counts())
+		}
+	}
+}
+
+func TestPTYSessionIDDoesNotExemptSecrets(t *testing.T) {
+	cfg := &config.RouterConfig{LocalAPIKey: "pty-9876"}
+	policy := config.CredentialRedactionConfig{Rules: []config.RedactionRule{{Name: "自定义", Pattern: `pty-7654`}}}
+	s, err := New(cfg, policy, "local")
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := canonical.ParseString(`{"input":[{"type":"function_call","arguments":[
+	  {"sessionId":"pty-1234","password":"pw-demo"}, {"sessionId":"pty-9876"}, {"sessionId":"pty-7654"},
+	  {"sessionId":"pty-1234-not-a-handle"}, {"sessionId":"login-fixture-42"}, {"token":"pty-1234"}
+	]}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(root); err != nil {
+		t.Fatal(err)
+	}
+	got := canonical.DumpsOrdered(root)
+	if strings.Count(got, "pty-1234") != 1 || !strings.Contains(got, `"sessionId":"pty-1234"`) || strings.Count(got, "{{AMKR_") != 6 {
+		t.Fatalf("仅允许非凭据的终端句柄保留：%s", got)
+	}
+	for _, text := range []string{`Cookie: sessionId=pty-1234`, `sessionId=login-fixture-42`, `{"sessionId":"pty-9876"}`, `{"sessionId":"pty-7654"}`, `session_token=pty-1234`} {
+		if got := s.Text(text); s.Err() != nil || !strings.Contains(got, "{{AMKR_") {
+			t.Errorf("遗漏凭据：%s", got)
+		}
+	}
+}
+
 func TestScopeAndFailClosed(t *testing.T) {
 	p := config.CredentialRedactionConfig{Categories: []string{"managed"}}
 	cfg := &config.RouterConfig{LocalAPIKey: "opaque-demo"}
@@ -168,6 +226,88 @@ func TestCredentialTextRuns(t *testing.T) {
 	}
 	if strings.Count(got, "opaque-Z074") != 1 || !strings.Contains(got, `"signature":"sig","thinking":"unchanged"`) || !strings.Contains(got, `"text":"a {{AMKR_`) || !strings.Contains(got, `"text":" b"`) {
 		t.Fatalf("不应跨签名块拼接或破坏无关文本：%s", got)
+	}
+}
+
+func TestHistoryProtectsLaterValuesWithoutRewritingPrefix(t *testing.T) {
+	newScanner := NewFactory(nil, config.CredentialRedactionConfig{})
+	s, err := newScanner("scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const phrase = "fixture-demo-729"
+	root, err := canonical.ParseString(`{"messages":[{"role":"user","content":"fixture-demo-729 was an ordinary label"},{"role":"user","content":"` + "password=" + phrase + `"},{"role":"assistant","content":"run fixture-demo-729"}]}`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Apply(root); err != nil {
+		t.Fatal(err)
+	}
+	messages := root.Lookup("messages")
+	if !strings.HasPrefix(messages.Index(0).Lookup("content").Str, phrase) || strings.Contains(messages.Index(2).Lookup("content").Str, phrase) {
+		t.Fatal("新凭据应只影响后续消息，不能回写已有前缀")
+	}
+	var tag string
+	for k, v := range s.Mapping() {
+		if v == phrase {
+			tag = k
+		}
+	}
+	if tag == "" {
+		t.Fatal("缺少映射")
+	}
+	second, err := newScanner("scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.WithHistory(s.Mapping())
+	if got := second.Text(phrase + " / " + tag + " / " + phrase); got != phrase+" / "+tag+" / "+tag {
+		t.Fatal("历史引用只应影响后续裸值，不能反改前缀")
+	}
+	if got := second.Text(`{"pwd":"` + tag + `"}`); !strings.Contains(got, tag) || len(second.Mapping()) != 1 {
+		t.Fatal("已有占位符被再次遮蔽")
+	}
+}
+
+func TestShortCredentialDoesNotRewriteOrdinaryHistory(t *testing.T) {
+	s, err := New(nil, config.CredentialRedactionConfig{}, "scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 短口令赋值仍需遮蔽，但不能把下一条消息中的每个 1 都当作密钥。
+	if got := s.Text("password=" + "1"); !strings.Contains(got, placeholderPrefix) {
+		t.Fatal("短密码未保护")
+	}
+	ordinary := strings.Repeat("1 个文件，", maxMatches+1)
+	if got := s.Text(ordinary); got != ordinary || s.Err() != nil {
+		t.Fatal("单字符口令不应导致后续普通数字被改写或请求被拒绝")
+	}
+	if got := s.Text("1"); !strings.HasPrefix(got, placeholderPrefix) {
+		t.Fatal("单独回放的短口令仍应保护")
+	}
+}
+
+func TestToolJSONDuplicateKeysPreserveCleanBytesAndProtectHiddenValues(t *testing.T) {
+	// 参数本身是 JSON 文本，重复键未命中时不能折叠；被覆盖的值也不能随原文出站。
+	const label = ` { "x" : "\u0061", "x" : "last", "n":1.00e+02 } `
+	const hidden = ` { "x" : { "pwd": "fixture-old-771" }, "x" : "last" } `
+	s, err := New(nil, config.CredentialRedactionConfig{}, "scope")
+	if err != nil {
+		t.Fatal(err)
+	}
+	msg := func(src string) *canonical.Value {
+		return canonical.NewObjectOf(canonical.ObjectPair{Key: "role", Value: canonical.NewString("tool")}, canonical.ObjectPair{Key: "content", Value: canonical.NewString(src)})
+	}
+	a, b := msg(label), msg(hidden)
+	root := canonical.NewObjectOf(canonical.ObjectPair{Key: "messages", Value: canonical.NewArray(a, b)})
+	if err := s.Apply(root); err != nil {
+		t.Fatal(err)
+	}
+	if a.Lookup("content").Str != label {
+		t.Error("未命中时不应重排内层参数或折叠重复键")
+	}
+	if strings.Contains(b.Lookup("content").Str, "fixture-old-771") || len(s.Counts()) == 0 {
+		t.Error("被覆盖的旧值仍需检测，不能按未命中发出原始请求")
 	}
 }
 

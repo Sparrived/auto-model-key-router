@@ -235,18 +235,19 @@ func (s *Scanner) applyJSONField(parent *canonical.Value, key string) {
 
 // applyJSONString 处理「内容可能是 JSON 的字符串」：工具参数与工具结果。
 //
-// 能解析成对象或数组就按嵌套 JSON 走一遍（只改字符串叶子），改过才重新序列化，
-// 没命中就保持原字节不动；解析不了就当普通文本扫。
+// 只改内层字符串值，工具历史的其他字节属于模型已经见过的缓存前缀。
 func (s *Scanner) applyJSONString(v *canonical.Value) {
-	parsed, err := canonical.Parse([]byte(v.Str))
-	if err != nil || (!parsed.IsObject() && !parsed.IsArray()) {
+	next, ok := canonical.RewriteStringValues(v.Str, func(root *canonical.Value, overwritten []canonical.ObjectPair) {
+		// 即使末项干净，被后续同名键覆盖的旧值也会出现在原始请求中。
+		for _, field := range overwritten {
+			s.applyGeneric(canonical.NewObjectOf(field))
+		}
+		s.applyGeneric(root)
+	})
+	if ok {
+		v.Str = next
+	} else {
 		s.replaceString(v)
-		return
-	}
-	before := s.total
-	s.applyGeneric(parsed)
-	if s.total != before {
-		v.Str = canonical.DumpsOrdered(parsed)
 	}
 }
 
@@ -271,12 +272,12 @@ func (s *Scanner) applyGeneric(v *canonical.Value) {
 			}
 			// 单独扫描参数字符串会丢掉 password 等键名提供的语义。
 			if child.IsString() && child.Str != "" {
-				if category := s.fieldCategory(key); category != "" && !s.exempt(child.Str) {
+				if category := s.fieldCategory(key, child.Str); category != "" && !s.exempt(child.Str) {
 					if s.total >= maxMatches {
 						s.err = errTooMany
 						return
 					}
-					child.Str = s.placeholder(child.Str, child.Str, false)
+					child.Str = s.placeholder(child.Str, child.Str, false, category)
 					s.counts[category]++
 					s.total++
 					continue

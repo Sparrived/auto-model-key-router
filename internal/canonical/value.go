@@ -208,9 +208,54 @@ func Parse(data []byte) (*Value, error) {
 // ParseString 是 Parse 的字符串版本。
 func ParseString(s string) (*Value, error) { return Parse([]byte(s)) }
 
+// RewriteStringValues 只改写嵌套 JSON 对象或数组的字符串叶子，其他片段按源字节保留。
+// 回调不能改动键、类型或树结构。重复键以末项为准，另传被覆盖的项供出站扫描；
+// 非容器或解析失败时不调用回调。
+func RewriteStringValues(src string, update func(root *Value, overwritten []ObjectPair)) (string, bool) {
+	p := parser{data: []byte(src), trackStrings: true}
+	p.skipSpace()
+	if p.peek() != '{' && p.peek() != '[' {
+		return src, false
+	}
+	root, err := p.parseValue()
+	p.skipSpace()
+	if err != nil || p.pos != len(p.data) {
+		return src, false
+	}
+	update(root, p.overwritten)
+	var out strings.Builder
+	last := 0
+	for _, field := range p.strings {
+		if field.node.Str == field.original {
+			continue
+		}
+		// 仅在确实命中时折叠重复键，不能把被覆盖的原始凭据从源文本拼回。
+		if len(p.overwritten) != 0 {
+			return DumpsOrdered(root), true
+		}
+		out.WriteString(src[last:field.start])
+		encodeString(&out, field.node.Str)
+		last = field.end
+	}
+	if last == 0 {
+		return src, true
+	}
+	out.WriteString(src[last:])
+	return out.String(), true
+}
+
+type stringSpan struct {
+	start, end int
+	node       *Value
+	original   string
+}
+
 type parser struct {
-	data []byte
-	pos  int
+	data         []byte
+	pos          int
+	trackStrings bool
+	strings      []stringSpan
+	overwritten  []ObjectPair
 }
 
 func (p *parser) errf(format string, args ...any) error {
@@ -250,11 +295,16 @@ func (p *parser) parseValue() (*Value, error) {
 	case c == '[':
 		return p.parseArray()
 	case c == '"':
+		start := p.pos
 		s, err := p.parseString()
 		if err != nil {
 			return nil, err
 		}
-		return NewString(s), nil
+		node := NewString(s)
+		if p.trackStrings {
+			p.strings = append(p.strings, stringSpan{start, p.pos, node, s})
+		}
+		return node, nil
 	case c == 't':
 		if p.hasPrefix("true") {
 			p.pos += 4
@@ -325,6 +375,11 @@ func (p *parser) parseObject() (*Value, error) {
 		value, err := p.parseValue()
 		if err != nil {
 			return nil, err
+		}
+		if p.trackStrings {
+			if old, ok := obj.Get(key); ok {
+				p.overwritten = append(p.overwritten, ObjectPair{Key: key, Value: old})
+			}
 		}
 		obj.Set(key, value)
 		p.skipSpace()

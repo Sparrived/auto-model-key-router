@@ -82,14 +82,12 @@ func TestStreamRestoresAcrossChunksAndEvents(t *testing.T) {
 	}
 }
 
-// TestStreamKeepsSignatureThinkingAndToolDeltas 覆盖签名、思考、工具参数与错误事件不还原。
-func TestStreamKeepsSignatureThinkingAndToolDeltas(t *testing.T) {
+func TestStreamKeepsSignatureThinkingAndErrors(t *testing.T) {
 	secret := "sk-live-A"
 	mapping := map[string]string{ph(hexA): secret}
 	kept := []string{
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"` + ph(hexA) + `"}}`,
 		`data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"` + ph(hexA) + `"}}`,
-		`data: {"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{\"k\":\"` + ph(hexA) + `\"}"}}`,
 		`data: {"type":"error","error":{"message":"` + ph(hexA) + `"}}`,
 	}
 	sse := strings.Join(kept, "\n\n") + "\n\n" +
