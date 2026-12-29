@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/Sparrived/auto-model-key-router/internal/config"
 )
@@ -21,7 +22,6 @@ func withProtection(cfg *config.RouterConfig, action string) *config.RouterConfi
 
 func TestRedactionRetryRestoreAndIsolation(t *testing.T) {
 	cfg := withProtection(simpleChatConfig(), "mask")
-	cfg.CredentialRedaction.Restore = true
 	env := newTestEnv(t, cfg, Options{})
 	env.route("/v1/chat/completions", jsonStep(400, `{"error":{"message":"unsupported tool"}}`), jsonStep(200, chatOK))
 	first := env.request(http.MethodPost, "chat/completions", secretChat, nil)
@@ -34,7 +34,7 @@ func TestRedactionRetryRestoreAndIsolation(t *testing.T) {
 			t.Fatal("重试必须沿用脱敏正文且不得改动代理鉴权")
 		}
 	}
-	// 同一请求中的可见文本允许还原，工具调用参数和其他请求均不得访问原值。
+	// 正文需要还原；此处 arguments 并非合法 JSON 对象，不能把明文写进畸形调用。
 	response := fmt.Sprintf(`{"choices":[{"message":{"role":"assistant","content":%q,"tool_calls":[{"function":{"arguments":%q}}]},"finish_reason":"stop"}]}`, tag, tag)
 	env.route("/v1/chat/completions", jsonStep(200, response))
 	got := env.request(http.MethodPost, "chat/completions", secretChat, nil)
@@ -54,6 +54,136 @@ func TestRedactionRetryRestoreAndIsolation(t *testing.T) {
 	got = env.request(http.MethodPost, "chat/completions", strings.Replace(secretChat, `{"model"`, `{"stream":true,"model"`, 1), nil)
 	if got.Code != 200 || !strings.Contains(got.Body.String(), cfg.LocalAPIKey) || !strings.Contains(got.Body.String(), "[DONE]") || strings.Contains(got.Body.String(), "{{AMKR_") {
 		t.Fatalf("流式出口还原失败：%d", got.Code)
+	}
+}
+
+func TestRedactionTerminalHandleRoundTrip(t *testing.T) {
+	// 终端工具必须拿到原始句柄，不能指望响应侧替工具参数回填秘密。
+	const id = "pty-1"
+	const request = `{"model":"vendor-model","messages":[{"role":"assistant","tool_calls":[{"id":"call1","type":"function","function":{"name":"terminal_open","arguments":"{}"}}]},{"role":"tool","tool_call_id":"call1","content":"{\"sessionId\":\"` + id + `\",\"type\":\"shell\"}"}]}`
+	const reply = `{"choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call2","type":"function","function":{"name":"terminal_send","arguments":"{\"sessionId\":\"` + id + `\",\"text\":\"echo ok\"}"}}]},"finish_reason":"tool_calls"}]}`
+	for _, action := range []string{"mask", "block"} {
+		cfg := withProtection(simpleChatConfig(), action)
+		env := newTestEnv(t, cfg, Options{})
+		env.route("/v1/chat/completions", jsonStep(http.StatusOK, reply))
+		got := env.request(http.MethodPost, "chat/completions", request, nil)
+		if got.Code != 200 || len(env.transport.calls) != 1 || !strings.Contains(env.transport.calls[0].body, id) || !strings.Contains(got.Body.String(), id) {
+			t.Errorf("%s 破坏了终端会话续用，状态 %d", action, got.Code)
+		}
+	}
+}
+
+func TestTransparentToolArguments(t *testing.T) {
+	cfg := withProtection(simpleChatConfig(), "mask")
+	env := newTestEnv(t, cfg, Options{})
+	env.route("/v1/chat/completions", jsonStep(200, chatOK))
+	if got := env.request("POST", "chat/completions", secretChat, nil); got.Code != 200 {
+		t.Fatal(got.Code)
+	}
+	tag := regexp.MustCompile(`[{][{]AMKR_[a-f0-9]{32}[}][}]`).FindString(env.transport.calls[0].body)
+	if tag == "" {
+		t.Fatal("上游未收到占位符")
+	}
+	args := `{"sessionId":"` + tag + `"}`
+	reply := fmt.Sprintf(`{"choices":[{"message":{"role":"assistant","content":%q,"tool_calls":[{"type":"function","function":{"name":"terminal_send","arguments":%q}}]},"finish_reason":"tool_calls"}]}`, tag, args)
+	env.route("/v1/chat/completions", jsonStep(200, reply))
+	got := env.request("POST", "chat/completions", secretChat, nil)
+	if got.Code != 200 || strings.Count(got.Body.String(), cfg.LocalAPIKey) != 2 || strings.Contains(got.Body.String(), tag) {
+		t.Fatalf("普通响应还原范围错误：%s", got.Body.String())
+	}
+	frame := func(part string) string {
+		return fmt.Sprintf(`data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":%q}}]}}]}`+"\n\n", part)
+	}
+	env.route("/v1/chat/completions", sseStep(frame(args[:20]), frame(args[20:]), "data: [DONE]\n\n"))
+	got = env.request("POST", "chat/completions", strings.Replace(secretChat, `{"model"`, `{"stream":true,"model"`, 1), nil)
+	if got.Code != 200 || !strings.Contains(got.Body.String(), "[DONE]") || !strings.Contains(got.Body.String(), cfg.LocalAPIKey) {
+		t.Fatalf("流式响应还原范围错误：%s", got.Body.String())
+	}
+	for _, sent := range env.transport.calls {
+		if !strings.Contains(sent.body, tag) || strings.Contains(sent.body, cfg.LocalAPIKey) {
+			t.Fatal("回填不能改变已遮蔽的上游正文")
+		}
+	}
+}
+
+func TestRestoreSessionRequiresCurrentReferenceAndSameIdentity(t *testing.T) {
+	cfg := withProtection(simpleChatConfig(), "mask")
+	cfg.AccessKeys = []config.AccessKeyConfig{{ID: "one", Key: "sample-user-a", Enabled: true}, {ID: "two", Key: "sample-user-b", Enabled: true}}
+	env := newTestEnv(t, cfg, Options{})
+	const session = "11e22fa6026543cebe41fb9d41ebb782"
+	headers := func(key, workspace, id string) map[string]string {
+		return map[string]string{"Authorization": "Bearer " + key, config.WorkspaceHeader: workspace, redactionSessionHeader: id}
+	}
+	first := headers("sample-user-a", "dev", session)
+	env.route("/v1/chat/completions", jsonStep(200, chatOK))
+	if got := env.request("POST", "chat/completions", secretChat, first); got.Code != 200 {
+		t.Fatal(got.Code)
+	}
+	tag := regexp.MustCompile(`[{][{]AMKR_[a-f0-9]{32}[}][}]`).FindString(env.transport.calls[0].body)
+	if tag == "" {
+		t.Fatal("缺少初始占位符")
+	}
+	args := `{"sessionId":"` + tag + `"}`
+	history := fmt.Sprintf(`{"model":"vendor-model","messages":[{"role":"tool","tool_call_id":"abc","content":%q}]}`, args)
+	response := fmt.Sprintf(`{"choices":[{"message":{"tool_calls":[{"function":{"name":"terminal_send","arguments":%q}}]},"finish_reason":"tool_calls"}]}`, args)
+	env.route("/v1/chat/completions", jsonStep(200, response))
+	for _, tc := range []struct {
+		name  string
+		req   string
+		hdr   map[string]string
+		allow bool
+	}{
+		{"同会话回放", history, first, true},
+		{"无引用", strings.Replace(secretChat, cfg.LocalAPIKey, "hello", 1), first, false},
+		{"另一用户", history, headers("sample-user-b", "dev", session), false},
+		{"另一空间", history, headers("sample-user-a", "prod", session), false},
+		{"另一会话", history, headers("sample-user-a", "dev", session+"a"), false},
+		{"缺少会话头", history, headers("sample-user-a", "dev", ""), false},
+		{"不合规会话头", history, headers("sample-user-a", "dev", "public"), false},
+	} {
+		got := env.request("POST", "chat/completions", tc.req, tc.hdr)
+		if got.Code != 200 || strings.Contains(got.Body.String(), cfg.LocalAPIKey) != tc.allow || strings.Contains(got.Body.String(), tag) == tc.allow {
+			t.Errorf("%s：回填隔离失败：%d", tc.name, got.Code)
+		}
+	}
+	for _, call := range env.transport.calls {
+		if call.headers[strings.ToLower(redactionSessionHeader)] != "" || strings.Contains(call.body, cfg.LocalAPIKey) || strings.Contains(call.body, session) {
+			t.Fatal("会话信息或明文不可转发")
+		}
+	}
+	if !strings.Contains(env.transport.calls[1].body, tag) {
+		t.Fatal("工具历史占位符被再次遮蔽")
+	}
+	// 模拟客户端重放旧上下文：过期时即使定时清理尚未执行，也不能再交付旧明文。
+	sessions := &env.handler.redaction.forConfig(cfg).sessions
+	sessions.mu.Lock()
+	for _, entry := range sessions.entries {
+		entry.expires = time.Time{}
+	}
+	sessions.mu.Unlock()
+	if got := env.request("POST", "chat/completions", history, first); got.Code != 200 || !strings.Contains(got.Body.String(), tag) || strings.Contains(got.Body.String(), cfg.LocalAPIKey) {
+		t.Fatal("已过期的会话仍可回填")
+	}
+}
+
+func TestRestoreSessionBudget(t *testing.T) {
+	var sessions redactionSessions
+	store := func(i int) {
+		sessions.save(fmt.Sprint(i), map[string]string{"tag": "fixture", "huge": strings.Repeat("x", maxSessionBytes)})
+	}
+	for i := 0; i < maxSessions; i++ {
+		store(i)
+	}
+	// 固定最早条目，避免系统时钟粒度让多条记录同龄。
+	sessions.mu.Lock()
+	sessions.entries["0"].expires = time.Now().Add(time.Minute)
+	sessions.mu.Unlock()
+	store(maxSessions)
+	if sessions.load("0") != nil {
+		t.Fatal("会话已满时没有释放最早的映射")
+	}
+	if got := sessions.load(fmt.Sprint(maxSessions)); got["tag"] != "fixture" || len(got) != 1 {
+		t.Fatal("新会话无法加入或保留了超限的敏感数据")
 	}
 }
 

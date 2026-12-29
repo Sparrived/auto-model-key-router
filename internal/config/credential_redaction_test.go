@@ -12,7 +12,7 @@ func TestCredentialRedactionDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("缺失 credential_redaction 不应报错: %v", err)
 	}
-	if cfg.Enabled || cfg.Restore || cfg.Action != RedactionActionMask {
+	if cfg.Enabled || cfg.Action != RedactionActionMask {
 		t.Fatalf("默认策略应为关闭 + mask: %+v", cfg)
 	}
 	if strings.Join(cfg.Categories, ",") != strings.Join(RedactionBuiltinCategories, ",") {
@@ -31,7 +31,6 @@ func TestCredentialRedactionParseAndActionFor(t *testing.T) {
 	cfg, err := ParseCredentialRedactionConfig(canonicalMust(t, `{
 		"enabled": true,
 		"action": "warn",
-		"restore": true,
 		"categories": ["managed", "token", "managed"],
 		"rules": [{"name": "内部工单号", "pattern": "TICKET-[0-9]{4}"}],
 		"exceptions": ["sk-public-demo"],
@@ -42,7 +41,7 @@ func TestCredentialRedactionParseAndActionFor(t *testing.T) {
 	if err != nil {
 		t.Fatalf("全量策略解析失败: %v", err)
 	}
-	if !cfg.Enabled || !cfg.Restore || cfg.Action != RedactionActionWarn {
+	if !cfg.Enabled || cfg.Action != RedactionActionWarn {
 		t.Fatalf("开关与动作解析错误: %+v", cfg)
 	}
 	if strings.Join(cfg.Categories, ",") != "managed,token" {
@@ -134,6 +133,47 @@ func TestCredentialRedactionRejectsInvalid(t *testing.T) {
 	if _, err := ParseCredentialRedactionConfig(canonicalMust(t, many.String())); err == nil ||
 		!strings.Contains(err.Error(), "最多") {
 		t.Fatalf("规则数量超限必须被拒绝: %v", err)
+	}
+}
+
+// TestCredentialRedactionLegacyRestoreIgnored 钉住旧还原字段的兼容边界：旧 restore 布尔
+// 与未发布的 restore_mode 三个取值只被接受和校验，不再进入策略快照，也不再回显。
+func TestCredentialRedactionLegacyRestoreIgnored(t *testing.T) {
+	for _, raw := range []string{
+		`{}`,
+		`{"restore": false}`,
+		`{"restore": true}`,
+		`{"restore_mode": "off"}`,
+		`{"restore_mode": "text"}`,
+		`{"restore_mode": "full"}`,
+		`{"restore": true, "restore_mode": "full"}`,
+	} {
+		cfg, err := ParseCredentialRedactionConfig(canonicalMust(t, raw))
+		if err != nil {
+			t.Fatalf("旧还原字段不应被拒绝: %s: %v", raw, err)
+		}
+		value := cfg.Value()
+		for _, key := range []string{"restore", "restore_mode"} {
+			if _, ok := value.LookupOK(key); ok {
+				t.Fatalf("回显不应再带 %s: %s", key, raw)
+			}
+		}
+		if _, err := ParseCredentialRedactionConfig(value); err != nil {
+			t.Fatalf("回显应能再次解析: %v", err)
+		}
+	}
+
+	// 类型与取值仍然校验：写错就拒绝，不能悄悄放过。
+	for _, raw := range []string{
+		`{"restore": "yes"}`,
+		`{"restore_mode": "all"}`,
+		`{"restore_mode": ""}`,
+		`{"restore_mode": 1}`,
+		`{"restore": true, "restore_mode": "partial"}`,
+	} {
+		if _, err := ParseCredentialRedactionConfig(canonicalMust(t, raw)); err == nil {
+			t.Errorf("非法策略必须被拒绝: %s", raw)
+		}
 	}
 }
 

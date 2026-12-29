@@ -389,6 +389,10 @@ func New(options Options) (*App, error) {
 		// 投递，落盘与整轮评估都在后台循环里（见 api.QuotaGuard.ObserveUpstreamQuota）。
 		QuotaObserver: app.guard,
 	}
+	// 放在服务私有缓存目录，不写回配置或项目目录；与追踪文件不共用密钥。
+	if traceDir != "" {
+		proxyOptions.RedactionKeyPath = filepath.Join(traceDir, "redaction-placeholder.key")
+	}
 	// 本地异步媒体视频任务状态放在持久化目录中（重启可恢复未开始的任务，成品不依赖公开目录）。
 	if options.Config.MetricsDBPath != "" {
 		proxyOptions.MediaTaskStoreDir = filepath.Join(filepath.Dir(options.Config.MetricsDBPath), "media-tasks")

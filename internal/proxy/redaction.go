@@ -1,7 +1,11 @@
 package proxy
 
 import (
+	"crypto/sha256"
+	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"time"
@@ -14,16 +18,39 @@ import (
 	"github.com/Sparrived/auto-model-key-router/internal/routetrace"
 )
 
-// 同一个处理器只缓存最近一份配置的只读规则。每次请求持有自己的快照；
-// 热重载与并发中的旧流互不覆盖映射，旧规则不在全局累积。
+// 编译规则和可选的会话缓存都按配置快照隔离。热重载后新请求不能取得旧值，
+// 已发起的流仍使用本次请求持有的还原快照。
 type redactionCache struct {
 	mu      sync.Mutex
 	current *redactionRules
+	keyPath string
+	logger  *slog.Logger
+	keyOnce sync.Once
+	key     *[sha256.Size]byte
+}
+
+// 日志和预览不创建密钥。代理首次扫描请求时才加载独立随机密钥，
+// 旧配置换代继续复用。只读环境不能落盘时仍然遮蔽，绝不改用明文或无密钥哈希。
+func (cache *redactionCache) placeholderKey() *[sha256.Size]byte {
+	cache.keyOnce.Do(func() {
+		if cache.keyPath == "" {
+			return
+		}
+		err := os.MkdirAll(filepath.Dir(cache.keyPath), 0700)
+		if err == nil {
+			cache.key, err = routetrace.LoadOrCreatePrivateKey(cache.keyPath)
+		}
+		if err != nil && cache.logger != nil {
+			cache.logger.Warn("无法安全读写脱敏占位密钥，改用进程随机密钥；重启后含凭据的缓存前缀会改变")
+		}
+	})
+	return cache.key
 }
 
 type redactionRules struct {
 	cfg          *config.RouterConfig
 	request, log redact.Factory
+	sessions     redactionSessions
 }
 
 func (cache *redactionCache) forConfig(cfg *config.RouterConfig) *redactionRules {
@@ -36,7 +63,7 @@ func (cache *redactionCache) forConfig(cfg *config.RouterConfig) *redactionRules
 		logs.Categories = config.RedactionBuiltinCategories
 		cache.current = &redactionRules{
 			cfg:     cfg,
-			request: redact.NewFactory(cfg, cfg.CredentialRedaction),
+			request: redact.NewKeyedFactory(cfg, cfg.CredentialRedaction, cache.placeholderKey),
 			log:     redact.NewFactory(cfg, logs),
 		}
 	}
@@ -44,7 +71,7 @@ func (cache *redactionCache) forConfig(cfg *config.RouterConfig) *redactionRules
 }
 
 // protectRequest 在调用方与原路由均获准后执行一次。此后重试、降级和备选路径
-// 只读取同一请求快照，不允许从原始字节或其他请求的映射重新取回明文。
+// 只读取同一请求快照；会话仅授权重放的历史引用，不参与占位符计算。
 func (h *Handler) protectRequest(w http.ResponseWriter, c *RequestContext, tr *routeTraceWriter) bool {
 	started := time.Now()
 	policy := c.Config.CredentialRedaction
@@ -65,29 +92,42 @@ func (h *Handler) protectRequest(w http.ResponseWriter, c *RequestContext, tr *r
 		return false
 	}
 
+	// 会话只限定哪些历史引用可还原，不能参与占位符计算，否则同一前缀每轮都会变化。
+	maskChat := action == config.RedactionActionMask && endpoint.IsChatFamily(endpoint.FamilyOf(c.Path))
+	var session string
+	if maskChat {
+		session = h.sessionScope(c, scope)
+	}
 	scanner, err := c.redaction.request(scope)
 	if err != nil {
 		return reject(http.StatusServiceUnavailable, "凭据检测不可用，请求未发送")
 	}
-	// mask 可以直接处理本请求独占的解析树；其他动作可能需要原样转发。
+	if session != "" {
+		scanner.WithHistory(c.redaction.sessions.load(session))
+	}
+	// messages 仍需原始入站数据计算主备亲和键，其他动作可能要原文放行。
 	body := c.Payload
-	if action != "mask" {
+	if action != config.RedactionActionMask || c.Path == "messages" {
 		body = body.Clone()
 	}
 	if err := scanner.Apply(body); err != nil {
 		return reject(http.StatusServiceUnavailable, "无法安全处理请求中的凭据，请求未发送")
 	}
 	counts = scanner.Counts()
+	if maskChat {
+		c.restoreValues = scanner.Mapping()
+		if session != "" && len(counts) > 0 {
+			c.redaction.sessions.save(session, c.restoreValues)
+		}
+	}
 	if len(counts) == 0 {
 		finish("clean")
 		return true
 	}
 	switch action {
 	case "mask":
-		c.OriginalRaw = []byte(canonical.DumpsOrdered(c.Payload))
-		if policy.Restore && endpoint.IsChatFamily(endpoint.FamilyOf(c.Path)) {
-			c.restoreValues = scanner.Mapping()
-		}
+		c.Payload = body
+		c.OriginalRaw = []byte(canonical.DumpsOrdered(body))
 	case "warn":
 		h.logger.Warn("请求命中凭据规则，按警告策略原样转发", "counts", counts)
 	case "block":
@@ -142,17 +182,17 @@ func (c *RequestContext) routeTrusted(tr *routeTraceWriter) bool {
 }
 
 // 只在协议转换完成、准备写回调用方时还原；错误、健康判断与计费均看不到还原值。
-func (out *attemptOutcome) restoreText(mapping map[string]string) {
-	if len(mapping) == 0 {
+func (out *attemptOutcome) restoreResponse(c *RequestContext) {
+	if len(c.restoreValues) == 0 {
 		return
 	}
 	if r, ok := out.response.(*attemptResult); ok && r != nil && r.status == http.StatusOK {
-		r.body = restore.JSON(r.body, mapping)
+		r.body = restore.JSON(r.body, c.restoreValues)
 	}
 	if s := out.stream; s != nil && s.code == http.StatusOK && isSSEMediaType(s.mediaType) {
 		write := s.write
 		s.write = func(w http.ResponseWriter) {
-			writer := restore.Stream(w, mapping)
+			writer := restore.Stream(w, c.restoreValues)
 			defer writer.Close()
 			write(writer)
 		}

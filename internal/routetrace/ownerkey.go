@@ -55,3 +55,17 @@ func createOwnerKey(path string) (*[sha256.Size]byte, error) {
 	}
 	return readOwnerKey(path)
 }
+
+// LoadOrCreatePrivateKey 复用本机私有文件的权限与原子发布检查。调用方必须使用独立路径；
+// 追踪库自身仍按库状态决定是否允许创建 owner key，不能用这个入口重建丢失的归属密钥。
+func LoadOrCreatePrivateKey(path string) (*[sha256.Size]byte, error) {
+	key, err := readOwnerKey(path)
+	if !errors.Is(err, os.ErrNotExist) {
+		return key, err
+	}
+	key, err = createOwnerKey(path)
+	if errors.Is(err, os.ErrExist) {
+		return readOwnerKey(path)
+	}
+	return key, err
+}

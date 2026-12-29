@@ -67,46 +67,30 @@ func (h *Handler) serveRuntime(w http.ResponseWriter, request *http.Request, pat
 		result.writeTo(w)
 		return
 	}
-	if prepared.RequestedModelName == config.UNIFIED_MODEL_ID {
-		h.writeUnifiedFallback(w, prepared, result)
-		return
-	}
-	if prepared.TaskName != nil {
-		// 任务备选：首选重试失败后切到任务的备选模型，参数保持任务固定值。
-		h.writeTaskFallback(w, prepared, result)
-		return
-	}
-	// 模型的端点计划可以在该族上配一个备选：首选整轮失败后改发给它。没配的话这里
-	// 与改动前逐字相同——把首选的结果写给下游。
-	if target, ok := prepared.pool().EndpointFallback(prepared.RequestedModelName, prepared.Path); ok {
+	if target, ok := prepared.fallbackTarget(); ok {
 		h.runFallback(w, prepared, result, target)
 		return
 	}
 	result.writeTo(w)
 }
 
-// writeUnifiedFallback 在 unified-model 首选失败后切到备选计划。
-func (h *Handler) writeUnifiedFallback(w http.ResponseWriter, prepared *RequestContext, result attempt) {
-	plan, err := prepared.pool().ResolveUnifiedPlan(
-		proxysupport.RequestRouteKind(prepared.Path), prepared.RequestedKeyName)
-	if err != nil || plan.Fallback == nil {
-		result.writeTo(w)
-		return
+// 亲和键预计算与实际切换必须解析同一代、同一工作空间的备选。
+func (c *RequestContext) fallbackTarget() (config.RouteTarget, bool) {
+	switch {
+	case c.RequestedModelName == config.UNIFIED_MODEL_ID:
+		plan, err := c.pool().ResolveUnifiedPlan(proxysupport.RequestRouteKind(c.Path), c.RequestedKeyName)
+		if err == nil && plan.Fallback != nil {
+			return *plan.Fallback, true
+		}
+	case c.TaskName != nil:
+		plan, found := c.pool().TaskPlanIn(c.Workspace, *c.TaskName)
+		if found && plan.Fallback != nil {
+			return *plan.Fallback, true
+		}
+	default:
+		return c.pool().EndpointFallback(c.RequestedModelName, c.Path)
 	}
-	h.runFallback(w, prepared, result, *plan.Fallback)
-}
-
-// writeTaskFallback 在任务首选失败后切到任务的备选模型。
-//
-// 用请求自己的工作空间查表：备选必须是同一个空间里那个任务的备选，不能串到别的
-// 空间同名任务的备选上去。
-func (h *Handler) writeTaskFallback(w http.ResponseWriter, prepared *RequestContext, result attempt) {
-	plan, found := prepared.pool().TaskPlanIn(prepared.Workspace, *prepared.TaskName)
-	if !found || plan.Fallback == nil {
-		result.writeTo(w)
-		return
-	}
-	h.runFallback(w, prepared, result, *plan.Fallback)
+	return config.RouteTarget{}, false
 }
 
 // runFallback 用备选目标重跑一次 _handle_single_target。
@@ -156,7 +140,10 @@ func (h *Handler) runFallback(w http.ResponseWriter, prepared *RequestContext, r
 	fallback.OnlyFirst = fallbackOnlyFirst
 	fallback.Attempts = attempts
 	if fallbackMode == "round_robin" && fallbackKeyCount > 1 && fallbackKey == "" {
-		fallback.CacheAffinityKey = cacheAffinityKey(prepared.Path, prepared.Payload, target.Model)
+		fallback.CacheAffinityKey = prepared.fallbackAffinity
+		if fallback.CacheAffinityKey == nil {
+			fallback.CacheAffinityKey = cacheAffinityKey(prepared.Path, prepared.Payload, target.Model)
+		}
 	} else {
 		fallback.CacheAffinityKey = nil
 	}
@@ -544,14 +531,20 @@ func (h *Handler) prepare(w http.ResponseWriter, request *http.Request, path str
 		return nil
 	}
 
-	// 只有经过保护的正文和最终目标才参与亲和计算。可信改道可能改变模型和候选数。
+	// 只用入站原文计算原有的亲和摘要。遮蔽在独立副本上执行，主备重试均不能取回原文。
+	// 可信改道不使用备选，但仍按最终目标的模型名计算。
 	routingMode := pool.RoutingMode(prepared.ModelID)
 	prepared.OnlyFirst = routingMode == "only_first"
 	prepared.Attempts = runtime.RetryPolicy{MaxRetries: resources.Config.MaxRetries}.Attempts(
 		prepared.KeyCount, prepared.RequestedKeyName, prepared.OnlyFirst)
 	prepared.UseNative = path == "messages" && resources.Config.NativeFirstForModel(prepared.ModelID)
 	if routingMode == "round_robin" && prepared.KeyCount > 1 && (prepared.RequestedKeyName == nil || *prepared.RequestedKeyName == "") {
-		prepared.CacheAffinityKey = cacheAffinityKey(path, prepared.Payload, prepared.ModelID)
+		prepared.CacheAffinityKey = cacheAffinityKey(path, payload, prepared.ModelID)
+	}
+	if path == "messages" && prepared.Payload != payload && !prepared.trustedOnly {
+		if target, ok := prepared.fallbackTarget(); ok && target.Key == "" && pool.RoutingMode(target.Model) == "round_robin" {
+			prepared.fallbackAffinity = cacheAffinityKey(path, payload, target.Model)
+		}
 	}
 	prepared.ReasoningEffort = effectiveReasoningEffort(prepared.Payload, prepared.ModelID, resources.Config)
 	return prepared

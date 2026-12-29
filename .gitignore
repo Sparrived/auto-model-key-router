@@ -5,6 +5,8 @@ build/
 
 # Local configuration
 router-config.json
+redaction-placeholder.key
+redaction-placeholder.key.*.tmp
 .last_config_path
 .env
 .env.*

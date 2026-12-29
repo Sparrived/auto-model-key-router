@@ -300,6 +300,8 @@ type Options struct {
 	// nil 表示不启用，此时本包行为与改动前完全一致。见 QuotaObserver。
 	QuotaObserver QuotaObserver
 	RouteTraces   *routetrace.Store
+	// RedactionKeyPath 用于跨进程重启保持同域占位符稳定。未指定时只使用进程密钥。
+	RedactionKeyPath string
 	// MediaTaskStoreDir 是本地异步视频任务 SQLite 与成品文件的持久化目录；为空时按
 	// MetricsDBPath 所在目录推导（MetricsDBPath 也为空则用私有临时目录并在 Close 时清理）。
 	MediaTaskStoreDir string
@@ -418,6 +420,7 @@ func New(manager *runtime.RuntimeManager, metrics MetricsSink, options Options) 
 		now:              now,
 		quotaObserver:    options.QuotaObserver,
 		routeTraces:      options.RouteTraces,
+		redaction:        redactionCache{keyPath: options.RedactionKeyPath, logger: logger},
 		mediaTaskDir:     options.MediaTaskStoreDir,
 		mediaTaskWorkers: options.MediaTaskWorkers,
 		mediaTaskQueue:   options.MediaTaskQueueCapacity,

@@ -128,7 +128,7 @@ func (h *Handler) runAttempt(
 		trace.lastSend = nil
 	}
 	outcome := h.executeAttempt(context, key, attemptIndex)
-	outcome.restoreText(context.restoreValues)
+	outcome.restoreResponse(context)
 	if trace != nil {
 		outcome.response = trace.bind(outcome.response)
 		outcome.retryErr = trace.bind(outcome.retryErr)

@@ -32,7 +32,7 @@ type RequestContext struct {
 	OriginalRaw    []byte
 	geminiThoughts bool
 
-	// 仅一次请求及其备选共享，不进入配置、追踪或跨请求缓存。
+	// 仅本次请求及其备选共享还原快照；会话复用另受授权、容量和过期策略约束。
 	redaction     *redactionRules
 	restoreValues map[string]string
 	trustedOnly   bool
@@ -54,6 +54,7 @@ type RequestContext struct {
 	Attempts  int
 
 	CacheAffinityKey *string
+	fallbackAffinity *string // 原请求按备选模型求出的摘要；不保存未脱敏的请求树。
 	UseNative        bool
 	// Workspace 是本请求使用的工作空间（来自 X-AMKR-Workspace 头）。
 	//

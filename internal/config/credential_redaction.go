@@ -61,10 +61,8 @@ type RedactionWorkspace struct {
 
 // CredentialRedactionConfig 是凭据脱敏策略快照。
 type CredentialRedactionConfig struct {
-	Enabled bool
-	Action  string
-	// Restore 表示是否在响应里把占位符换回原值；替换始终发生，还原由代理决定。
-	Restore          bool
+	Enabled          bool
+	Action           string
 	Categories       []string
 	Rules            []RedactionRule
 	Exceptions       []string
@@ -108,8 +106,12 @@ func ParseCredentialRedactionConfig(raw *canonical.Value) (CredentialRedactionCo
 			cfg.Enabled, err = redactionBool(value, "enabled")
 		case "action":
 			cfg.Action, err = redactionAction(value, "action")
+		// 旧的还原开关只为兼容保留：照旧校验类型与取值，但结果不再进入策略快照——
+		// 还原已统一为脱敏命中后自动进行，策略不再需要、也不再回显还原档位。
 		case "restore":
-			cfg.Restore, err = redactionBool(value, "restore")
+			_, err = redactionBool(value, "restore")
+		case "restore_mode":
+			err = redactionLegacyRestoreMode(value)
 		case "categories":
 			cfg.Categories, err = parseRedactionCategories(value)
 		case "rules":
@@ -186,7 +188,6 @@ func (cfg CredentialRedactionConfig) Value() *canonical.Value {
 	return canonical.NewObjectOf(
 		canonical.ObjectPair{Key: "enabled", Value: canonical.NewBool(cfg.Enabled)},
 		canonical.ObjectPair{Key: "action", Value: canonical.NewString(action)},
-		canonical.ObjectPair{Key: "restore", Value: canonical.NewBool(cfg.Restore)},
 		canonical.ObjectPair{Key: "categories", Value: canonical.NewStringArray(categories)},
 		canonical.ObjectPair{Key: "rules", Value: canonical.NewArray(rules...)},
 		canonical.ObjectPair{Key: "exceptions", Value: canonical.NewStringArray(cfg.Exceptions)},
@@ -232,6 +233,16 @@ func redactionAction(value *canonical.Value, path string) (string, error) {
 		return "", errf("credential_redaction.%s 必须是 mask / warn / block / route 之一", path)
 	}
 	return text, nil
+}
+
+// redactionLegacyRestoreMode 只校验已废弃的 restore_mode 字段：三个旧取值仍然合法，
+// 写错照旧拒绝（非法取值不回报原值），但合法取值不再影响策略。
+func redactionLegacyRestoreMode(value *canonical.Value) error {
+	text, ok := value.AsString()
+	if !ok || (text != "off" && text != "text" && text != "full") {
+		return errf("credential_redaction.restore_mode 必须是 off / text / full 之一")
+	}
+	return nil
 }
 
 // redactionString 读字符串字段并施加长度上限。

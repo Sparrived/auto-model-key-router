@@ -167,16 +167,17 @@ func JoinURL(baseURL, path string) string {
 // 逗号合并），Go 侧由调用方在传入前完成合并；本函数按 Go 的 map 语义处理。
 func UpstreamHeaders(clientHeaders map[string][]string, apiKey string) map[string]string {
 	blocked := map[string]bool{
-		"authorization":       true,
-		"host":                true,
-		"content-length":      true,
-		"destination-addr":    true,
-		"accept-encoding":     true,
-		"x-api-key":           true,
-		"anthropic-version":   true,
-		"anthropic-beta":      true,
-		"x-amkr-workspace":    true,
-		"x-amkr-codex-report": true,
+		"authorization":            true,
+		"host":                     true,
+		"content-length":           true,
+		"destination-addr":         true,
+		"accept-encoding":          true,
+		"x-api-key":                true,
+		"anthropic-version":        true,
+		"anthropic-beta":           true,
+		"x-amkr-workspace":         true,
+		"x-amkr-redaction-session": true,
+		"x-amkr-codex-report":      true,
 	}
 	headers := make(map[string]string, len(clientHeaders)+2)
 	for key, values := range clientHeaders {
@@ -202,12 +203,13 @@ func UpstreamHeaders(clientHeaders map[string][]string, apiKey string) map[strin
 // 网关不转发上游尾部，也不能透传固定长度响应中可能残留的 Trailer 声明。
 func ResponseHeaders(upstreamHeaders map[string][]string) map[string]string {
 	blocked := map[string]bool{
-		"content-encoding":    true,
-		"content-length":      true,
-		"transfer-encoding":   true,
-		"trailer":             true,
-		"connection":          true,
-		"x-amkr-codex-report": true,
+		"content-encoding":         true,
+		"content-length":           true,
+		"transfer-encoding":        true,
+		"trailer":                  true,
+		"connection":               true,
+		"x-amkr-codex-report":      true,
+		"x-amkr-redaction-session": true,
 	}
 	headers := make(map[string]string, len(upstreamHeaders))
 	for key, values := range upstreamHeaders {
