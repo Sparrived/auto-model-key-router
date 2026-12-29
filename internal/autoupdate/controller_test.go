@@ -36,6 +36,9 @@ func TestCoordinator(t *testing.T) {
 		checks.Add(1)
 		return Candidate{AssetVersion: "8.1.2", Digest: strings.Repeat("a", 64)}, "8.2.0", nil
 	}, Install: func(ctx context.Context, a string, c Candidate) Outcome {
+		if _, auto := ctx.Value(automatic{}).(Policy); a != "install" || !auto {
+			t.Errorf("自动补丁应携带策略执行安装，action=%q auto=%t", a, auto)
+		}
 		installs.Add(1)
 		started <- struct{}{}
 		select {

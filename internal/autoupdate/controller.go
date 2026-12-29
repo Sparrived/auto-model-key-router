@@ -511,6 +511,7 @@ func (c *Controller) execute(x *channel, action string) {
 	}
 	if action == "auto" {
 		ctx = context.WithValue(ctx, automatic{}, x.Policy)
+		action = "install"
 	}
 	if ctx.Err() != nil || h.Authorized != nil && !h.Authorized() {
 		c.record(x, "deferred", "权限已变更或任务正在关闭", nil)
