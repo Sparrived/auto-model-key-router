@@ -12,8 +12,8 @@ import { api } from "@/lib/api";
 import { errorText } from "@/lib/format";
 import { queryKeys } from "@/lib/query-keys";
 import {
-  REDACTION_ACTIONS, REDACTION_CATEGORIES, describeHits, needsTrustedRoute,
-  redactionActionLabel, redactionWarnings, validateRedaction,
+  MASK_RESTORE_NOTICE, REDACTION_ACTIONS, REDACTION_CATEGORIES, describeHits, needsTrustedRoute,
+  redactionActionLabel, redactionWarnings, usesMask, validateRedaction,
 } from "@/lib/credential-redaction";
 import type { CredentialRedactionPreview, CredentialRedactionSettings, RedactionAction } from "@/lib/types";
 
@@ -60,16 +60,12 @@ export function CredentialRedaction({ value, onChange, disabled, error }: Props)
       </div>
       {value.enabled && !open && <p className="text-meta text-ink-3">{selected?.label} · {value.categories.length} 类检测 · {value.rules.length} 条自定义规则 · {Object.keys(value.workspaces).length} 个空间覆盖</p>}
       {warnings.length > 0 && <Banner tone="warn">{warnings.map((warning) => <p key={warning}>{warning}</p>)}</Banner>}
+      {value.enabled && usesMask(value) && <p className="text-meta text-ink-3">{MASK_RESTORE_NOTICE}</p>}
       {open && (
         <fieldset disabled={disabled} className="min-w-0 space-y-4">
-          <div className="grid items-start gap-4 sm:grid-cols-2">
-            <Field label="命中时" hint={selected?.hint}>
-              <Select value={value.action} options={REDACTION_ACTIONS} onChange={(e) => update({ action: e.target.value as RedactionAction })} />
-            </Field>
-            <Switch label="还原回复正文" checked={value.restore} disabled={disabled}
-              description="仅在遮蔽模式下还原本次请求的可见文本。工具参数、思考、签名和错误不还原。"
-              onCheckedChange={(restore) => update({ restore })} />
-          </div>
+          <Field label="命中时" hint={selected?.hint}>
+            <Select value={value.action} options={REDACTION_ACTIONS} onChange={(e) => update({ action: e.target.value as RedactionAction })} />
+          </Field>
           <fieldset className="flex flex-wrap gap-x-5 gap-y-2">
             <legend className="mb-2 text-body font-medium">检测类别</legend>
             {REDACTION_CATEGORIES.map((item) => (

@@ -57,7 +57,6 @@ x-api-key: your-local-api-key
   "credential_redaction": {
     "enabled": true,
     "action": "mask",
-    "restore": false,
     "categories": ["managed", "api_key", "token", "password", "private_key"],
     "rules": [{"name": "测试编号", "pattern": "DEMO-[0-9]{6}"}],
     "exceptions": ["DEMO-000000"],
@@ -68,7 +67,17 @@ x-api-key: your-local-api-key
 }
 ```
 
-旧配置默认为 `enabled: false`、`action: "mask"`、`restore: false`、五个内置类别全选，其他列表、映射与目标为空。`categories` 至少一项。`rules` 最多 32 条，名称唯一，`pattern` 是不匹配空串的 Go RE2 正则（最多 512 字符），按完整匹配替换。`exceptions` 最多 256 个精确值，不豁免 `managed`。`workspaces` 最多 64 个，只覆盖 `action`。全局或任一工作空间选择 `route` 时必须同时提供 `trusted_model`（具体模型 ID）和 `trusted_providers`（供应商 ID 列表）。
+旧配置默认为 `enabled: false`、`action: "mask"`、五个内置类别全选，其他列表、映射与目标为空。`categories` 至少一项。`rules` 最多 32 条，名称唯一，`pattern` 是不匹配空串的 Go RE2 正则（最多 512 字符），按完整匹配替换。`exceptions` 最多 256 个精确值，不豁免 `managed`。`workspaces` 最多 64 个，只覆盖 `action`。全局或任一工作空间选择 `route` 时必须同时提供 `trusted_model`（具体模型 ID）和 `trusted_providers`（供应商 ID 列表）。
+
+`mask` 在支持的对话协议中自动还原助手正文及工具参数，适用于 Chat、Responses、Anthropic 和 Gemini；启用遮蔽即允许客户端工具收到真实值。旧版 `restore`（布尔）和 `restore_mode`（`off`、`text`、`full`）只兼容读取并校验，不再影响还原，也不再回显或写入新策略。告警、拦截和可信改道的发送语义不变。
+
+缓存与隔离：占位符取决于本机随机密钥、鉴权作用域、工作空间和原值，不以请求编号、时间或会话头作为随机盐。服务在本机缓存目录（与选路追踪文件同目录）独立保存 `redaction-placeholder.key`，不保存原文映射，不导出到配置。请限制读取并持久化此目录；若无法安全读写，服务以进程随机密钥继续保护凭据并告警，重启后可能需要重新预热缓存。
+
+工具参数按调用通道拼接。Chat 和 Responses 的 `arguments`、Anthropic 的 `partial_json` 先组成完整 JSON 再还原，保留事件顺序；Gemini `functionCall.args` 和 Anthropic `tool_use.input` 按结构处理。内层 JSON 只回填对象或数组内的字符串值，保留未改动字段的格式。重复键未命中时保留原文，命中需重写时只保留各键的最后一项。流式参数未完整时会暂缓输出；单个参数累计超过 1 MiB 时仅透传该调用的分片，其他调用仍可还原。单个 SSE 事件超过 1 MiB、积压超过 4096 个事件或 4 MiB、等待或已截断的工具通道达到 256 个时不保证还原；普通正文最多等待 128 个事件。单响应累计回填原文上限为 1 MiB。
+
+可选跨轮复用（仅用于重放旧占位符）：仅在开启内置鉴权且启用 `mask` 的对话请求上，客户端从第一轮起提供单个 `X-AMKR-Redaction-Session` 头（32–128 位 ASCII 字母、数字、`_`、`-`，建议每次新会话用 16 字节以上随机数的十六进制串）。请像密钥一样保护它，不要使用公共、固定或可猜测的值。该头不转给上游。未提供、格式不合法、关闭鉴权或自定义鉴权时退回单次请求模式，不使用 `sessionId`、IP 或缓存亲和键推断会话。
+
+仅同一进程和配置快照、同一鉴权主体和工作空间、同一会话头，且本次可扫描的历史里再次出现的占位符才可回填。历史引用从本次出现的位置起生效，不会反过来替换前面的普通文字。明文映射只保存在内存；从首次写入起 10 分钟到期，不续期，最多 64 个会话，满时先清过期会话，再淘汰最早建立的会话。每会话最多 256 项、64 KiB，超出不再新增。过期、重启或重载后，只有旧占位符而没有原值时无法恢复。
 
 `POST /api/settings/credential-redaction/preview` 无需保存或提供版本。JSON 请求示例：
 

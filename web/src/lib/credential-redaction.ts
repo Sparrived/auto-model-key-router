@@ -26,11 +26,35 @@ export function needsTrustedRoute(draft: CredentialRedactionSettings): boolean {
   return draft.action === "route" || Object.values(draft.workspaces).some((entry) => entry.action === "route");
 }
 
+/** 遮蔽（含工作空间覆盖）命中后自动还原可见正文与工具参数，工具可能带着真实凭据执行命令或外发。 */
+export const MASK_RESTORE_NOTICE = "遮蔽命中后，回复里的可见正文和工具参数会自动还原成真实凭据，工具可能执行带真实凭据的命令或把它们发送到外部。";
+
+/** 全局或任一工作空间覆盖使用遮蔽。 */
+export function usesMask(draft: CredentialRedactionSettings): boolean {
+  return draft.action === "mask" || Object.values(draft.workspaces).some((entry) => entry.action === "mask");
+}
+
+/**
+ * 把服务端返回的策略收敛成草稿：逐字段重建，丢弃旧数据里的 restore / restore_mode。
+ * 脏检查用 JSON.stringify 比较，键顺序不同会被误判为已修改。
+ */
+export function normalizeRedaction(value: CredentialRedactionSettings): CredentialRedactionSettings {
+  return {
+    enabled: value.enabled,
+    action: value.action,
+    categories: value.categories,
+    rules: value.rules,
+    exceptions: value.exceptions,
+    trusted_providers: value.trusted_providers,
+    trusted_model: value.trusted_model,
+    workspaces: value.workspaces,
+  };
+}
+
 export function defaultRedaction(): CredentialRedactionSettings {
   return {
     enabled: false,
     action: "mask",
-    restore: false,
     categories: [...DEFAULT_REDACTION_CATEGORIES],
     rules: [],
     exceptions: [],
@@ -46,7 +70,7 @@ export function describeHits(counts?: Record<string, number> | null): string {
 
 /** 结构化比较：两个已规范化的对象是否有差异。 */
 export function isRedactionDirty(a: CredentialRedactionSettings, b: CredentialRedactionSettings): boolean {
-  return JSON.stringify(a) !== JSON.stringify(b);
+  return JSON.stringify(normalizeRedaction(a)) !== JSON.stringify(normalizeRedaction(b));
 }
 
 /** 保存前校验：返回需要用户先修正的错误，空数组表示可以提交。 */

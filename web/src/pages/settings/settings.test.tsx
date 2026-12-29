@@ -27,7 +27,7 @@ function json(body: unknown, status = 200): Response {
   return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
 }
 
-function installFetch(automation?: (call: Call) => Response): Call[] {
+function installFetch(automation?: (call: Call) => Response, settings: typeof SETTINGS = SETTINGS): Call[] {
   const calls: Call[] = [];
   vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
     const url = new URL(String(input), "http://localhost");
@@ -40,9 +40,9 @@ function installFetch(automation?: (call: Call) => Response): Call[] {
     if (url.pathname === "/api/settings/credential-redaction/preview") {
       return json({ text: "{{AMKR_demo}}", counts: { password: 1 }, action: "mask" });
     }
-    if (url.pathname === "/api/settings" && method === "GET") return json({ config_revision: "rev-1", settings: SETTINGS });
+    if (url.pathname === "/api/settings" && method === "GET") return json({ config_revision: "rev-1", settings });
     if (url.pathname === "/api/settings" && method === "PUT") {
-      return json({ config_revision: "rev-2", settings: { ...SETTINGS, ...(body as object) } });
+      return json({ config_revision: "rev-2", settings: { ...settings, ...(body as object) } });
     }
     if (url.pathname === "/api/settings/local-api-key") {
       return json({ config_revision: "rev-3", local_api_key: "new-secret", local_api_key_fingerprint: "ff00", settings: { ...SETTINGS, local_api_key_fingerprint: "ff00" } });
@@ -150,6 +150,23 @@ describe("设置页", () => {
     await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
       config_revision: "rev-1", credential_redaction: { ...defaultRedaction(), enabled: true },
     }));
+  });
+
+  it("旧数据的还原字段被忽略：不提供还原选项、不算改动、保存不再提交", async () => {
+    const user = userEvent.setup();
+    const legacy = { ...defaultRedaction(), restore: true, restore_mode: "full" };
+    const calls = installFetch(undefined, { ...SETTINGS, credential_redaction: legacy });
+    renderPage();
+    await user.click(await screen.findByRole("button", { name: "配置策略" }));
+    expect(screen.queryByRole("combobox", { name: "还原方式" })).toBeNull();
+    expect(screen.queryByText(/未保存的更改/)).toBeNull();
+    await user.click(screen.getByRole("switch", { name: "凭据脱敏" }));
+    expect(screen.getByText(/自动还原/)).toBeVisible();
+    await user.click(screen.getByRole("button", { name: "保存运行设置" }));
+    await waitFor(() => expect(calls.find((c) => c.method === "PUT")?.body).toEqual({
+      config_revision: "rev-1", credential_redaction: { ...defaultRedaction(), enabled: true },
+    }));
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("只提交发生变化的运行设置，并在固定底栏显示脏项数", async () => {

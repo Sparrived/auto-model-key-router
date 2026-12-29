@@ -12,7 +12,7 @@ import { toast } from "sonner";
 import { api, ApiError, setKey } from "@/lib/api";
 import { copyText, errorText, formatCount, formatDateTime } from "@/lib/format";
 import { queryKeys } from "@/lib/query-keys";
-import { defaultRedaction, isRedactionDirty, redactionWarnings, validateRedaction } from "@/lib/credential-redaction";
+import { defaultRedaction, isRedactionDirty, normalizeRedaction, redactionWarnings, validateRedaction } from "@/lib/credential-redaction";
 import { CredentialRedaction } from "./credential-redaction";
 import {
   ACCENT_OPTIONS, THEME_OPTIONS, getAccentPreference, getResolvedTheme, getThemePreference,
@@ -115,7 +115,7 @@ function toDraft(settings: SettingsData | undefined): RuntimeDraft {
     max_retries: String(settings?.max_retries ?? ""),
     traceEnabled: settings?.route_trace?.enabled ?? false,
     traceRetention: String(settings?.route_trace?.retention_hours ?? 24),
-    redaction: settings?.credential_redaction ?? defaultRedaction(),
+    redaction: normalizeRedaction(settings?.credential_redaction ?? defaultRedaction()),
   };
 }
 
@@ -257,7 +257,7 @@ export default function SettingsPage() {
       if (traceEnabledChanged) tracePatch.enabled = draft.traceEnabled;
       if (traceRetentionChanged) tracePatch.retention_hours = Number(draft.traceRetention);
       if (Object.keys(tracePatch).length) payload.route_trace = tracePatch;
-      if (redactionChanged) payload.credential_redaction = draft.redaction;
+      if (redactionChanged) payload.credential_redaction = normalizeRedaction(draft.redaction);
       if (!dirtyCount) return;
       const result = await api.updateSettings(baselineRevision.current ?? "", payload);
       baselineRevision.current = result.config_revision;

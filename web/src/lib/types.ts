@@ -1137,7 +1137,7 @@ export interface CredentialRedactionWorkspaceOverride {
 export interface CredentialRedactionSettings {
   enabled: boolean;
   action: RedactionAction;
-  restore: boolean;
+  // 旧数据可能仍带 restore / restore_mode：不再读取，也不会随保存提交。
   /** 只控制内置类别，非空。 */
   categories: string[];
   rules: CredentialRedactionRule[];
